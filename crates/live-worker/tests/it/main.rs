@@ -128,3 +128,75 @@ async fn every_worker_call_is_signed() {
     open_and_save(&nc, service).await;
     assert!(nc.all_signed());
 }
+
+/// Step the room and alice, a second apart, until `done` (or 60 turns).
+async fn run(
+    room: &mut Room<craft_live::testing::MemHub, FakeService>,
+    alice: &mut Window,
+    clock: &TestClock,
+    mut done: impl FnMut(&Window) -> bool,
+) {
+    for _ in 0..60 {
+        clock.0.fetch_add(1_000, Ordering::SeqCst);
+        alice.pump();
+        room.step().await;
+        alice.pump();
+        if done(alice) {
+            return;
+        }
+    }
+    panic!("the room never got there");
+}
+
+/// FX2b (PX F4b): a save the document reports partial is written, and the editors get the new
+/// ETag, but `saved` stays at the sequence of the last complete save, so their edits after it
+/// still read unsaved; re-announcing after quiet does not move it either. The next complete save
+/// moves it on.
+#[tokio::test]
+async fn a_partial_save_is_announced_only_up_to_the_last_complete_save() {
+    let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, None, None).await;
+    let service = Arc::new(FakeService::new(false));
+    let relay = MemRelay::new();
+    let hub = relay.connect(craft_live_worker::SERVICE_UID, "service", true);
+    let clock = clock();
+    let mut room = Room::open_with(service.clone(), hub, files_for(&nc), clock.clone()).await.expect("room opens");
+    let mut alice = Window::join(&relay, "alice", FILE_BYTES);
+    run(&mut room, &mut alice, &clock, |a| a.saved().is_some()).await;
+    // The first checkpoint of an untouched room is ordered at 1 and taken again: let it settle.
+    for _ in 0..10 {
+        clock.0.fetch_add(1_000, Ordering::SeqCst);
+        alice.pump();
+        room.step().await;
+        alice.pump();
+    }
+    let (complete, etag) = alice.saved().expect("the first checkpoint is announced");
+    assert!(alice.edits_saved());
+    assert_eq!(etag, FILE_ETAG);
+
+    service.set_complete(false);
+    alice.type_text("edited");
+    run(&mut room, &mut alice, &clock, |a| a.saved().is_some_and(|(_, e)| e != FILE_ETAG)).await;
+    assert_eq!(nc.puts().len(), 1, "the partial save is written");
+    assert_eq!(alice.saved(), Some((complete, "etag-after-1".to_owned())), "the new ETag at the last complete sequence");
+    assert!(alice.saved_partial(), "the editors know the save is partial");
+    assert!(!alice.edits_saved(), "alice's edit is not reported saved");
+
+    // Quiet: nothing re-announces past the last complete save.
+    for _ in 0..20 {
+        clock.0.fetch_add(1_000, Ordering::SeqCst);
+        alice.pump();
+        room.step().await;
+        alice.pump();
+    }
+    assert_eq!(alice.saved(), Some((complete, "etag-after-1".to_owned())), "re-announced past the partial save");
+    assert!(!alice.edits_saved());
+
+    // The held-back part is here: the next save is complete and covers alice's edits.
+    service.set_complete(true);
+    alice.type_text("edited again");
+    run(&mut room, &mut alice, &clock, |a| a.saved().is_some_and(|(_, e)| e == "etag-after-2")).await;
+    let (seq, _) = alice.saved().expect("saved");
+    assert!(seq > complete, "a complete save moves the sequence on");
+    assert!(!alice.saved_partial());
+    assert!(alice.edits_saved(), "alice's edits are saved");
+}

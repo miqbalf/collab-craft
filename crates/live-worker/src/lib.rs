@@ -16,7 +16,10 @@
 //!    edits keep coming (an app may set its own cadence, [`DocumentService::cadence`]). A save
 //!    is a relay checkpoint first; the file is written only once the relay has acknowledged it
 //!    ([`SaveEvent::Checkpointed`]), from the checkpoint's own state, with `If-Match` on the
-//!    file's ETag. Then every editor is told (`saved {seq, etag}`).
+//!    file's ETag. Then every editor is told (`saved {seq, etag}`). A save the app says held a
+//!    part back ([`LiveDocument::last_save_complete`]) is told with the new ETag at the last
+//!    complete save's sequence (`saved {seq, etag, partial: true}`), so the editors' edits after
+//!    it still read unsaved until a complete save.
 //! 4. heartbeats the room every [`HEARTBEAT_MS`], and once no editor has been in the room for
 //!    [`EMPTY_GRACE_MS`], saves a last time, closes the room (which releases the app lock) and
 //!    leaves. The close says how long the room has been empty (`?idle=` seconds); the app
@@ -113,6 +116,14 @@ pub trait LiveDocument<H: Hub> {
     /// The file bytes for the state a checkpoint took, written the app's normal way as `name`,
     /// with everything not shared taken from the file as opened.
     fn save(&self, state: &[u8], name: &str) -> Result<Vec<u8>, String>;
+    /// Whether the last [`save`](LiveDocument::save) wrote everything its state holds. False
+    /// when a part was held back (PdfCraft: a page whose content package has not reached the
+    /// worker keeps its earlier content): the file is written all the same, but the room
+    /// announces `saved` only up to the last complete save. The document must then report a
+    /// changed snapshot once the held-back part is here, so the next save writes it.
+    fn last_save_complete(&self) -> bool {
+        true
+    }
 }
 
 /// One app's document service: which files it saves, and how it opens one into a live session.
@@ -686,6 +697,9 @@ pub struct Room<H: Hub, S: DocumentService> {
     /// The newest `saved` sequence announced, and when the room's newest op sequence last
     /// moved: a sequence taken by ops that changed nothing is announced after quiet too.
     announced_seq: u64,
+    /// The last write held a part of the room back: `saved` stays at the last complete save
+    /// (nor is it re-announced past it) until a complete write.
+    partial: bool,
     seq_seen: u64,
     seq_moved_at: u64,
     /// Saves in a row whose conflict handling failed, and when the first of them was.
@@ -769,6 +783,7 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
             quiet_ms,
             max_unsaved_ms,
             announced_seq: 0,
+            partial: false,
             seq_seen: 0,
             seq_moved_at: now,
             conflict_failures: 0,
@@ -973,7 +988,8 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
             self.seq_moved_at = now;
         }
         let quiet = now.saturating_sub(self.seq_moved_at) >= self.quiet_ms && now.saturating_sub(self.last_edit) >= self.quiet_ms;
-        let idle = self.stopped.is_none() && self.inflight.is_none() && self.dirty_since.is_none();
+        // After a partial write the file does not hold the room at any newer sequence.
+        let idle = self.stopped.is_none() && self.inflight.is_none() && self.dirty_since.is_none() && !self.partial;
         if newest <= self.announced_seq || !quiet || !idle || !matches!(self.doc.live().status(), LiveStatus::Live { .. }) {
             return;
         }
@@ -1066,6 +1082,11 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         }
     }
 
+    /// The sequence of the newest complete save announced, by this worker or an earlier one.
+    fn complete_seq(&self) -> u64 {
+        self.announced_seq.max(self.doc.live().saved().map_or(0, |(seq, _)| seq))
+    }
+
     /// The edits since `since` are not saved after all.
     fn unsaved(&mut self, since: u64) {
         self.dirty_since = Some(self.dirty_since.map_or(since, |d| d.min(since)));
@@ -1076,6 +1097,10 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
     /// announced, with the file's ETag.
     async fn write(&mut self, inflight: Inflight<Snapshot<S, H>>, seq: u64) {
         if self.doc.same(&inflight.body, &self.saved_body) && self.untold_copies.is_empty() {
+            // The file still lacks what the last (partial) write held back: nothing to tell.
+            if self.partial {
+                return;
+            }
             match self.doc.live_mut().announce_saved(seq, &self.etag) {
                 Ok(()) => self.announced_seq = self.announced_seq.max(seq),
                 Err(e) => say(&self.doc_id, format_args!("the saved marker did not go out: {e}")),
@@ -1096,9 +1121,22 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         let now = self.clock.now_ms();
         match outcome {
             Ok(etag) => {
-                match self.doc.live_mut().announce_saved(seq, &etag) {
-                    Ok(()) => self.announced_seq = self.announced_seq.max(seq),
-                    Err(e) => say(&self.doc_id, format_args!("the saved marker did not go out: {e}")),
+                if self.doc.last_save_complete() {
+                    match self.doc.live_mut().announce_saved(seq, &etag) {
+                        Ok(()) => self.announced_seq = self.announced_seq.max(seq),
+                        Err(e) => say(&self.doc_id, format_args!("the saved marker did not go out: {e}")),
+                    }
+                    self.partial = false;
+                } else {
+                    // Written, but not all of the room: the new ETag at the last complete save.
+                    if !self.partial {
+                        say(&self.doc_id, "saved with a part held back; the saved marker stays at the last complete save");
+                    }
+                    let at = self.complete_seq();
+                    if let Err(e) = self.doc.live_mut().announce_partial(at, &etag) {
+                        say(&self.doc_id, format_args!("the saved marker did not go out: {e}"));
+                    }
+                    self.partial = true;
                 }
                 self.etag = etag;
                 self.saved_body = inflight.body;

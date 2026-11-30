@@ -113,6 +113,8 @@ pub const SERVICE_UID: &str = "craft_office";
 pub const CURSOR_KIND: &str = "cursor";
 /// The ephemeral kind the document service announces a save with: `{seq, etag}`. The last one
 /// before the service leaves a room also says `closed: true`: the room has no saver any more.
+/// A save that held a part of the room back says `partial: true`, with the file's new ETag and
+/// the sequence of the last complete save (the same or an older one is never taken back).
 pub const SAVED_KIND: &str = "saved";
 /// The ephemeral kind the document service tells the editors something with: `{text}`.
 pub const NOTICE_KIND: &str = "notice";
@@ -569,6 +571,8 @@ pub struct LiveEditing<H: Hub, K: LiveKind> {
     broken: Option<String>,
     refused: Option<String>,
     saved: Option<(u64, String)>,
+    /// The newest save announced was partial.
+    saved_partial: bool,
     service_uid: String,
     carets: HashMap<String, K::Caret>,
     notices: Vec<String>,
@@ -617,6 +621,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             broken: None,
             refused: None,
             saved: None,
+            saved_partial: false,
             service_uid: SERVICE_UID.to_owned(),
             carets: HashMap::new(),
             notices: Vec::new(),
@@ -872,6 +877,22 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         let me = self.service_uid.clone();
         self.take_saved(&me, &json!({"seq": seq, "etag": etag}));
         Ok(())
+    }
+
+    /// Announce a partial save (the saver only): the file was written (`etag` its new ETag) but
+    /// holds back part of the room's state, so `seq` stays the last complete save's sequence.
+    pub fn announce_partial(&mut self, seq: u64, etag: &str) -> craft_collab::Result<()> {
+        let payload = json!({"seq": seq, "etag": etag, "partial": true});
+        self.live.send_ephemeral(SAVED_KIND, payload.clone())?;
+        let me = self.service_uid.clone();
+        self.take_saved(&me, &payload);
+        Ok(())
+    }
+
+    /// Whether the newest save announced was partial: the file holds more than its sequence
+    /// says, but not everything after it.
+    pub fn saved_partial(&self) -> bool {
+        self.saved_partial
     }
 
     /// The newest save announced: its sequence and the file's ETag.
@@ -1263,7 +1284,8 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
     }
 
     /// A `saved` marker counts only from the service uid, shaped `{seq, etag}` within the
-    /// relay's size, and with `seq` not going back. One marked `closed` ends the link.
+    /// relay's size, and with `seq` not going back (the same `seq` with a new ETag counts: a
+    /// partial save). One marked `closed` ends the link.
     fn take_saved(&mut self, origin: &str, payload: &Value) {
         if uid_of(origin) != self.service_uid {
             log::debug!("live: ignoring a saved marker from a peer that is not the service");
@@ -1279,6 +1301,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             && self.saved.as_ref().is_none_or(|(had, _)| seq >= *had)
         {
             self.saved = Some((seq, etag.to_owned()));
+            self.saved_partial = payload.get("partial").and_then(Value::as_bool) == Some(true);
         }
     }
 

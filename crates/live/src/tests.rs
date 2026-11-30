@@ -241,6 +241,31 @@ fn saved_markers_count_from_the_service_only() {
     assert!(matches!(a.le.status(), LiveStatus::Broken(_)), "{:?}", a.le.status());
 }
 
+/// A partial save (FX2b): the same sequence as the last complete save with the file's new ETag
+/// counts and says it is partial; a lower sequence does not; the next complete save clears it.
+#[test]
+fn a_partial_save_keeps_the_sequence_and_takes_the_new_etag() {
+    let relay = MemRelay::new();
+    let mut a = Window::join(&relay, "alice", Access::Edit);
+    let mut s = Window::join(&relay, SERVICE_UID, Access::Edit);
+    settle(&mut [&mut a, &mut s]);
+    s.le.announce_saved(5, "e5").unwrap();
+    settle(&mut [&mut a, &mut s]);
+    assert!(!a.le.saved_partial());
+    s.le.announce_partial(5, "e6").unwrap();
+    settle(&mut [&mut a, &mut s]);
+    assert_eq!(a.le.saved(), Some((5, "e6")), "the new ETag at the same sequence counts");
+    assert_eq!(a.le.status(), &LiveStatus::Live { saved_at: Some("e6".to_owned()) });
+    assert!(a.le.saved_partial(), "the save is known to be partial");
+    s.le.announce_partial(4, "e7").unwrap();
+    settle(&mut [&mut a, &mut s]);
+    assert_eq!(a.le.saved(), Some((5, "e6")), "a partial save does not take the sequence back");
+    s.le.announce_saved(8, "e8").unwrap();
+    settle(&mut [&mut a, &mut s]);
+    assert_eq!(a.le.saved(), Some((8, "e8")));
+    assert!(!a.le.saved_partial(), "a complete save clears it");
+}
+
 /// The service's `notice` reaches the editors once; its `ended` ends their link with its reason.
 #[test]
 fn the_service_tells_and_ends() {

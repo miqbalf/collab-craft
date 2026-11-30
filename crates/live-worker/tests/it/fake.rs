@@ -2,6 +2,7 @@
 //! is one line of text, built from the bytes it is opened with.
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -246,6 +247,21 @@ impl Window {
         self.le.pump(&mut self.engine);
     }
 
+    /// The newest save announced, as this window sees it.
+    pub fn saved(&self) -> Option<(u64, String)> {
+        self.le.saved().map(|(seq, etag)| (seq, etag.to_owned()))
+    }
+
+    /// Whether the newest save announced was partial.
+    pub fn saved_partial(&self) -> bool {
+        self.le.saved_partial()
+    }
+
+    /// Whether the newest save announced holds every edit of this window.
+    pub fn edits_saved(&self) -> bool {
+        self.le.edits_saved()
+    }
+
     pub fn type_text(&mut self, text: &str) {
         let before = self.engine.doc.clone();
         if let Some((_, t)) = self.engine.doc.first_mut() {
@@ -261,11 +277,18 @@ impl Window {
 pub struct FakeService {
     pinned: bool,
     opened: Mutex<Option<Vec<u8>>>,
+    /// Whether the document's saves hold everything (a test turns it off: a part held back).
+    complete: Arc<AtomicBool>,
 }
 
 impl FakeService {
     pub fn new(pinned: bool) -> FakeService {
-        FakeService { pinned, opened: Mutex::new(None) }
+        FakeService { pinned, opened: Mutex::new(None), complete: Arc::new(AtomicBool::new(true)) }
+    }
+
+    /// From now on the document's saves hold everything (`true`) or leave a part out (`false`).
+    pub fn set_complete(&self, on: bool) {
+        self.complete.store(on, Ordering::SeqCst);
     }
 
     /// The bytes the service was opened with, if it was opened.
@@ -277,6 +300,7 @@ impl FakeService {
 pub struct FakeDoc<H: Hub> {
     engine: Engine,
     le: LiveEditing<H, Lines>,
+    complete: Arc<AtomicBool>,
 }
 
 impl<H: Hub> LiveDocument<H> for FakeDoc<H> {
@@ -303,6 +327,9 @@ impl<H: Hub> LiveDocument<H> for FakeDoc<H> {
     fn save(&self, _state: &[u8], _name: &str) -> Result<Vec<u8>, String> {
         Ok(self.engine.doc.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n").into_bytes())
     }
+    fn last_save_complete(&self) -> bool {
+        self.complete.load(Ordering::SeqCst)
+    }
 }
 
 impl DocumentService for FakeService {
@@ -313,7 +340,7 @@ impl DocumentService for FakeService {
     fn open<H: Hub>(&self, hub: H, _room: &str, _file_name: &str, bytes: &[u8]) -> Result<FakeDoc<H>, String> {
         *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
         let le = LiveEditing::start(hub, RELAY_ROOM, seed(bytes).as_slice(), Access::Edit).map_err(|e| e.to_string())?;
-        Ok(FakeDoc { engine: Engine { doc: lines(bytes) }, le })
+        Ok(FakeDoc { engine: Engine { doc: lines(bytes) }, le, complete: self.complete.clone() })
     }
     fn pinned_base(&self) -> bool {
         self.pinned
