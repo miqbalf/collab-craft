@@ -1451,6 +1451,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     let caps = steps::PeerCaps(steps::caps_from(handshake.caps.as_ref()));
     socket.extensions.insert(caps.clone());
     socket.extensions.insert(StageQueue::default());
+    socket.extensions.insert(LockQueue::default());
     socket.on("submit", on_submit);
     socket.on("stage_part", on_stage_part);
     socket.on("commit", on_commit);
@@ -2258,7 +2259,12 @@ impl<'a> OpMsg<'a> {
     }
 }
 
-async fn on_lock(socket: SocketRef, Data(msg): Data<LockMsg>, State(relay): State<Arc<Relay>>) {
+/// A lock request is handled in its connection's lock turn (see [`LockQueue`]).
+async fn on_lock(socket: SocketRef, State(relay): State<Arc<Relay>>, queued: InTurn<LockMsg, LockTurn>) {
+    next_lock(socket, relay, queued.0).await;
+}
+
+async fn lock(socket: SocketRef, msg: LockMsg, relay: Arc<Relay>) {
     let Some(claims) = live_claims(&socket) else { return };
     let room_name = claims.room();
     let step = msg.scope == STEP_SCOPE;
@@ -2663,25 +2669,81 @@ impl From<CommitMsg> for Staged {
 /// under `turn`, every queued message up to its own number. A handler that runs late finds its
 /// message already handled; one that never runs (a later extractor failed) leaves its message to
 /// the next handler, so nothing is skipped and nothing is handled out of order.
-#[derive(Clone, Default)]
-struct StageQueue(Arc<StageQueueInner>);
+type StageQueue = TurnQueue<Staged>;
 
-#[derive(Default)]
-struct StageQueueInner {
-    pending: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, Staged)>)>,
+/// One connection's `lock`, `unlock` and `refresh`, handled in the order they arrived, as
+/// [`StageQueue`] does for its messages, and answered in that order: each handler sends its
+/// answer before it returns. A client that gives a request up and asks again
+/// (`lock`, `unlock`, `lock`) then hears the answers in the order it asked, and can tell the
+/// first one is for the request it gave up (review INT J-1). A queue of its own, so a lock
+/// waiting on the bus never holds up the connection's submits.
+type LockQueue = TurnQueue<LockTurn>;
+
+/// A message of the lock turn.
+enum LockTurn {
+    Lock(LockMsg),
+    Unlock(UnlockMsg),
+    Refresh(RefreshMsg),
+}
+
+impl From<LockMsg> for LockTurn {
+    fn from(msg: LockMsg) -> LockTurn {
+        LockTurn::Lock(msg)
+    }
+}
+
+impl From<UnlockMsg> for LockTurn {
+    fn from(msg: UnlockMsg) -> LockTurn {
+        LockTurn::Unlock(msg)
+    }
+}
+
+impl From<RefreshMsg> for LockTurn {
+    fn from(msg: RefreshMsg) -> LockTurn {
+        LockTurn::Refresh(msg)
+    }
+}
+
+/// Messages of one connection queued in arrival order, numbered, and the turn that handles them.
+struct TurnQueue<Q>(Arc<TurnQueueInner<Q>>);
+
+impl<Q> Clone for TurnQueue<Q> {
+    fn clone(&self) -> Self {
+        TurnQueue(Arc::clone(&self.0))
+    }
+}
+
+impl<Q> Default for TurnQueue<Q> {
+    fn default() -> Self {
+        TurnQueue(Arc::new(TurnQueueInner { pending: std::sync::Mutex::new((0, std::collections::VecDeque::new())), turn: Mutex::new(()) }))
+    }
+}
+
+struct TurnQueueInner<Q> {
+    pending: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, Q)>)>,
     turn: Mutex<()>,
 }
 
-/// The extractor that queues a submit, a staged part or a commit on its connection, in arrival
-/// order, and carries the number it was queued under. It must stay the handler's last
-/// extractor: one after it that fails would leave the message queued with no handler of its own
-/// (the next handler on the connection still takes it, see [`StageQueue`]).
-struct InTurn<T>(u64, std::marker::PhantomData<T>);
+impl<Q> TurnQueue<Q> {
+    /// The next queued message numbered up to `upto`, if any.
+    fn next_upto(&self, upto: u64) -> Option<Q> {
+        let mut pending = self.0.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pending.1.front().is_some_and(|(id, _)| *id <= upto) { pending.1.pop_front().map(|(_, m)| m) } else { None }
+    }
+}
 
-impl<A, T> socketioxide::handler::FromMessageParts<A> for InTurn<T>
+/// The extractor that queues a message on its connection's [`TurnQueue`] of `Q` (a submit, a
+/// staged part or a commit by default; a lock message on the [`LockQueue`]), in arrival order,
+/// and carries the number it was queued under. It must stay the handler's last extractor: one
+/// after it that fails would leave the message queued with no handler of its own (the next
+/// handler on the connection still takes it, see [`StageQueue`]).
+struct InTurn<T, Q = Staged>(u64, std::marker::PhantomData<(T, Q)>);
+
+impl<A, T, Q> socketioxide::handler::FromMessageParts<A> for InTurn<T, Q>
 where
     A: socketioxide::adapter::Adapter,
-    T: serde::de::DeserializeOwned + Into<Staged>,
+    T: serde::de::DeserializeOwned + Into<Q>,
+    Q: Send + Sync + 'static,
 {
     type Error = <Data<T> as socketioxide::handler::FromMessageParts<A>>::Error;
 
@@ -2691,7 +2753,7 @@ where
         ack: &Option<i64>,
     ) -> Result<Self, Self::Error> {
         let Data(msg) = <Data<T> as socketioxide::handler::FromMessageParts<A>>::from_message_parts(s, v, ack)?;
-        let id = match s.extensions.get::<StageQueue>() {
+        let id = match s.extensions.get::<TurnQueue<Q>>() {
             Some(queue) => {
                 let mut pending = queue.0.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 pending.0 += 1;
@@ -2710,12 +2772,7 @@ where
 async fn next_staged(socket: SocketRef, relay: Arc<Relay>, upto: u64) {
     let Some(queue) = socket.extensions.get::<StageQueue>() else { return };
     let _turn = queue.0.turn.lock().await;
-    loop {
-        let next = {
-            let mut pending = queue.0.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if pending.1.front().is_some_and(|(id, _)| *id <= upto) { pending.1.pop_front() } else { None }
-        };
-        let Some((_, message)) = next else { break };
+    while let Some(message) = queue.next_upto(upto) {
         match message {
             Staged::Submit(msg) => {
                 if let Some(claims) = live_claims(&socket) {
@@ -2724,6 +2781,20 @@ async fn next_staged(socket: SocketRef, relay: Arc<Relay>, upto: u64) {
             }
             Staged::Part(msg) => stage_part(socket.clone(), msg, relay.clone()).await,
             Staged::Commit(msg) => commit_staged(socket.clone(), msg, relay.clone()).await,
+        }
+    }
+}
+
+/// Handle this connection's queued lock messages up to number `upto`, oldest first (see
+/// [`LockQueue`]).
+async fn next_lock(socket: SocketRef, relay: Arc<Relay>, upto: u64) {
+    let Some(queue) = socket.extensions.get::<LockQueue>() else { return };
+    let _turn = queue.0.turn.lock().await;
+    while let Some(message) = queue.next_upto(upto) {
+        match message {
+            LockTurn::Lock(msg) => lock(socket.clone(), msg, relay.clone()).await,
+            LockTurn::Unlock(msg) => unlock(socket.clone(), msg, relay.clone()).await,
+            LockTurn::Refresh(msg) => refresh(socket.clone(), msg, relay.clone()).await,
         }
     }
 }
@@ -2819,7 +2890,12 @@ async fn commit_staged(socket: SocketRef, msg: CommitMsg, relay: Arc<Relay>) {
     }
 }
 
-async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): State<Arc<Relay>>) {
+/// An unlock is handled in its connection's lock turn (see [`LockQueue`]).
+async fn on_unlock(socket: SocketRef, State(relay): State<Arc<Relay>>, queued: InTurn<UnlockMsg, LockTurn>) {
+    next_lock(socket, relay, queued.0).await;
+}
+
+async fn unlock(socket: SocketRef, msg: UnlockMsg, relay: Arc<Relay>) {
     let Some(claims) = live_claims(&socket) else { return };
     let room_name = claims.room();
     // A step is given back under the room's gate, so a step op being ordered either lands first
@@ -2888,7 +2964,12 @@ async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): 
 /// lose the lock. Fenced like a submit: extended only while this peer holds the scope under
 /// `token`. When it does not, the holder is told (`lock_lost`), so it stops treating the run as
 /// protected before its next edit is refused.
-async fn on_refresh(socket: SocketRef, Data(msg): Data<RefreshMsg>, State(relay): State<Arc<Relay>>) {
+/// A refresh is handled in its connection's lock turn (see [`LockQueue`]).
+async fn on_refresh(socket: SocketRef, State(relay): State<Arc<Relay>>, queued: InTurn<RefreshMsg, LockTurn>) {
+    next_lock(socket, relay, queued.0).await;
+}
+
+async fn refresh(socket: SocketRef, msg: RefreshMsg, relay: Arc<Relay>) {
     let Some(claims) = live_claims(&socket) else { return };
     // A read ticket never holds a lock, so it has nothing to refresh: no bus call for it.
     if !claims.may_edit() {

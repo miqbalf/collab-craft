@@ -326,6 +326,45 @@ async fn a_step_lease_is_not_extended_and_times_out() {
     assert!(b.next_within("op", Duration::from_millis(500)).await.is_none());
 }
 
+/// One connection's lock messages are handled, and answered, in the order it sent them (review
+/// INT J-1): `lock`, `unlock`, `lock` sent back to back are answered grant, release (the first
+/// grant, named by its token for a step), grant, never with the second request answered first.
+/// A client counts on it to tell the answer to a request it gave up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn lock_messages_are_answered_in_the_order_sent() {
+    let Some(h) = start().await else { return };
+    let (_room, _svc, mut a, _b) = trio(&h, "lock-order").await;
+    let lock_events = |heard: Vec<(String, Value)>| -> Vec<(String, Value)> {
+        heard.into_iter().filter(|(name, _)| name.starts_with("lock_") || name == "error").collect()
+    };
+    let rounds = [(STEP, 3), ("part/7", 20)];
+    for (scope, times) in rounds {
+        for round in 0..times {
+            let ask = if scope == STEP { json!({ "scope": STEP, "kind": "layout" }) } else { json!({ "scope": scope }) };
+            a.send("lock", ask.clone()).await;
+            a.send("unlock", json!({ "scope": scope })).await;
+            a.send("lock", ask).await;
+            let mut heard = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while heard.len() < 3 && tokio::time::Instant::now() < deadline {
+                heard.extend(lock_events(a.drain(Duration::from_millis(100)).await));
+            }
+            let names: Vec<&str> = heard.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["lock_granted", "lock_released", "lock_granted"], "{scope} round {round}: {heard:?}");
+            let (first, second) = (token_of(&heard[0].1), token_of(&heard[2].1));
+            assert!(second > first, "{scope} round {round}: {heard:?}");
+            assert_eq!(heard[1].1["reason"], "unlocked");
+            if scope == STEP {
+                assert_eq!(heard[1].1["token"], first, "the release names the first grant: {heard:?}");
+            }
+            a.send("unlock", json!({ "scope": scope, "token": second })).await;
+            let released = a.next("lock_released").await;
+            assert_eq!(released["scope"], scope);
+        }
+    }
+}
+
 /// The long lease only when the request says `slow: true`, never chosen by `kind` (one kind
 /// serves slow and quick commands alike): the same kind gets 10 s without the flag, with
 /// `slow: false`, or with a `slow` that is not `true`, and 30 s with it. The grant, the presence
