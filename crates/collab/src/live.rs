@@ -3586,8 +3586,9 @@ mod tests {
     }
 
     /// Review I1: two waiting updates that hold each other back and reuse a clock with different
-    /// content (a buggy or hostile peer). yrs may panic merging them: never through `apply`, and
-    /// the set is dropped with a resync rather than left to stall.
+    /// content (a buggy or hostile peer). Merging them may panic yrs, and on wasm a panic aborts
+    /// the page uncaught (review R2-M3), so the clash is caught before any merge: the set is
+    /// dropped with a resync, never left to stall, and yrs never sees it.
     #[test]
     fn waiting_updates_that_reuse_a_clock_never_panic_the_receiver() {
         let (_, u) = edits(1, 3);
@@ -3600,9 +3601,15 @@ mod tests {
         let clash = q.insert_text(1, 2, "qqqqqqqqqqqq", &Map::new()).unwrap();
         let mut b = LiveDoc::seeded(&[block()]).unwrap();
         b.set_client(9).unwrap();
+        let count = || (crate::replica::MERGE_PANICS.with(std::cell::Cell::get), crate::replica::CLASHES.with(std::cell::Cell::get));
+        let (panics, clashes) = count();
         let first = b.apply(&clash);
         let second = b.apply(&gapped);
-        assert!(first.is_ok() && second.is_ok() || b.needs_resync() || b.damaged(), "{first:?} {second:?}");
+        assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+        assert_eq!(count().0, panics, "yrs was handed two updates that reuse a clock");
+        assert_eq!(count().1, clashes + 1, "the reused clock was not caught before the merge");
+        assert!(b.needs_resync(), "the set was not dropped with a resync");
+        assert!(!b.damaged());
     }
 
     /// Review R2-I2: a stuck set looked at again from the right place. An unrelated update
