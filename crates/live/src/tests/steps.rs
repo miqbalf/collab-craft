@@ -1132,3 +1132,56 @@ fn step_undo_takes_exactly_the_top_entry() {
     assert_eq!(b.line(1), "made");
     same(&[&a, &b, &room.saver]);
 }
+
+/// R2 ruling: the relay takes the first fenced submit under a step grant as the step. Typing
+/// from the grant on is held back: exactly one fenced submit goes out (the step), and the
+/// typing lands, unfenced, after the release.
+#[test]
+fn typing_during_the_drain_and_the_run_leaves_one_fenced_submit() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    let seq = room.relay.seq();
+    a.le.step_request("layout", false);
+    a.pump();
+    assert!(a.le.holding().is_some_and(|h| h.token.is_some()), "not granted yet");
+    // During the drain (Bob has not said he is ready).
+    a.set(2, "typed in the drain");
+    a.pump();
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    // During the run, flushed before the command.
+    a.set(2, "typed in the run");
+    run_step(&mut a, 1, "stepped").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    let ops: Vec<ServerMsg> = room.relay.ops().into_iter().skip(seq as usize).collect();
+    let steps: Vec<u64> = ops.iter().filter_map(|m| if let ServerMsg::Op { step, .. } = m { *step } else { None }).collect();
+    assert_eq!(steps, [token], "{ops:?}");
+    let at_step = ops.iter().position(|m| matches!(m, ServerMsg::Op { step: Some(_), .. })).unwrap();
+    assert!(ops.len() > at_step + 1, "the typing never went out: {ops:?}");
+    assert!(ops[..at_step].is_empty(), "typing went out before the step");
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    assert!(a.le.take_notices().is_empty());
+    assert_eq!((b.line(1), b.line(2)), ("stepped", "typed in the run"));
+    same(&[&a, &b, &room.saver]);
+}
+
+/// A step grant that ends before any step (the lease ran out in the drain) sends the typing
+/// held back behind it free: nothing typed is lost.
+#[test]
+fn typing_held_behind_a_grant_that_ends_before_the_step_goes_free() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("layout", false);
+    a.pump();
+    a.set(2, "typed in the drain");
+    a.pump();
+    room.relay.expire_step();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(answers(&mut a).last(), Some(&LockAnswer::Failed(StepFailure::Timeout)));
+    assert_eq!(b.line(2), "typed in the drain");
+    same(&[&a, &b, &room.saver]);
+}
