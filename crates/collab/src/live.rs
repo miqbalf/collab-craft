@@ -403,7 +403,7 @@ struct Fenced {
     next: Option<Parked>,
 }
 
-/// A local update, with this replica's own clock when it was made ([`Live::own_at`]). The
+/// A local update, with this replica's own clock when it was made ([`Live::own_ats`]). The
 /// bytes of an edit that only deletes do not say when it was made; the clock does, so a resend
 /// never merges such an edit into a group from before an own edit sent apart (review R2-I1).
 /// `None` where the replica cannot tell: the update is then judged by its bytes alone.
@@ -1035,15 +1035,16 @@ impl<H: Hub, R: Replica> Live<H, R> {
     {
         let doc = self.sound_doc()?;
         let updates = edit(doc).map_err(refusal)?;
+        let ats = self.own_ats(&updates);
         let mut sent = true;
-        for update in updates {
+        for (update, at) in updates.into_iter().zip(ats) {
             if self.broken {
                 // An update past the relay's cap broke the replica: the rest never goes out.
                 sent = false;
                 break;
             }
             self.edited = true;
-            if let Err(e) = self.send_update(&update) {
+            if let Err(e) = self.send_update_at(&update, at) {
                 log::warn!("collab: an update of a local edit did not go out: {e}");
                 sent = false;
             }
@@ -1559,7 +1560,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// already landed in this replica, which the room will never see, so the replica is
     /// broken too: carrying on would let the two drift apart for the rest of the session.
     fn send_update(&mut self, update: &[u8]) -> Result<()> {
-        let at = self.own_at(update);
+        let at = self.own_ats(&[update.to_vec()]).pop().flatten();
+        self.send_update_at(update, at)
+    }
+
+    /// [`Live::send_update`] of an update made at own clock `at`.
+    fn send_update_at(&mut self, update: &[u8], at: Option<u32>) -> Result<()> {
         match self.fence.as_mut() {
             None => self.send_with(update, at, None).map(|_| ()),
             Some(f) if f.unlocked || (f.stepped && !f.dead) => {
@@ -1581,18 +1587,26 @@ impl<H: Hub, R: Replica> Live<H, R> {
         }
     }
 
-    /// This replica's own clock when the local edit `update` was made, just now: where its own
-    /// blocks start, or, for an edit that writes none (it only deletes, which takes no clock),
-    /// the replica's own clock ([`Replica::own_clock`]). Several updates of one command are sent
-    /// after all of them were made, so a delete among them may be given a later clock than its
-    /// own; that only splits a resend group more, never joins one it should not.
-    fn own_at(&self, update: &[u8]) -> Option<u32> {
-        let own = u64::from(self.space?);
-        let shape = std::panic::catch_unwind(|| crate::walk::read(update)).ok().flatten()?;
-        match shape.blocks.get(&own).and_then(|ranges| ranges.first()) {
-            Some((start, _)) => Some(*start),
-            None => self.doc.as_ref().and_then(Replica::own_clock),
+    /// This replica's own clock when each of `updates` (the local edits of one command, in
+    /// order, all made just now) was made: where its own blocks start, or, for one that writes
+    /// none (it only deletes, which takes no clock), where the next one that writes blocks
+    /// starts, or else the replica's own clock now ([`Replica::own_clock`]). An update the walk
+    /// cannot read has none, and leaves the ones before it as they would be without it.
+    fn own_ats(&self, updates: &[Vec<u8>]) -> Vec<Option<u32>> {
+        let mut ats = vec![None; updates.len()];
+        let Some(own) = self.space.map(u64::from) else { return ats };
+        let mut next = self.doc.as_ref().and_then(Replica::own_clock);
+        for (at, update) in ats.iter_mut().zip(updates).rev() {
+            let Some(shape) = std::panic::catch_unwind(|| crate::walk::read(update)).ok().flatten() else { continue };
+            match shape.blocks.get(&own).and_then(|ranges| ranges.first()) {
+                Some((start, _)) => {
+                    *at = Some(*start);
+                    next = Some(*start);
+                }
+                None => *at = next,
+            }
         }
+        ats
     }
 
     /// Send the next queued edit under the fence, merged with the ones after it where they fit,
