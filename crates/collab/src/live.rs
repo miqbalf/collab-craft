@@ -412,6 +412,9 @@ struct Fenced {
 struct Parked {
     token: u64,
     lease_ms: u64,
+    /// The lease the relay named in this grant, `None` when it named none (then `lease_ms` is
+    /// the default this client times its fence by, and the app is told `None`).
+    granted_lease: Option<u64>,
     seq: Option<u64>,
     refreshed_at: Option<f64>,
 }
@@ -2157,7 +2160,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 true
             }
             Some(f) if f.scope == scope => {
-                f.next = Some(Parked { token, lease_ms, seq, refreshed_at: None });
+                f.next = Some(Parked { token, lease_ms, granted_lease, seq, refreshed_at: None });
                 let old = f.token;
                 self.kill_fence(old, work);
                 false
@@ -2278,7 +2281,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     scope: f.scope.clone(),
                     seq: next.seq,
                     token: Some(next.token),
-                    lease_ms: Some(next.lease_ms),
+                    lease_ms: next.granted_lease,
                 }));
                 if f.unlocked {
                     return;
@@ -2473,7 +2476,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                             scope: f.scope,
                             seq: next.seq,
                             token: Some(next.token),
-                            lease_ms: Some(next.lease_ms),
+                            lease_ms: next.granted_lease,
                         }));
                     }
                 }

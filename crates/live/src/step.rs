@@ -170,7 +170,12 @@ pub enum SendError {
     /// It was handed to the transport and the link failed: the room may have it. The replica
     /// keeps it; the room's answer settles it ([`LockAnswer::Ordered`], or [`LockAnswer::Failed`]
     /// after a take-back), or the replica is given up for a resync ([`StepFailure::Unsettled`]).
-    Unknown(StepFailure),
+    ///
+    /// The step is already in the undo history as its [`StepUndo`] mode said, with
+    /// `undo_steps` replica undo steps, as for [`StepSent::Sent`]: an app that keeps its own
+    /// record of steps (W1's `StepRecord.steps`) records that count now, and drops the record
+    /// only if the step is taken back.
+    Unknown { why: StepFailure, undo_steps: usize },
 }
 
 impl SendError {
@@ -178,7 +183,7 @@ impl SendError {
     #[must_use]
     pub fn why(self) -> StepFailure {
         match self {
-            SendError::NotSent(f) | SendError::Refused(f) | SendError::Unknown(f) => f,
+            SendError::NotSent(f) | SendError::Refused(f) | SendError::Unknown { why: f, .. } => f,
         }
     }
 }
@@ -399,7 +404,8 @@ enum Own {
     Running { token: u64 },
     /// Sent at `since`. After a rejoin `since` is the end of the join's catch-up (`None`
     /// until then), and the resend gets a whole lease for its answer.
-    Sent { token: u64, since: Option<f64>, rejoined: bool },
+    /// `rejoined` is when the last rejoin came; the wait for its catch-up is bounded by a lease.
+    Sent { token: u64, since: Option<f64>, rejoined: Option<f64> },
 }
 
 /// The pause this window is in.
@@ -547,8 +553,8 @@ impl Steps {
     pub fn sent(&mut self, outcome: Result<bool, SendError>, now: f64) {
         let Own::Running { token } = self.own else { return };
         match outcome {
-            Ok(true) | Err(SendError::Unknown(_)) => {
-                self.own = Own::Sent { token, since: Some(now), rejoined: false };
+            Ok(true) | Err(SendError::Unknown { .. }) => {
+                self.own = Own::Sent { token, since: Some(now), rejoined: None };
                 self.events.push(StepEvent::Sent { at_ms: now });
             }
             Ok(false) => {
@@ -767,7 +773,7 @@ impl Steps {
                 self.finish();
             }
             // The resend settles it; its answer is timed from the end of the catch-up.
-            Own::Sent { token, .. } => self.own = Own::Sent { token, since: None, rejoined: true },
+            Own::Sent { token, .. } => self.own = Own::Sent { token, since: None, rejoined: Some(now) },
             Own::Waiting => {
                 // A grant not run under yet is asked for again by `Ordered`.
                 self.token = None;
@@ -854,10 +860,12 @@ impl Steps {
         }
         let now = ctx.now;
         let lease = self.lease_ms.unwrap_or_else(|| ctx.lease()) as f64;
-        if let Own::Sent { since, .. } = &mut self.own
+        // After a rejoin the slack starts once the catch-up is over, or a lease after the
+        // rejoin at the latest: a catch-up that never ends does not hold the step for ever.
+        if let Own::Sent { since, rejoined: Some(at), .. } = &mut self.own
             && since.is_none()
-            && ctx.caught_up
             && ctx.connected
+            && (ctx.caught_up || now - *at >= lease)
         {
             *since = Some(now);
         }
@@ -868,7 +876,7 @@ impl Steps {
             }
             Own::Sent { since: Some(since), rejoined, .. }
                 if ctx.connected
-                    && if rejoined {
+                    && if rejoined.is_some() {
                         now - since >= lease + ORDER_SLACK_MS
                     } else {
                         now - self.granted_at >= lease + ORDER_SLACK_MS && now - since >= ORDER_SLACK_MS

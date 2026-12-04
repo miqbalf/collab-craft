@@ -1915,7 +1915,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             // Queued under the fence and handed over, then the hub failed: resent on the rejoin.
             Err(e) if self.live.unconfirmed_edits() > before => {
                 log::info!("live: a step went out as the link failed ({e}); the room settles it");
-                Err(SendError::Unknown(StepFailure::LinkLost))
+                Err(SendError::Unknown { why: StepFailure::LinkLost, undo_steps: 0 })
             }
             // In the replica and nowhere else (the merge failed): the replica is given up.
             Err(e) => {
@@ -1938,7 +1938,43 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             self.resync(app);
         }
         self.follow_carets(&*app);
-        outcome.map(|()| StepSent::Sent { undo_steps })
+        match outcome {
+            Ok(()) => Ok(StepSent::Sent { undo_steps }),
+            Err(SendError::Unknown { why, .. }) => Err(SendError::Unknown { why, undo_steps }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Undo (`redo` false) or redo this window's newest step as a step, on
+    /// [`LockAnswer::Drained`]: the replica undoes or redoes exactly the replica steps the top
+    /// entry of the history holds, then `extra` adds what the app needs beside it (the inverse
+    /// of its untracked extras, made untracked), and the whole leaves as the step's one op. The
+    /// entry moves to the other history. Prefer it to [`step_with`](Self::step_with) with
+    /// [`StepUndo::Undo`] or [`StepUndo::Redo`]: the two histories cannot drift. With nothing to
+    /// undo or redo and nothing from `extra`, it is [`StepSent::Unchanged`].
+    pub fn step_undo(
+        &mut self,
+        app: &mut impl LiveApp<K>,
+        redo: bool,
+        extra: impl FnOnce(&mut K::Replica) -> Result<Vec<Vec<u8>>, LiveError>,
+    ) -> Result<StepSent, SendError> {
+        let top = {
+            let s = lock(&self.shared);
+            if redo { s.redo.last().copied() } else { s.undo.last().copied() }
+        }
+        .unwrap_or(0);
+        let mode = if redo { StepUndo::Redo } else { StepUndo::Undo };
+        self.send_step(app, Vec::new(), false, mode, |replica, _, _| {
+            let mut out = Vec::new();
+            for _ in 0..top {
+                match if redo { replica.redo() } else { replica.undo() } {
+                    Some(update) => out.push(update),
+                    None => break,
+                }
+            }
+            out.extend(extra(replica).map_err(|e| LocalError::Failed(e.to_string()))?);
+            Ok(out)
+        })
     }
 
     /// Put a sent step into the undo history as `undo` says, counting the replica undo steps
@@ -1968,6 +2004,10 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             StepUndo::Undo => {
                 let was = s.undo.pop();
                 let n = added(true, was);
+                debug_assert!(
+                    depths.is_none() || was.is_none_or(|w| w == n),
+                    "a step undid {n} replica steps where the history's top entry holds {was:?}: use step_undo"
+                );
                 if n > 0 {
                     s.redo.push(n);
                 }
@@ -1976,6 +2016,10 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             StepUndo::Redo => {
                 let was = s.redo.pop();
                 let n = added(false, was);
+                debug_assert!(
+                    depths.is_none() || was.is_none_or(|w| w == n),
+                    "a step redid {n} replica steps where the history's top entry holds {was:?}: use step_undo"
+                );
                 if n > 0 {
                     s.undo.push(n);
                 }
