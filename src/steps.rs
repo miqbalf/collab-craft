@@ -277,6 +277,11 @@ impl StageError {
 }
 
 impl StepGrant {
+    /// What is left of the lease at `now`: when its timer ends the grant.
+    pub fn lease_left(&self, now: Instant) -> Duration {
+        (self.granted + self.lease).saturating_duration_since(now)
+    }
+
     pub fn new(holder: &str, uid: &str, token: u64, kind: Option<String>, lease: Duration, wait: Duration) -> StepGrant {
         StepGrant { holder: holder.to_owned(), uid: uid.to_owned(), token, kind, lease, granted: Instant::now(), wait, done: false, staging: None }
     }

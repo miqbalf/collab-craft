@@ -126,6 +126,9 @@ pub struct Bus {
     /// working again. For the tests of what a transient failure does.
     #[cfg(test)]
     pub fail_next_seq: u32,
+    /// Fail this many [`Bus::release_fenced`] calls the same way.
+    #[cfg(test)]
+    pub fail_next_release: u32,
     /// room -> the highest id space this relay granted or saw kept there, and when. The floor
     /// [`Bus::next_space`] adds to the counter, so a counter that lost its latest `INCR`s
     /// (an `everysec` AOF crash window, a lagging failover) never grants one again while this
@@ -172,6 +175,8 @@ impl Bus {
             lock_ttl: LOCK_TTL,
             #[cfg(test)]
             fail_next_seq: 0,
+            #[cfg(test)]
+            fail_next_release: 0,
             spaces: Arc::default(),
         })
     }
@@ -744,6 +749,14 @@ impl Bus {
             end
             return 0
         "#;
+        #[cfg(test)]
+        if self.fail_next_release > 0 {
+            self.fail_next_release -= 1;
+            return Err(BusError::Redis(redis::RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "injected: the bus did not answer",
+            ))));
+        }
         let outcome: i64 = match redis::Script::new(SCRIPT)
             .key(self.lock_key(room, scope))
             .key(self.fence_key(room, scope))

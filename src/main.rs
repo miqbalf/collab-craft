@@ -2283,7 +2283,17 @@ async fn on_lock(socket: SocketRef, Data(msg): Data<LockMsg>, State(relay): Stat
         let ahead = {
             let mut rooms = relay.rooms.lock().await;
             let room = relay.room(&mut rooms, &claims.rm);
-            if room.step().is_some_and(|g| g.holder == claims.pid) {
+            if let Some(g) = room.step().filter(|g| g.done) {
+                // Done, but not given back on the bus (it did not answer): the lease still
+                // holds the step until its timer, which then announces the release. Say when
+                // (review N-4); the asker keeps its place in the queue meanwhile.
+                let holder = g.holder.clone();
+                let retry = g.lease_left(now).max(std::time::Duration::from_millis(1));
+                if holder != claims.pid {
+                    room.note_step_wait(&claims.pid, now);
+                }
+                Some((holder, Some(retry)))
+            } else if room.step().is_some_and(|g| g.holder == claims.pid) {
                 Some((claims.pid.clone(), None))
             } else {
                 let ahead = room.step_queue_ahead(&claims.pid, now);
@@ -2478,10 +2488,12 @@ fn arm_step_timer(socket: SocketRef, relay: Arc<Relay>, claims: Claims, token: u
         if let Err(e) = released {
             tracing::warn!(error = %e, room = %claims.rm, token, "could not give a timed-out step back on the bus; its lease ends it");
         }
-        if grant.done {
-            return;
+        // A done grant's `done` release went out with its op. It lingered only because the bus
+        // did not take it back then, and askers since were refused in its name: tell the room
+        // the step is free now (review N-4).
+        if !grant.done {
+            steps::log::released(&claims.rm, &grant, "timeout");
         }
-        steps::log::released(&claims.rm, &grant, "timeout");
         let room_name = claims.room();
         let targets = match relay.io.get() {
             Some(io) => io.within(room_name.clone()),

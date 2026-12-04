@@ -1137,3 +1137,30 @@ async fn a_waiter_keeps_its_place_while_a_slow_step_runs() {
     assert_eq!(c.next("lock_denied").await["holder"], "bob", "bob lost his place during the step");
     assert!(b.take().await["token"].as_u64().is_some());
 }
+
+/// Review N-4: a step whose op was ordered but that the bus did not take back lingers until its
+/// lease ends. Meanwhile an asker is refused in its holder's name with `retry_ms` (the lease
+/// left), and the release is announced (`timeout`) when the timer ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_done_step_the_bus_kept_is_released_when_its_lease_ends() {
+    let lease = Duration::from_millis(1_500);
+    let Some(h) = start_with(StepConfig { lease, ..StepConfig::default() }).await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-done-kept").await;
+    let token = token_of(&a.take().await);
+    h.relay.bus.lock().await.fail_next_release = 1;
+    let mut text = Replica::seeded(1, "hello");
+    a.submit_step(1, text.insert(0, "x"), token).await;
+    assert_eq!(b.next("lock_released").await["reason"], "done");
+    assert_eq!(lease_holder(&h, &room).await.as_deref(), Some("alice"), "the bus kept the step");
+    b.ask("layout").await;
+    let denied = b.next("lock_denied").await;
+    assert_eq!(denied["holder"], "alice", "{denied}");
+    let retry = denied["retry_ms"].as_u64().expect("told when the lease ends");
+    assert!(retry > 0 && retry <= 1_500, "{denied}");
+    let released = b.next("lock_released").await;
+    assert_eq!((released["reason"].as_str(), released["token"].as_u64()), (Some("timeout"), Some(token)), "{released}");
+    assert_eq!(lease_holder(&h, &room).await, None);
+    b.ask("layout").await;
+    assert!(b.next("lock_granted").await["token"].as_u64().is_some());
+}
