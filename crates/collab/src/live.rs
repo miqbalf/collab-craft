@@ -307,16 +307,46 @@ const LOCK_RETRIES: u32 = 5;
 /// (`GIVE_UP_MS`), so nothing is asked for after the app stopped waiting.
 const LOCK_RETRY_MOST_MS: f64 = 10_000.0;
 
+/// The relay refuses a step op that reaches it with less than min(this, lease / 4) of the lease
+/// left (`fenced`): its fence margin.
+pub const FENCE_MARGIN_MS: f64 = 1_000.0;
+/// The least round trip a holder allows for its op to reach the relay, whatever it measured.
+pub const MIN_ROUND_TRIP_MS: f64 = 250.0;
+/// The most a measured round trip counts for (a grant held up behind a long catch-up is not
+/// the link's speed).
+pub const MAX_ROUND_TRIP_MS: f64 = 2_000.0;
+
+/// How much of a step's lease must be left for its op to be sent: the relay's fence margin,
+/// min([`FENCE_MARGIN_MS`], lease / 4), plus one round trip (`round_trip`, the grant's, clamped
+/// to [`MIN_ROUND_TRIP_MS`]..[`MAX_ROUND_TRIP_MS`]).
+pub fn step_send_guard(lease_ms: f64, round_trip: Option<f64>) -> f64 {
+    FENCE_MARGIN_MS.min(lease_ms / 4.0) + round_trip.map_or(MIN_ROUND_TRIP_MS, |rt| rt.clamp(MIN_ROUND_TRIP_MS, MAX_ROUND_TRIP_MS))
+}
+
+/// The lock requests of one scope on the wire ([`Live::lock_asks`]).
+#[derive(Debug, Default)]
+struct LockAsks {
+    /// Sent and not answered yet.
+    out: u32,
+    /// Of those, the ones sent before the scope was last given back ([`Live::unlock`]): their
+    /// answers come first, and are nobody's any more.
+    stale: u32,
+    /// When the last one went, on [`Live::retry_clock`].
+    sent_at: Option<f64>,
+    /// From the last request sent to its grant, in milliseconds, for the last grant.
+    round_trip: Option<f64>,
+}
+
 /// A lock request sent and not answered yet: sent again when the relay refuses it for now.
 struct AskedLock {
     /// The request as it went, sent again as it is.
     msg: ClientMsg,
     /// How many refusals for now it has had.
     tries: u32,
-    /// When it was first asked for, on [`now_ms`].
+    /// When it was first asked for, on [`Live::retry_clock`].
     first_at: Option<f64>,
-    /// Refused for now: send it again at this time on [`now_ms`] (`None` with no clock: the
-    /// next pump).
+    /// Refused for now: send it again at this time on [`Live::retry_clock`] (`None` with no
+    /// clock: the next pump).
     again: Option<Option<f64>>,
 }
 
@@ -417,6 +447,11 @@ struct Fenced {
     refreshed_at: Option<f64>,
     /// A newer grant of this scope that starts its fence once this one ends.
     next: Option<Parked>,
+    /// For a step grant, on [`Live::retry_clock`]: the last moment its op may still be sent
+    /// ([`step_send_guard`] before the lease ends). A staged step checks it again right before
+    /// its commit, which may go out well after the step was made (behind earlier fenced edits,
+    /// or many parts).
+    send_by: Option<f64>,
 }
 
 /// A local update, with this replica's own clock when it was made ([`Live::own_ats`]). The
@@ -436,6 +471,7 @@ struct Parked {
     granted_lease: Option<u64>,
     seq: Option<u64>,
     refreshed_at: Option<f64>,
+    send_by: Option<f64>,
 }
 
 /// What a queued edit under a fence is.
@@ -485,6 +521,7 @@ impl Fenced {
             lease_ms,
             refreshed_at: None,
             next: None,
+            send_by: None,
         }
     }
 
@@ -645,6 +682,12 @@ pub struct Live<H, R: Replica = LiveDoc> {
     retry_wait: Duration,
     /// Lock requests not answered yet, by scope: one refused for now goes again.
     asked_locks: std::collections::BTreeMap<String, AskedLock>,
+    /// Lock requests on the wire, by scope. The relay answers one link's lock messages in
+    /// order, so after an unlock the next answers are those of the requests sent before it: a
+    /// grant among them was already given back by that unlock (or is not wanted), so it is
+    /// released again under its own token and never adopted; a refusal among them is dropped.
+    /// The app's next request is then answered on its own (review INT I-1).
+    lock_asks: std::collections::BTreeMap<String, LockAsks>,
     /// This replica joined a room that lost its history holding nothing from before, so the
     /// file it seeded is not the room's: it takes no edit until the room's snapshot restarts it.
     awaiting_snapshot: bool,
@@ -719,6 +762,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             clock: None,
             retry_wait: RETRY_FIRST,
             asked_locks: std::collections::BTreeMap::new(),
+            lock_asks: std::collections::BTreeMap::new(),
             awaiting_snapshot: false,
             told_lost: false,
             fence: None,
@@ -969,8 +1013,15 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// They go **into** the step's op, ahead of the step's own updates, so the op is everything
     /// this replica made since the grant and depends on nothing unsent: a peer applies it whole
     /// on arrival. They stay their own undo steps (the app counted them when it sent them); only
-    /// what `edit` adds counts as the step's. The step is one run of this replica's clocks, so it
-    /// never spans a hole. A step that makes nothing leaves them held, to go free at the unlock.
+    /// what `edit` adds counts as the step's. A step that makes nothing leaves them held, to go
+    /// free at the unlock.
+    ///
+    /// The op also carries this replica's free edits still unconfirmed, merged as they are, not
+    /// by the hole rule of [`Live::chunked_own`]: an own edit the room ordered alone while an
+    /// earlier one is unconfirmed leaves a hole in the op's clocks (the D0 shape). That is safe
+    /// only because every peer of a step room applies such an update (the receiver's hole fix):
+    /// a peer without the `steps` cap blocks steps (`old_peer`), and every build with `steps`
+    /// has the fix.
     ///
     /// Past the room's [`StepCaps::max_bytes`] (the decoded update), a room that stages
     /// ([`StepCaps::multipart`]) gets it as [`ClientMsg::StagePart`]s and one
@@ -1239,7 +1290,39 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// Send a lock request, kept until it is answered so that a refusal for now sends it again.
     fn ask_lock(&mut self, scope: &str, msg: ClientMsg) -> Result<()> {
         self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, first_at: self.retry_clock(), again: None });
-        self.hub.send(msg)
+        self.hub.send(msg)?;
+        self.lock_sent(scope);
+        Ok(())
+    }
+
+    /// A lock request for `scope` went out.
+    fn lock_sent(&mut self, scope: &str) {
+        let now = self.retry_clock();
+        let asks = self.lock_asks.entry(scope.to_owned()).or_default();
+        asks.out += 1;
+        asks.sent_at = now;
+    }
+
+    /// The relay answered a lock request for `scope` (`granted` when with a grant). Whether the
+    /// answer is a stale one's ([`Live::lock_asks`]): one asked before the scope was given back.
+    fn lock_answered(&mut self, scope: &str, granted: bool) -> bool {
+        let now = self.retry_clock();
+        let Some(asks) = self.lock_asks.get_mut(scope) else { return false };
+        asks.out = asks.out.saturating_sub(1);
+        if asks.stale > 0 {
+            asks.stale -= 1;
+            return true;
+        }
+        if granted {
+            asks.round_trip = now.zip(asks.sent_at).map(|(now, at)| now - at);
+        }
+        false
+    }
+
+    /// From the last lock request for `scope` actually sent (a refusal for now sends it again)
+    /// to its grant, in milliseconds, for the last grant; `None` before one, or with no clock.
+    pub fn lock_round_trip(&self, scope: &str) -> Option<f64> {
+        self.lock_asks.get(scope).and_then(|a| a.round_trip)
     }
 
     /// The relay refused the lock request for `scope` for now. Schedules it again and says so,
@@ -1268,18 +1351,19 @@ impl<H: Hub, R: Replica> Live<H, R> {
             return;
         }
         let now = self.retry_clock();
-        let due: Vec<ClientMsg> = self
+        let due: Vec<(String, ClientMsg)> = self
             .asked_locks
-            .values_mut()
-            .filter(|a| matches!(a.again, Some(at) if at.is_none_or(|at| now.is_none_or(|now| now >= at))))
-            .map(|a| {
+            .iter_mut()
+            .filter(|(_, a)| matches!(a.again, Some(at) if at.is_none_or(|at| now.is_none_or(|now| now >= at))))
+            .map(|(scope, a)| {
                 a.again = None;
-                a.msg.clone()
+                (scope.clone(), a.msg.clone())
             })
             .collect();
-        for msg in due {
-            if let Err(e) = self.hub.send(msg) {
-                log::warn!("collab: a lock request refused for now could not be sent again: {e}");
+        for (scope, msg) in due {
+            match self.hub.send(msg) {
+                Ok(()) => self.lock_sent(&scope),
+                Err(e) => log::warn!("collab: a lock request refused for now could not be sent again: {e}"),
             }
         }
     }
@@ -1326,8 +1410,35 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// (a submit's, a lock request's) waits out its backoff on it. Without one the link uses
     /// [`now_ms`]. A host that runs its other timers on a clock of its own (a test's, a worker's)
     /// gives the same one here, so every wait of the link moves together.
+    ///
+    /// The clock must only move forward, and must move: a backoff waits for it. One set while
+    /// a backoff waits moves that wait onto the new clock: a resend refused for now goes at the
+    /// next pump, and a lock request keeps what is left of its wait and of its time to ask.
     pub fn set_clock(&mut self, clock: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>) {
+        let was = self.retry_clock();
         self.clock = Some(clock);
+        let now = self.retry_clock();
+        // On the new clock: `at` was on the old one (`None`: unknown there, so from now).
+        let rebase = |at: Option<f64>| match (at, was) {
+            (Some(at), Some(was)) => now.map(|now| now + (at - was)),
+            _ => now,
+        };
+        self.retry_at = None;
+        for asked in self.asked_locks.values_mut() {
+            asked.first_at = rebase(asked.first_at);
+            if let Some(again) = asked.again.as_mut() {
+                *again = again.and_then(|at| rebase(Some(at)));
+            }
+        }
+        for asks in self.lock_asks.values_mut() {
+            asks.sent_at = asks.sent_at.and_then(|at| rebase(Some(at)));
+        }
+        if let Some(f) = self.fence.as_mut() {
+            f.send_by = f.send_by.and_then(|at| rebase(Some(at)));
+            if let Some(next) = f.next.as_mut() {
+                next.send_by = next.send_by.and_then(|at| rebase(Some(at)));
+            }
+        }
     }
 
     /// Now on [`Live::set_clock`]'s clock, else on [`now_ms`].
@@ -1347,8 +1458,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// and edits made meanwhile wait behind them. A dead fence (the grant was lost) ends here,
     /// once what the relay did not order is taken back.
     pub fn unlock(&mut self, scope: &str) -> Result<()> {
-        // A request still being asked again is given up with the lock.
+        // A request still being asked again is given up with the lock, and those on the wire
+        // are answered for nobody (review INT I-1).
         self.asked_locks.remove(scope);
+        if let Some(asks) = self.lock_asks.get_mut(scope) {
+            asks.stale = asks.out;
+        }
         let token = self.grants.get(scope).copied();
         match self.fence.as_mut() {
             Some(f) if f.scope == scope => {
@@ -1562,6 +1677,11 @@ impl<H: Hub, R: Replica> Live<H, R> {
             self.resend_fenced(stages);
         }
         self.asked_locks.clear();
+        // Requests on the old link are never answered on this one.
+        for asks in self.lock_asks.values_mut() {
+            asks.out = 0;
+            asks.stale = 0;
+        }
         self.retrying.clear();
         self.retry_at = None;
         self.joined_once = true;
@@ -1736,7 +1856,19 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if let Some(f) = self.fence.as_mut() {
             f.queue = queue;
         }
-        let local = self.send_fenced_one(&first, kind, fence);
+        let local = self.send_fenced_one(&first, kind, fence.clone(), true);
+        if matches!(local, Ok(None)) && kind != Queued::Edit {
+            // Too late to commit: never ordered now, so the step is taken back with the fence.
+            if let Some(f) = self.fence.as_mut() {
+                f.inflight = Some(InFlight { update: first, kind, locals: Vec::new() });
+                f.retry = true;
+            }
+            log::info!("collab: too little of the step's lease is left to commit it; taking it back");
+            let mut work = Vec::new();
+            self.lose_fence(&fence.scope, fence.token, &mut work);
+            self.deferred.extend(work);
+            return Ok(());
+        }
         // Kept unless it never left for good (too large: the replica broke, and the fence went
         // with it). One the hub could not send goes again after the backoff, or on the rejoin.
         if let Some(f) = self.fence.as_mut() {
@@ -1782,7 +1914,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             self.refuse_step(&fence.scope, fence.token, "the room no longer takes a step in parts".to_owned());
             return;
         }
-        match self.send_fenced_one(&update, kind, fence) {
+        match self.send_fenced_one(&update, kind, fence, false) {
             Ok(Some(local)) => {
                 if let Some(f) = self.fence.as_mut() {
                     f.sent.insert(local);
@@ -1807,14 +1939,30 @@ impl<H: Hub, R: Replica> Live<H, R> {
 
     /// Send one edit under `fence` as `kind` says: one submit, or a staged step's parts and its
     /// commit (sent again whole on a retry or a rejoin: the relay drops parts the commit did not
-    /// order). Returns the counter the relay will echo.
-    fn send_fenced_one(&mut self, update: &[u8], kind: Queued, fence: Fence) -> Result<Option<u64>> {
+    /// order). Returns the counter the relay will echo; with `first` (not a resend, which the
+    /// relay's own margin judges), `None` for a staged step too late to commit
+    /// ([`Fenced::send_by`]).
+    fn send_fenced_one(&mut self, update: &[u8], kind: Queued, fence: Fence, first: bool) -> Result<Option<u64>> {
         let Queued::Staged { part_bytes } = kind else { return self.send_with(update, None, Some(fence)) };
         let parts: Vec<&[u8]> = update.chunks(part_bytes.max(1)).collect();
         let of = u32::try_from(parts.len()).map_err(|_| Error::Refused("a step in too many parts".to_owned()))?;
         for (n, part) in (1..=of).zip(parts) {
             let msg = ClientMsg::StagePart { doc: self.wire.doc().to_owned(), grant: fence.token, n, of, bytes: update_to_wire(part) };
             self.hub.send(msg)?;
+        }
+        // The parts took their time, or the step waited behind earlier fenced edits: too little
+        // of the lease may be left for the commit to reach the relay. Then it is not sent (the
+        // relay drops the parts with the grant), and the step is taken back.
+        if first
+            && self
+                .fence
+                .as_ref()
+                .filter(|f| f.token == fence.token)
+                .and_then(|f| f.send_by)
+                .zip(self.retry_clock())
+                .is_some_and(|(by, now)| now >= by)
+        {
+            return Ok(None);
         }
         let (local, commit) = self.wire.commit(fence.token);
         self.hub.send(commit)?;
@@ -2302,6 +2450,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn fenced_grant(&mut self, scope: &str, seq: Option<u64>, token: u64, granted_lease: Option<u64>, work: &mut Vec<Work<R::Change>>) {
         self.grants.insert(scope.to_owned(), token);
         let lease_ms = granted_lease.unwrap_or(DEFAULT_LEASE_MS);
+        let send_by = self.step_send_by(scope, lease_ms);
         let announce = match self.fence.as_mut() {
             Some(f) if f.scope == scope && f.token == token => {
                 // The same grant again (a refresh of the same holder): the lease is fresh.
@@ -2310,7 +2459,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 true
             }
             Some(f) if f.scope == scope => {
-                f.next = Some(Parked { token, lease_ms, granted_lease, seq, refreshed_at: None });
+                f.next = Some(Parked { token, lease_ms, granted_lease, seq, refreshed_at: None, send_by });
                 let old = f.token;
                 self.kill_fence(old, work);
                 false
@@ -2320,7 +2469,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 true
             }
             None => {
-                self.start_fence(scope, token, lease_ms);
+                self.start_fence(scope, token, lease_ms, send_by);
                 true
             }
         };
@@ -2330,9 +2479,19 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.settle_fence(work);
     }
 
-    fn start_fence(&mut self, scope: &str, token: u64, lease_ms: u64) {
+    fn start_fence(&mut self, scope: &str, token: u64, lease_ms: u64, send_by: Option<f64>) {
         let base = self.doc.as_ref().filter(|_| !self.broken && !self.awaiting_snapshot).map(Replica::state);
-        self.fence = Some(Fenced::new(scope, token, lease_ms, base));
+        let mut fence = Fenced::new(scope, token, lease_ms, base);
+        fence.send_by = send_by;
+        self.fence = Some(fence);
+    }
+
+    /// For a step grant of `lease_ms` granted now: the last moment its op may be sent
+    /// ([`Fenced::send_by`]). `None` for other scopes, or with no clock.
+    fn step_send_by(&self, scope: &str, lease_ms: u64) -> Option<f64> {
+        let lease = lease_ms as f64;
+        let guard = step_send_guard(lease, self.lock_round_trip(scope));
+        self.retry_clock().filter(|_| scope == STEP_SCOPE).map(|now| now + lease - guard)
     }
 
     /// The grant `token` of `scope` is gone (an edit under it was refused, or a refresh found
@@ -2438,7 +2597,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 self.end_fence(&f);
             }
             if let Some(next) = f.next {
-                self.start_fence(&f.scope, next.token, next.lease_ms);
+                self.start_fence(&f.scope, next.token, next.lease_ms, next.send_by);
                 if let Some(started) = self.fence.as_mut() {
                     started.refreshed_at = next.refreshed_at;
                 }
@@ -2661,6 +2820,20 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
             }
             Effect::LockHeld { scope, seq, token, lease_ms } => {
+                if self.lock_answered(&scope, true)
+                    && let Some(token) = token
+                {
+                    // Asked for before the scope was given back: nobody waits for it. The
+                    // unlock that gave it back may have reached the relay first (then this
+                    // releases nothing) or not; either way the grant goes back under its own
+                    // token, so it never releases the grant the next request gets.
+                    log::info!("collab: {scope} was granted ({token}) for a request given up; giving it back");
+                    let msg = self.wire.release_grant(&scope, Some(token));
+                    if let Err(e) = self.hub.send(msg) {
+                        log::debug!("collab: the unlock of a grant given up was not sent: {e}");
+                    }
+                    return;
+                }
                 self.asked_locks.remove(&scope);
                 match token {
                     Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
@@ -2674,6 +2847,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 work.push(Work::Lock(LockEvent::HeldByOther { scope, holder, kind, token, lease_ms }));
             }
             Effect::LockFailed { scope, code, detail, reason, retry_ms } => {
+                if self.lock_answered(&scope, false) {
+                    log::debug!("collab: a refusal of a lock request given up: {detail}");
+                    return;
+                }
                 if code.as_deref() == Some(RETRY) && self.retry_lock(&scope, retry_ms) {
                     log::info!("collab: the relay refused the lock on {scope} for now; asking again: {detail}");
                     return;
@@ -2685,6 +2862,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Effect::StepOrdered { token, seq } => work.push(Work::Lock(LockEvent::StepOrdered { token, seq })),
             Effect::RoomCaps { step } => work.push(Work::RoomCaps { step }),
             Effect::LockRefused { scope, holder, retry_ms } => {
+                if self.lock_answered(&scope, false) {
+                    log::debug!("collab: a denial of a lock request given up");
+                    return;
+                }
                 self.asked_locks.remove(&scope);
                 work.push(Work::Lock(LockEvent::Denied { scope, holder, retry_ms }));
             }
@@ -4125,6 +4306,226 @@ mod tests {
             assert!(!b.needs_resync());
             assert_eq!(text_of(&b), text_of(&a), "the peer is stuck behind updates it holds");
         }
+    }
+
+    /// A step op spans a hole in its own clocks (review INT M-6): an own edit ordered alone
+    /// while an earlier one is still unconfirmed sits between that earlier edit, which the op
+    /// carries, and the step. Only a receiver with the hole fix applies it; every peer of a step
+    /// room has one (a peer without the `steps` cap blocks steps), and it lands whole in either
+    /// order with the edit ordered alone.
+    #[test]
+    fn a_step_op_across_an_own_edit_ordered_alone_is_applied_by_a_new_receiver() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes: 1 << 20, multipart: false, ..StepCaps::default() }),
+        });
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 9, " two", &Map::new())).unwrap();
+        let sent = hub.submits();
+        assert_eq!(sent.len(), 2);
+        // " one" is refused for now, " two" is ordered alone: the hole.
+        hub.deliver(refusal(sent[0].0, RETRY));
+        hub.deliver(ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq: 1,
+            origin: "p1".to_owned(),
+            local: Some(sent[1].0),
+            command: CRDT_TEXT.to_owned(),
+            params: sent[1].1.clone(),
+            scope: None,
+            step: None,
+        });
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(1),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        a.pump();
+        assert_eq!(a.fence().map(|f| f.token), Some(4));
+        a.step_edit(|d| Ok(vec![d.insert_text(1, 13, " three", &Map::new())?])).unwrap();
+        let step = hub.submits().last().cloned().expect("no step op").1;
+        let shape = crate::walk::read(&updates_of(&step)[0]).unwrap();
+        assert!(shape.blocks.values().any(|r| r.len() > 1), "the step op was meant to span the hole: {:?}", shape.blocks);
+        for order in [[&sent[1].1, &step], [&step, &sent[1].1]] {
+            let mut b = LiveDoc::seeded(&[block()]).unwrap();
+            b.set_client(2).unwrap();
+            for params in order {
+                for u in updates_of(params) {
+                    b.apply(&u).unwrap();
+                }
+            }
+            assert!(!b.needs_resync());
+            assert_eq!(text_of(&b), "hello one two three", "a new receiver is stuck behind the step op");
+        }
+    }
+
+    /// A clock a test moves by hand, for [`Live::set_clock`].
+    fn hand_clock(at: f64) -> (std::sync::Arc<std::sync::Mutex<f64>>, std::sync::Arc<dyn Fn() -> f64 + Send + Sync>) {
+        let now = std::sync::Arc::new(std::sync::Mutex::new(at));
+        let read = std::sync::Arc::clone(&now);
+        (now, std::sync::Arc::new(move || *read.lock().unwrap()))
+    }
+
+    /// A replica joined as `p1` in a room that takes steps, holding nothing.
+    fn step_room() -> (Flaky, Live<Flaky>) {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes: 1 << 20, multipart: false, ..StepCaps::default() }),
+        });
+        live.pump();
+        (hub, live)
+    }
+
+    fn step_granted(token: u64) -> ServerMsg {
+        ServerMsg::LockGranted { doc: "d".to_owned(), scope: STEP_SCOPE.to_owned(), seq: Some(0), token: Some(token), lease_ms: Some(10_000) }
+    }
+
+    fn step_denied(holder: &str) -> ServerMsg {
+        ServerMsg::LockDenied { doc: "d".to_owned(), scope: STEP_SCOPE.to_owned(), holder: holder.to_owned(), retry_ms: None }
+    }
+
+    fn step_retry(retry_ms: u64) -> ServerMsg {
+        ServerMsg::Error {
+            doc: "d".to_owned(),
+            detail: "the lock service did not answer".to_owned(),
+            local: None,
+            code: Some(RETRY.to_owned()),
+            scope: Some(STEP_SCOPE.to_owned()),
+            reason: None,
+            retry_ms: Some(retry_ms),
+        }
+    }
+
+    fn step_asks(hub: &Flaky) -> usize {
+        hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Lock { scope, .. } if scope == STEP_SCOPE)).count()
+    }
+
+    /// Review INT I-1: the answer to a step request sent before the scope was given back is
+    /// nobody's. A grant is given back under its own token and never announced or fenced; a
+    /// refusal is dropped. The next request's answer is the one taken.
+    #[test]
+    fn the_answer_to_a_request_given_up_is_nobody_s() {
+        for denied_first in [false, true] {
+            let (hub, mut live) = step_room();
+            live.lock_step("table", false).unwrap();
+            live.unlock(STEP_SCOPE).unwrap();
+            live.lock_step("table", false).unwrap();
+            hub.0.borrow_mut().sent.clear();
+            hub.deliver(if denied_first { step_denied("p9") } else { step_granted(4) });
+            let work = live.pump();
+            assert!(!work.iter().any(|w| matches!(w, Work::Lock(_))), "the answer to a request given up was told: {work:?}");
+            assert!(live.fence().is_none());
+            let sent = std::mem::take(&mut hub.0.borrow_mut().sent);
+            if denied_first {
+                assert!(sent.is_empty(), "{sent:?}");
+            } else {
+                assert!(matches!(sent.as_slice(), [ClientMsg::Unlock { token: Some(4), .. }]), "not given back under its token: {sent:?}");
+            }
+            hub.deliver(step_granted(5));
+            let work = live.pump();
+            assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Granted { token: Some(5), .. }))), "{work:?}");
+            assert_eq!(live.fence().map(|f| f.token), Some(5));
+        }
+    }
+
+    /// Review INT M-9: a step denial naming this client itself (its own last step still
+    /// ending) records no remote holder.
+    #[test]
+    fn a_denial_naming_itself_is_no_remote_holder() {
+        let (hub, mut live) = step_room();
+        live.lock_step("table", false).unwrap();
+        hub.deliver(step_denied("p1"));
+        live.pump();
+        assert!(live.remote_lock(STEP_SCOPE).is_none(), "{:?}", live.remote_lock(STEP_SCOPE));
+        live.lock_step("table", false).unwrap();
+        hub.deliver(step_denied("p2"));
+        live.pump();
+        assert_eq!(live.remote_lock(STEP_SCOPE).map(|l| l.holder.as_str()), Some("p2"));
+    }
+
+    /// Review INT M-7: a clock set while a lock request waits out a refusal for now moves that
+    /// wait onto the new clock (here from a wall clock to a page's), so it still goes.
+    #[test]
+    fn a_clock_set_during_a_backoff_keeps_the_wait() {
+        let (hub, mut live) = step_room();
+        let (wall, wall_clock) = hand_clock(1.7e12);
+        live.set_clock(wall_clock);
+        live.lock_step("table", false).unwrap();
+        hub.deliver(step_retry(1_000));
+        live.pump();
+        *wall.lock().unwrap() += 400.0;
+        let (page, page_clock) = hand_clock(10.0);
+        live.set_clock(page_clock);
+        live.pump();
+        assert_eq!(step_asks(&hub), 1, "asked again before the wait");
+        *page.lock().unwrap() += 600.0;
+        live.pump();
+        assert_eq!(step_asks(&hub), 2, "the wait never ended on the new clock");
+    }
+
+    /// Review INT M-4: the round trip is measured from the request that was answered (the one
+    /// sent again after a refusal for now), not from the first.
+    #[test]
+    fn the_round_trip_counts_from_the_last_request_sent() {
+        let (hub, mut live) = step_room();
+        let (now, clock) = hand_clock(0.0);
+        live.set_clock(clock);
+        live.lock_step("table", false).unwrap();
+        hub.deliver(step_retry(1_000));
+        live.pump();
+        *now.lock().unwrap() = 1_000.0;
+        live.pump();
+        assert_eq!(step_asks(&hub), 2);
+        *now.lock().unwrap() = 1_120.0;
+        hub.deliver(step_granted(4));
+        live.pump();
+        assert_eq!(live.lock_round_trip(STEP_SCOPE), Some(120.0));
+    }
+
+    /// Review INT M-4: a staged step whose commit would go with too little of the lease left
+    /// is not committed: it is taken back with the grant.
+    #[test]
+    fn a_staged_step_too_late_to_commit_is_taken_back() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        let (now, clock) = hand_clock(0.0);
+        live.set_clock(clock);
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes: 64, multipart: true, ..StepCaps::default() }),
+        });
+        live.pump();
+        live.lock_step("table", false).unwrap();
+        hub.deliver(step_granted(4));
+        live.pump();
+        assert_eq!(live.fence().map(|f| f.token), Some(4));
+        // The guard is min(1 s, lease / 4) plus the least round trip: 1.25 s before the end.
+        *now.lock().unwrap() = 10_000.0 - 1_250.0;
+        live.step_edit(|d| Ok(vec![d.insert_text(1, 5, &" more".repeat(40), &Map::new())?])).unwrap();
+        let sent = hub.0.borrow().sent.clone();
+        assert!(sent.iter().any(|m| matches!(m, ClientMsg::StagePart { .. })), "the step was not staged");
+        assert!(!sent.iter().any(|m| matches!(m, ClientMsg::Commit { .. })), "committed too late");
+        let work = live.pump();
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { token: 4, .. }))), "{work:?}");
+        live.unlock(STEP_SCOPE).unwrap();
+        live.pump();
+        assert_eq!(text(&live), "hello", "the step was not taken back");
     }
 
     // ---- The step send path (`Live::step_edit`) ------------------------------------------------

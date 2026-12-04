@@ -210,12 +210,15 @@ impl StepWatch {
                 };
                 Some(StepRecord { seq: *seq, token: *token, user, kind, at })
             }
-            // A step that ended without an op (the holder left, the lease ran out) is no change.
-            // The release names no token: with one grant waiting it is that one; otherwise the
+            // A step that ended without an op (given back, the lease ran out, the holder left)
+            // is no change. A release naming its grant drops exactly that one. One naming none
+            // (`left`, or an older relay) with one grant waiting is that one; otherwise the
             // bound above clears the rest.
-            LockEvent::Released { scope, reason: Some(reason), .. } if scope == STEP_SCOPE && *reason != ReleaseReason::Done => {
-                if self.holders.len() == 1 {
-                    self.holders.clear();
+            LockEvent::Released { scope, reason: Some(reason), token, .. } if scope == STEP_SCOPE && *reason != ReleaseReason::Done => {
+                match token {
+                    Some(token) => self.holders.retain(|(t, ..)| t != token),
+                    None if self.holders.len() == 1 => self.holders.clear(),
+                    None => {}
                 }
                 None
             }
@@ -491,6 +494,21 @@ mod tests {
         assert_eq!(w.see(&tokenless, 0), None);
         let rec = w.see(&LockEvent::StepOrdered { token: 3, seq: 9 }, 0).expect("a record");
         assert_eq!(rec.user, None, "a part hold is not remembered as the step's holder");
+    }
+
+    /// Review INT M-8: a release naming its grant drops exactly that grant's holder; one naming
+    /// none drops the only one waiting.
+    #[test]
+    fn a_release_drops_exactly_the_grant_it_names() {
+        let released = |token| LockEvent::Released { scope: STEP_SCOPE.into(), reason: Some(ReleaseReason::Timeout), seq: None, token };
+        let mut w = StepWatch::default();
+        w.see(&held(1, "alice~1", Some("table")), 0);
+        w.see(&held(2, "bob~2", Some("table")), 0);
+        assert_eq!(w.see(&released(Some(1)), 0), None);
+        assert_eq!(w.see(&LockEvent::StepOrdered { token: 2, seq: 5 }, 0).and_then(|r| r.user).as_deref(), Some("bob"));
+        w.see(&held(3, "carol~3", None), 0);
+        w.see(&released(None), 0);
+        assert!(w.holders.is_empty(), "a tokenless release left the only grant");
     }
 
     #[test]

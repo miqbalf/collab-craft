@@ -309,10 +309,11 @@ impl<P> Ordered<P> {
 
     /// Ask again now, while refused: the refusal said when (`retry_ms`) and that time came with
     /// no release (the step goes to a waiter that may never claim it, or a done step's lease
-    /// still holds it). The wait for the lock still counts from the request.
-    pub fn ask_again(&mut self) -> Vec<Action> {
+    /// still holds it). The wait for the lock still counts from the request: past
+    /// [`GIVE_UP_MS`] nothing is asked (the next [`poll`](Self::poll) gives up).
+    pub fn ask_again(&mut self, now_ms: f64) -> Vec<Action> {
         match self.state {
-            State::Denied { .. } => {
+            State::Denied { .. } if now_ms - self.since <= GIVE_UP_MS => {
                 self.state = State::Asking;
                 self.released_early = false;
                 self.asked = true;

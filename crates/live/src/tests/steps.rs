@@ -1095,6 +1095,7 @@ fn a_catch_up_that_never_ends_does_not_hold_a_sent_step() {
         caps: Some(&caps),
         caught_up,
         backlog_bytes: 0,
+        lock_round_trip: None,
     };
     let mut s = Steps::new();
     s.tick(vec![Feed::Joined { step_lock: None }], &ctx(0.0, true));
@@ -1630,4 +1631,195 @@ fn a_step_past_the_room_s_total_is_refused_before_any_part() {
     assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
     assert!(room.relay.staged_parts().0 >= 2, "not staged");
     same(&[&a, &b, &room.saver]);
+}
+
+/// Review INT I-1: bob gives up while the grant for his request is still on its way, and asks
+/// again at once. The late grant was already given back by his give-up: it is given back again
+/// under its own token, never taken, and his new request is answered on its own. Returns the
+/// room, alice, bob (asking again) and the late grant's token. With `busy`, alice holds the step
+/// when bob asks again.
+fn give_up_with_a_grant_in_flight(busy: bool) -> (Room, Window, Window, MemHub, u64) {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let (mut b, bhub) = join_with_hub(&room.relay, &room.clock, "bob", Access::Edit, &[craft_collab::CAP_STEPS]);
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("refs", true);
+    let ta = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    b.le.step_request("table", false);
+    pump_all(&mut [&mut b]);
+    assert_eq!(answers(&mut b), [LockAnswer::Busy { holder: "alice name".to_owned() }]);
+
+    // Alice's step lands; bob asks again on its release, and the relay grants him. The grant
+    // is held on the way.
+    run_step(&mut a, 1, "A").unwrap();
+    a.pump();
+    room.saver.pump();
+    b.pump();
+    let mut held = room.relay.take_lock_msgs(&bhub);
+    let late = held
+        .iter()
+        .find_map(|m| match m {
+            ServerMsg::LockGranted { token, .. } => *token,
+            _ => None,
+        })
+        .expect("bob was not granted");
+    assert!(late > ta);
+
+    // Bob gives up first: his unlock releases the grant at the relay.
+    room.clock.advance(GIVE_UP_MS + 1.0);
+    b.pump();
+    assert_eq!(answers(&mut b), [LockAnswer::Failed(StepFailure::GaveUp)]);
+    assert_eq!(room.relay.holder(craft_collab::STEP_SCOPE), None, "the give-up released the grant on its way");
+    held.extend(room.relay.take_lock_msgs(&bhub));
+    if busy {
+        a.le.take_step_events();
+        a.le.step_request("table", false);
+        a.pump();
+        assert!(room.relay.holder(craft_collab::STEP_SCOPE).is_some_and(|(_, t)| t > late));
+    }
+    b.le.take_step_events();
+
+    // The grant arrives now, and bob asks again in the same pump.
+    for m in held {
+        room.relay.inject(&bhub, m);
+    }
+    b.le.step_request("table", false);
+    (room, a, b, bhub, late)
+}
+
+/// Review INT I-1, the new request granted: the step lands under the new grant, with no
+/// failure and no resync.
+#[test]
+fn a_grant_given_up_on_the_way_is_given_back_and_the_new_request_runs() {
+    let (mut room, mut a, mut b, _hub, late) = give_up_with_a_grant_in_flight(false);
+    let tb = until_drained(&mut b, &mut [&mut a, &mut room.saver]);
+    assert!(tb > late, "bob runs under the grant he gave up ({late})");
+    run_step(&mut b, 2, "B").unwrap();
+    pump_all(&mut [&mut b, &mut a, &mut room.saver]);
+    assert!(answers(&mut b).contains(&LockAnswer::Ordered { token: tb }));
+    assert!(failures(&b.le.take_step_events()).is_empty());
+    assert!(matches!(b.le.status(), LiveStatus::Live { .. }), "bob was given up: {:?}", b.le.status());
+    same(&[&a, &b, &room.saver]);
+}
+
+/// Review INT I-1, the new request denied: bob waits for alice, then runs under a grant of his
+/// own, with no failure and no resync.
+#[test]
+fn a_grant_given_up_on_the_way_is_not_taken_while_the_new_request_waits() {
+    let (mut room, mut a, mut b, _hub, late) = give_up_with_a_grant_in_flight(true);
+    pump_all(&mut [&mut b]);
+    assert_eq!(answers(&mut b), [LockAnswer::Busy { holder: "alice name".to_owned() }], "bob took the grant he gave up");
+    let ta = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, "A2").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token: ta }));
+    let tb = until_drained(&mut b, &mut [&mut a, &mut room.saver]);
+    assert!(tb > ta && tb > late);
+    run_step(&mut b, 2, "B").unwrap();
+    pump_all(&mut [&mut b, &mut a, &mut room.saver]);
+    assert!(answers(&mut b).contains(&LockAnswer::Ordered { token: tb }));
+    assert!(failures(&b.le.take_step_events()).is_empty());
+    assert!(matches!(b.le.status(), LiveStatus::Live { .. }), "bob was given up: {:?}", b.le.status());
+    same(&[&a, &b, &room.saver]);
+}
+
+/// The machine alone, on a hand-fed clock, as `me` in a room of one.
+fn bare_ctx(caps: &craft_collab::StepCaps, now: f64) -> crate::step::Ctx<'_> {
+    crate::step::Ctx {
+        now,
+        applied: 0,
+        connected: true,
+        settled: true,
+        edit: true,
+        me: Some("me"),
+        service_uid: SERVICE_UID,
+        roster: Vec::new(),
+        caps: Some(caps),
+        caught_up: true,
+        backlog_bytes: 0,
+        lock_round_trip: None,
+    }
+}
+
+fn bare_caps() -> craft_collab::StepCaps {
+    craft_collab::StepCaps { available: true, lease_ms: STEP_LEASE_MS, max_bytes: 1 << 20, reason: None, multipart: false, max_total: None }
+}
+
+fn step_event(event: craft_collab::LockEvent) -> crate::step::Feed {
+    crate::step::Feed::Lock(event)
+}
+
+fn granted(token: u64) -> craft_collab::LockEvent {
+    craft_collab::LockEvent::Granted { scope: craft_collab::STEP_SCOPE.into(), seq: Some(0), token: Some(token), lease_ms: None }
+}
+
+/// Review INT M-1: the grant is lost before the step ran under it (a refresh found its lease
+/// gone). `Ordered` gives it back and asks again; the next grant is the one the step takes.
+#[test]
+fn a_grant_lost_before_the_run_is_replaced_by_the_next() {
+    use crate::step::{Feed, Out, Steps};
+    let caps = bare_caps();
+    let mut s = Steps::new();
+    s.tick(vec![Feed::Joined { step_lock: None }], &bare_ctx(&caps, 0.0));
+    s.request("layout", false, &bare_ctx(&caps, 0.0));
+    s.take_out();
+    // Granted at seq 5, which the replica has not applied: it waits, not yet running.
+    let early = craft_collab::LockEvent::Granted { scope: craft_collab::STEP_SCOPE.into(), seq: Some(5), token: Some(1), lease_ms: None };
+    s.tick(vec![step_event(early)], &bare_ctx(&caps, 10.0));
+    let lost = craft_collab::LockEvent::Lost { scope: craft_collab::STEP_SCOPE.into(), token: 1 };
+    s.tick(vec![step_event(lost)], &bare_ctx(&caps, 20.0));
+    assert!(s.take_out().iter().any(|o| matches!(o, Out::Lock { .. })), "the lost grant was not asked for again");
+    s.tick(vec![step_event(granted(2))], &bare_ctx(&caps, 30.0));
+    s.tick(Vec::new(), &bare_ctx(&caps, 30.0));
+    let answers: Vec<LockAnswer> = std::iter::from_fn(|| s.poll_answer()).collect();
+    assert!(answers.contains(&LockAnswer::Drained { token: 2 }), "{answers:?}");
+    assert!(failures(&s.take_events()).is_empty());
+}
+
+/// Review INT M-3: a denial's `retry_ms` falling due with the give-up sends no request just
+/// before the give-up's unlock.
+#[test]
+fn a_retry_due_with_the_give_up_asks_nothing() {
+    use crate::step::{Feed, Out, Steps};
+    let caps = bare_caps();
+    let mut s = Steps::new();
+    s.tick(vec![Feed::Joined { step_lock: None }], &bare_ctx(&caps, 0.0));
+    s.request("layout", false, &bare_ctx(&caps, 0.0));
+    s.take_out();
+    let denied =
+        craft_collab::LockEvent::Denied { scope: craft_collab::STEP_SCOPE.into(), holder: "other".into(), retry_ms: Some(GIVE_UP_MS as u64 + 1) };
+    s.tick(vec![step_event(denied)], &bare_ctx(&caps, 0.0));
+    s.take_out();
+    s.tick(Vec::new(), &bare_ctx(&caps, GIVE_UP_MS + 1.0));
+    assert_eq!(s.take_out(), [Out::Unlock], "asked again at the give-up");
+    assert_eq!(failures(&s.take_events()), [StepFailure::GaveUp]);
+}
+
+/// Review INT M-5: after the bus lost its count (tokens start lower, the relay stayed up), the
+/// release of the step a peer waits on is known by its token, though older than one seen.
+#[test]
+fn a_release_of_the_step_waited_on_counts_though_its_token_is_lower() {
+    use crate::step::{Feed, Steps};
+    let caps = bare_caps();
+    let mut s = Steps::new();
+    s.tick(vec![Feed::Joined { step_lock: None }], &bare_ctx(&caps, 0.0));
+    let held = |token: u64| craft_collab::LockEvent::HeldByOther {
+        scope: craft_collab::STEP_SCOPE.into(),
+        holder: "other".into(),
+        kind: Some("table".into()),
+        token: Some(token),
+        lease_ms: None,
+    };
+    let released = |token: u64| craft_collab::LockEvent::Released {
+        scope: craft_collab::STEP_SCOPE.into(),
+        reason: Some(craft_collab::ReleaseReason::Timeout),
+        seq: None,
+        token: Some(token),
+    };
+    s.tick(vec![step_event(held(10)), step_event(released(10))], &bare_ctx(&caps, 0.0));
+    // The count started over: the next step is 2. A late word on an older step (9) is not it.
+    s.tick(vec![step_event(held(2)), step_event(released(9))], &bare_ctx(&caps, 10.0));
+    assert_eq!(resumes(&s.take_events()), [Resume::Released(Release::Timeout)], "a release of another step ended the pause");
+    s.tick(vec![step_event(released(2))], &bare_ctx(&caps, 20.0));
+    assert_eq!(resumes(&s.take_events()), [Resume::Released(Release::Timeout)], "the release of the step waited on was ignored");
 }

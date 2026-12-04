@@ -1774,6 +1774,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             caps: self.live.step_caps(),
             caught_up: !self.live.catching_up(),
             backlog_bytes: self.live.backlog_bytes(),
+            lock_round_trip: self.live.lock_round_trip(craft_collab::STEP_SCOPE),
         };
         f(&mut self.steps, &ctx)
     }

@@ -77,8 +77,9 @@ pub use error::{Error, Result};
 pub use handover::{Handover, Opener, Reopen};
 pub use hub::{EVENTS, Endpoint, Hub, SLOW_LINK_BYTES_PER_SEC, add_caps, decode, emit, encode, receive, transfer_time};
 pub use live::{
-    CHECKPOINT_TIMEOUT, DOC_SCOPE, Live, LockEvent, MAX_UNCONFIRMED_BYTES, MAX_UNCONFIRMED_EDITS, OFFLINE_MAX_BYTES, PAST_BOUND, TextPayload, Work,
-    now_ms, refusal_is_permanent, update_from_wire, update_to_wire,
+    CHECKPOINT_TIMEOUT, DOC_SCOPE, FENCE_MARGIN_MS, Live, LockEvent, MAX_ROUND_TRIP_MS, MAX_UNCONFIRMED_BYTES, MAX_UNCONFIRMED_EDITS,
+    MIN_ROUND_TRIP_MS, OFFLINE_MAX_BYTES, PAST_BOUND, TextPayload, Work, now_ms, refusal_is_permanent, step_send_guard, update_from_wire,
+    update_to_wire,
 };
 pub use proto::{
     BlobRef, CAP_STEP, CAP_STEPS, CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, MAX_SCHEMA_BYTES, PART_SCOPE_PREFIX, PROTO,

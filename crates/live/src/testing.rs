@@ -37,16 +37,20 @@
 //!   [`MemRelay::keep_next_done`] makes the bus keep a step after its op (its release failed):
 //!   the `done` release still goes out, the grant lingers until [`MemRelay::expire_step`], which
 //!   then announces `timeout` with the same token, and meanwhile a request is denied naming its
-//!   holder (the asker itself, for the holder) with `retry_ms` the lease left.
+//!   holder (the asker itself, for the holder) with `retry_ms` the lease left. This is the
+//!   relay's worst case, a bus that keeps failing: the holder's own unlock of a kept grant
+//!   releases nothing here, where the real relay releases it (`unlocked`) once its bus answers.
 //! - **In order** (step design 12.2). A denied request keeps its place in a queue. While no step
 //!   runs, a request from behind a waiter is denied naming that waiter, with `retry_ms` until the
 //!   waiter's claim lapses: [`STEP_CLAIM_WINDOW_MS`] from the release or from the waiter's last
-//!   request, whichever is later, on the clock given with [`MemRelay::set_clock`] (with none,
-//!   a claim never lapses). A waiter leaves the queue when granted, when it unlocks the step
-//!   scope without holding it (it gave up) and when its link drops.
+//!   request, whichever is later, on the relay's clock: a monotonic one from
+//!   [`MemRelay::with_steps`], or the one given with [`MemRelay::set_clock`]. A waiter leaves
+//!   the queue when granted, when it unlocks the step scope without holding it (it gave up) and
+//!   when its link drops. The relay's `step_rate` pause (which also drops a wait) is not modelled.
 //! - `Joined.locks` names a running step's `lease_left_ms` on that clock.
 //! - [`MemRelay::set_step_max_total`] bounds what a staged step's parts may add up to
-//!   (`StepCaps.max_total`); a larger commit is refused `step_too_large`.
+//!   (`StepCaps.max_total`); the part that would pass it is refused `step_too_large` (scoped,
+//!   as the relay's stage) and the parts are dropped.
 //! - `step_ready` is not retained for joiners.
 
 use std::cell::RefCell;
@@ -291,6 +295,19 @@ impl MemRelay {
         }
     }
 
+    /// Take the lock answers and releases waiting unread in `hub`'s inbox, in order: they stay
+    /// in flight until [`MemRelay::inject`] puts them back.
+    pub fn take_lock_msgs(&self, hub: &MemHub) -> Vec<ServerMsg> {
+        let mut r = self.0.borrow_mut();
+        let Some(c) = r.conns.get_mut(hub.at) else { return Vec::new() };
+        let (taken, kept): (Vec<ServerMsg>, Vec<ServerMsg>) = c
+            .inbox
+            .drain(..)
+            .partition(|m| matches!(m, ServerMsg::LockGranted { .. } | ServerMsg::LockDenied { .. } | ServerMsg::LockReleased { .. }));
+        c.inbox = kept.into();
+        taken
+    }
+
     /// The link of `hub` comes back and rejoins, as the hub's own reconnect does.
     pub fn restore_link(&self, hub: &MemHub) {
         let mut r = self.0.borrow_mut();
@@ -365,9 +382,14 @@ impl MemRelay {
 
     /// A relay that keeps the step rules (see the [module documentation](self)), with the
     /// default terms: [`STEP_MAX_BYTES`], no staging.
+    ///
+    /// Its clock is monotonic wall time until [`MemRelay::set_clock`] gives another, as the real
+    /// relay always has one: a waiter's claim lapses.
     pub fn with_steps() -> MemRelay {
         let relay = MemRelay::new();
         relay.0.borrow_mut().steps = Some(StepRules { max_bytes: STEP_MAX_BYTES, ..StepRules::default() });
+        let start = std::time::Instant::now();
+        relay.set_clock(move || start.elapsed().as_secs_f64() * 1000.0);
         relay
     }
 
@@ -944,6 +966,8 @@ impl Relay {
         let have = ours.map_or(0, |(_, _, _, p)| p.len());
         let in_order = n >= 1 && n <= of && n as usize == have + 1 && (n == 1 || ours.is_some());
         let too_large = part.len() as u64 > st.max_bytes;
+        let staged: usize = ours.map_or(0, |(_, _, _, p)| p.iter().map(Vec::len).sum());
+        let past_total = st.max_total.is_some_and(|total| (staged + part.len()) as u64 > total);
         if !in_order {
             self.discard_staged();
             self.step_error(at, craft_collab::STAGE_ORDER, None, scope, None, None);
@@ -952,6 +976,12 @@ impl Relay {
         if too_large {
             self.discard_staged();
             self.step_error(at, craft_collab::STAGE_TOO_LARGE, None, scope, None, None);
+            return;
+        }
+        if past_total {
+            // Past what one op may carry: refused at the part, as the relay's stage does.
+            self.discard_staged();
+            self.step_error(at, craft_collab::STEP_TOO_LARGE, None, scope, None, None);
             return;
         }
         let Some(st) = self.steps.as_mut() else { return };
@@ -993,11 +1023,6 @@ impl Relay {
                 return;
             }
         };
-        if self.steps.as_ref().and_then(|st| st.max_total).is_some_and(|total| whole.len() as u64 > total) {
-            self.discard_staged();
-            self.step_error(at, craft_collab::STEP_TOO_LARGE, local, None, None, None);
-            return;
-        }
         if !self.step_op_allowed(at, local, 0) {
             self.discard_staged();
             return;

@@ -90,14 +90,7 @@ pub const STEP_LEASE_MS: u64 = 10_000;
 /// The lease a relay grants a step on the slow list (the holder times its step by the grant's
 /// own lease, never by this).
 pub const STEP_SLOW_LEASE_MS: u64 = 30_000;
-/// The relay refuses a step op that reaches it with less than min(this, lease / 4) of the lease
-/// left (`fenced`): its fence margin.
-pub const FENCE_MARGIN_MS: f64 = 1_000.0;
-/// The least round trip a holder allows for its op to reach the relay, whatever it measured.
-pub const MIN_ROUND_TRIP_MS: f64 = 250.0;
-/// The most a measured round trip counts for (a grant held up behind a long catch-up is not
-/// the link's speed).
-pub const MAX_ROUND_TRIP_MS: f64 = 2_000.0;
+pub use craft_collab::{FENCE_MARGIN_MS, MAX_ROUND_TRIP_MS, MIN_ROUND_TRIP_MS};
 
 /// Why this editor's own step did not happen, as the transport sees it. An app adds its own
 /// reasons (a change it cannot carry, an undo conflict) on top.
@@ -378,6 +371,10 @@ pub(crate) struct Ctx<'a> {
     /// Bytes of this window's own free edits the room has not confirmed
     /// ([`craft_collab::Live::backlog_bytes`]): the step's op carries them.
     pub backlog_bytes: usize,
+    /// From the last step request the link actually sent to its grant
+    /// ([`craft_collab::Live::lock_round_trip`]): a request refused for now goes again later,
+    /// and the wait before that is no part of the link's round trip.
+    pub lock_round_trip: Option<f64>,
 }
 
 impl Ctx<'_> {
@@ -724,8 +721,9 @@ impl Steps {
                 Feed::Joined { step_lock } => self.on_join(step_lock, ctx),
             }
         }
-        self.ask_again(ctx.now);
+        // The give-up first: a request due again at the same time is not sent just before it.
         self.poll_ordered(ctx);
+        self.ask_again(ctx.now);
         self.drain(ctx);
         self.timers(ctx);
         self.peer_tick(ctx);
@@ -736,7 +734,8 @@ impl Steps {
         match event {
             LockEvent::Granted { token: Some(token), lease_ms, .. } if self.open && self.token.is_none() => {
                 self.newest_token = self.newest_token.max(*token);
-                self.round_trip = Some((now - self.asked_at).clamp(MIN_ROUND_TRIP_MS, MAX_ROUND_TRIP_MS));
+                let round_trip = ctx.lock_round_trip.unwrap_or(now - self.asked_at);
+                self.round_trip = Some(round_trip.clamp(MIN_ROUND_TRIP_MS, MAX_ROUND_TRIP_MS));
                 self.retry_at = None;
                 self.own_step_ending = false;
                 self.token = Some(*token);
@@ -791,12 +790,24 @@ impl Steps {
                     self.resume(Resume::Landed, now);
                 }
             }
+            // The grant this window was given is gone before it ran under it: `Ordered` gives it
+            // back and asks again, and the next grant is the one to take.
+            LockEvent::Lost { token, .. } if Some(*token) == self.token && matches!(self.own, Own::Waiting) => {
+                self.token = None;
+                self.lease_ms = None;
+                self.granted_at = 0.0;
+                self.timed_out = false;
+            }
             LockEvent::Released { reason, seq, token, .. } => {
                 if let Some(token) = *token {
-                    if token < self.newest_token {
-                        // A late word on a step already over (a `timeout` after its `done`, the
-                        // lease of a step the relay's bus kept): nothing this window waits on.
-                        log::debug!("live: ignored the release of step {token}, older than {}", self.newest_token);
+                    // A late word on a step already over (a `timeout` after its `done`, the
+                    // lease of a step the relay's bus kept) is nothing this window waits on.
+                    // The steps it waits on, when it knows them, are named; only otherwise does
+                    // an older token tell (tokens may start lower after the bus lost its count).
+                    let waited: Vec<u64> = self.paused.iter().map(|p| p.pause.token).filter(|t| *t != 0).chain(self.token).collect();
+                    let late = if waited.is_empty() { token < self.newest_token } else { !waited.contains(&token) };
+                    if late {
+                        log::debug!("live: ignored the release of step {token}, not one this window waits on");
                         return;
                     }
                     self.newest_token = token;
@@ -1050,7 +1061,7 @@ impl Steps {
             return;
         }
         self.retry_at = None;
-        let actions = self.ordered.ask_again();
+        let actions = self.ordered.ask_again(now);
         self.act(actions, now);
     }
 
@@ -1058,7 +1069,7 @@ impl Steps {
     /// min([`FENCE_MARGIN_MS`], lease / 4), plus one round trip (the grant's, at least
     /// [`MIN_ROUND_TRIP_MS`]).
     fn send_guard(&self, lease: f64) -> f64 {
-        FENCE_MARGIN_MS.min(lease / 4.0) + self.round_trip.unwrap_or(MIN_ROUND_TRIP_MS)
+        craft_collab::step_send_guard(lease, self.round_trip)
     }
 
     /// Whether the drained step is too late to send now: less than [`Steps::send_guard`] of

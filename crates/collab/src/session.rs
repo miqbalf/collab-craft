@@ -402,9 +402,11 @@ impl Session {
                 self.held.remove(&scope);
                 self.held_tokens.remove(&scope);
                 // A denial names the holder only; what a presence message said of that grant
-                // is kept when it is the same holder's.
+                // is kept when it is the same holder's. One naming this client itself (its own
+                // last step is still ending) is no remote holder.
                 match self.remote_locks.get_mut(&scope) {
                     Some(known) if known.holder == holder => {}
+                    _ if self.me.as_ref() == Some(&holder) => {}
                     _ => {
                         self.remote_locks.insert(scope.clone(), LockState::new(scope.clone(), holder.clone()));
                     }
