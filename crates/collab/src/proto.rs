@@ -144,11 +144,15 @@ pub const STEP_TOO_LARGE: &str = "step_too_large";
 
 /// [`ServerMsg::Error`] `code` on a refused step request: this editor's ticket has no step right
 /// (step design 5.1). Carries the request's `scope`.
-pub const NO_RIGHT: &str = "no_right";
+///
+/// For step requests only, like every code [`is_step_refusal`] names: a client reads it as a
+/// refused [`STEP_SCOPE`] request, and [`step_error_for`] keeps it from a client without
+/// [`CAP_STEPS`]. A relay never sends it for anything else (an ordinary refusal has its own code).
+pub const STEP_NO_RIGHT: &str = "step_no_right";
 
 /// [`ServerMsg::Error`] `code` on a refused step request: this member may only read the document.
-/// Carries the request's `scope`.
-pub const READ_ONLY: &str = "read_only";
+/// Carries the request's `scope`. For step requests only, as [`STEP_NO_RIGHT`].
+pub const STEP_READ_ONLY: &str = "step_read_only";
 
 /// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::Commit`]: a part of `1..=of` never
 /// arrived. Nothing was ordered and the staged parts are dropped.
@@ -158,8 +162,9 @@ pub const STAGE_INCOMPLETE: &str = "stage_incomplete";
 /// is past `of`, or `of` changed between parts. The staged parts are dropped.
 pub const STAGE_ORDER: &str = "stage_order";
 
-/// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`]: one part, or the parts
-/// together, are larger than the room takes. The staged parts are dropped.
+/// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`]: its decoded slice is larger
+/// than [`StepCaps::max_bytes`]. There is no limit on the parts together. The staged parts are
+/// dropped.
 pub const STAGE_TOO_LARGE: &str = "stage_too_large";
 
 /// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`] or [`ClientMsg::Commit`]:
@@ -177,7 +182,7 @@ pub const REASON_NO_SAVER: &str = "no_saver";
 /// [`StepCaps::reason`]: steps are switched off (the `exclusive_steps` kill switch).
 pub const REASON_OFF: &str = "off";
 
-/// [`StepCaps::reason`]: this editor has no step right ([`NO_RIGHT`]).
+/// [`StepCaps::reason`]: this editor has no step right ([`STEP_NO_RIGHT`]).
 pub const REASON_NO_RIGHT: &str = "no_right";
 
 /// The ephemeral kind a paused editor sends once all its own edits are ordered:
@@ -212,8 +217,11 @@ pub struct StepCaps {
     /// How long a step's lock lasts, in milliseconds. It is not extended.
     #[serde(default)]
     pub lease_ms: u64,
-    /// The largest step op the relay orders, in wire bytes; with [`multipart`](Self::multipart),
-    /// also the largest single [`ClientMsg::StagePart`].
+    /// The largest step op the relay orders, in bytes of the yrs update (decoded, not its base64);
+    /// with [`multipart`](Self::multipart), also the largest single [`ClientMsg::StagePart`]
+    /// slice, again decoded. There is no limit on the parts together: a step of any size goes
+    /// in enough parts (step design section 13), and [`STAGE_TOO_LARGE`] refuses only a part
+    /// past this.
     #[serde(default)]
     pub max_bytes: u64,
     /// Why steps are not available, as a code the app maps to its own text:
@@ -770,7 +778,15 @@ impl ServerMsg {
 pub fn is_step_refusal(code: &str) -> bool {
     matches!(
         code,
-        STEP_UNAVAILABLE | STEP_RATE | STEP_TOO_LARGE | NO_RIGHT | READ_ONLY | STAGE_INCOMPLETE | STAGE_ORDER | STAGE_TOO_LARGE | STAGE_GRANT_ENDED
+        STEP_UNAVAILABLE
+            | STEP_RATE
+            | STEP_TOO_LARGE
+            | STEP_NO_RIGHT
+            | STEP_READ_ONLY
+            | STAGE_INCOMPLETE
+            | STAGE_ORDER
+            | STAGE_TOO_LARGE
+            | STAGE_GRANT_ENDED
     )
 }
 
