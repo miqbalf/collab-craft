@@ -820,8 +820,8 @@ async fn a_client_asking_in_a_loop_is_paused() {
     assert!(a.take().await["token"].as_u64().is_some());
 }
 
-/// A joiner during a step learns of it from `joined.locks`, with kind, token and lease, so it
-/// pauses like the rest.
+/// A joiner during a step learns of it from `joined.locks`, with kind, token and the lease it was
+/// granted (30 s for a slow step), so it pauses like the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs REVIEW_VALKEY_URL"]
 async fn a_joiner_during_a_step_is_told_its_token() {
@@ -833,4 +833,15 @@ async fn a_joiner_during_a_step_is_told_its_token() {
     let step = locks.iter().find(|l| l["scope"] == STEP).expect("the step is listed");
     assert_eq!((step["holder"].as_str(), step["kind"].as_str(), step["token"].as_u64()), (Some("alice"), Some("layout"), Some(token)));
     assert_eq!(step["lease_ms"], 10_000);
+
+    // A slow step: the join names the long lease it was granted.
+    a.send("unlock", json!({ "scope": STEP, "token": token })).await;
+    a.next("lock_released").await;
+    a.send("lock", json!({ "scope": STEP, "kind": "layout", "slow": true })).await;
+    let granted = a.next("lock_granted").await;
+    assert_eq!(granted["lease_ms"], 30_000);
+    let d = Wire::connect(&h.url, &room, editor("dave")).await;
+    let locks = d.joined["locks"].as_array().unwrap();
+    let step = locks.iter().find(|l| l["scope"] == STEP).expect("the slow step is listed");
+    assert_eq!((step["token"].as_u64(), step["lease_ms"].as_u64()), (Some(token_of(&granted)), Some(30_000)));
 }
