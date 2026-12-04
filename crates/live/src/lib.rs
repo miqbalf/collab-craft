@@ -630,6 +630,8 @@ pub struct LiveEditing<H: Hub, K: LiveKind> {
     been_live: bool,
     broken: Option<String>,
     refused: Option<String>,
+    /// The relay's code for [`LiveEditing::refused`] (`craft_collab::REFUSED_SCHEMA`, ...).
+    refused_code: Option<String>,
     saved: Option<(u64, String)>,
     /// The newest save announced was partial.
     saved_partial: bool,
@@ -680,6 +682,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             been_live: false,
             broken: None,
             refused: None,
+            refused_code: None,
             saved: None,
             saved_partial: false,
             service_uid: SERVICE_UID.to_owned(),
@@ -768,6 +771,13 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
 
     pub fn status(&self) -> &LiveStatus {
         &self.status
+    }
+
+    /// The relay's code for the refusal [`LiveStatus::Refused`] reports (`craft_collab::REFUSED_AUTH`,
+    /// `REFUSED_PROTO`, `REFUSED_FULL`, `REFUSED_SCHEMA`, or a later relay's), until a join is
+    /// granted again.
+    pub fn refused_code(&self) -> Option<&str> {
+        self.refused_code.as_deref()
     }
 
     /// The highest relay sequence the replica has applied in order: an op that arrived ahead
@@ -1067,6 +1077,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         match space {
             Some(granted) if granted > 0 => {
                 self.refused = None;
+                self.refused_code = None;
                 // The replica keeps its first space across rejoins (`Live::space`): a new one
                 // only when the room lost its history.
                 let space = self.live.space().filter(|s| *s > 0).unwrap_or(granted);
@@ -1132,6 +1143,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             Work::ConnectionRefused { code, reason } => {
                 log::warn!("live: the relay refused the connection ({code})");
                 self.refused = Some(reason);
+                self.refused_code = Some(code);
             }
         }
     }

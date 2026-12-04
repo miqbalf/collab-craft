@@ -852,6 +852,12 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         self.doc.live().status()
     }
 
+    /// The relay's code for a refused connection ([`LiveStatus::Refused`]), such as
+    /// `craft_collab::REFUSED_SCHEMA`.
+    pub fn refused_code(&self) -> Option<&str> {
+        self.doc.live().refused_code()
+    }
+
     /// The ETag of the file as last read or written.
     pub fn etag(&self) -> &str {
         &self.etag
@@ -1542,11 +1548,31 @@ struct NotifyBody {
     token: String,
 }
 
+/// Connections the relay refused for this worker's replica schema since the worker started: a
+/// version skew between the worker and the editors' app, which leaves those rooms unsaved.
+static SCHEMA_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// How many connections the relay refused for this worker's replica schema since it started
+/// (see [`serve_grant`]). `GET /healthz` reports it too.
+pub fn schema_refusals() -> u64 {
+    SCHEMA_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// `GET /healthz`: `ok` while the worker serves, then, once the relay has refused this worker's
+/// replica schema, a second line `schema_refused <count>`, so a skewed deploy shows on the
+/// health check. The status stays 200: the worker itself is up.
+fn health() -> String {
+    match schema_refusals() {
+        0 => "ok".to_owned(),
+        n => format!("ok\nschema_refused {n}"),
+    }
+}
+
 /// The worker's HTTP routes: `POST /rooms` (the app's signed notify) and `GET /healthz`.
 pub fn router(worker_secret: Arc<Secret>, rooms: Arc<Rooms>, spawn: Spawn) -> Router {
     Router::new()
         .route("/rooms", post(notify))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { health() }))
         .layer(DefaultBodyLimit::max(NOTIFY_MAX_BYTES))
         .with_state(NotifyState { secret: worker_secret, rooms, spawn })
 }
@@ -1737,11 +1763,26 @@ where
         Err(OpenError::Format(name)) => return say(&room, service.refusal(&name)),
         Err(e) => return say(&room, e),
     };
+    let mut told_schema = false;
     loop {
         if w.step().await == Flow::Done {
             return;
         }
         let status = w.status().clone();
+        let schema_refused = w.refused_code() == Some(craft_collab::REFUSED_SCHEMA);
+        if schema_refused && !std::mem::replace(&mut told_schema, true) {
+            // A version skew: the room's editors edit with another schema, so this room goes
+            // unsaved until the worker or the app is deployed to match. Loud, and counted.
+            SCHEMA_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            let why = match &status {
+                LiveStatus::Refused(why) => why.as_str(),
+                _ => "",
+            };
+            log::error!(
+                "live-worker {room}: the relay refused this worker's replica schema {schema}: the room edits with another one; the room is not saved ({why})"
+            );
+        }
+        told_schema &= schema_refused;
         ticket.keep(w.hub_mut(), &status, relay_secret, &room, clock.as_ref());
         tokio::time::sleep(TICK).await;
     }
