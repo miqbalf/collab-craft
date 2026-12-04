@@ -89,7 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Effect::LockLost { scope, token } => println!("LOCK    lost {scope} (grant {token})"),
                     Effect::RemoteLocks { locks } => println!("LOCKS   {locks:?}"),
                     Effect::LockBusy { scope, holder, kind, .. } => println!("LOCK    {scope} taken by {holder} ({kind:?})"),
-                    Effect::LockFailed { scope, code, detail } => println!("LOCK    {scope} refused ({code:?}): {detail}"),
+                    Effect::LockFailed { scope, code, detail, .. } => println!("LOCK    {scope} refused ({code:?}): {detail}"),
                     Effect::StepOrdered { token, seq } => println!("STEP    {token} ordered at seq {seq}"),
                     Effect::RoomCaps { step } => println!("CAPS    steps {step:?}"),
                     Effect::Roster { roster } => {

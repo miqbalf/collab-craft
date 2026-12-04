@@ -407,15 +407,30 @@ impl Seen {
             }
             ServerMsg::LockDenied { scope, holder, .. } => self.lock_events.push(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
             // A request refused outright (a step the room cannot take now), named by its scope.
-            ServerMsg::Error { local: None, scope: Some(scope), code, detail, .. } => {
-                self.lock_events.push(LockEvent::Failed { scope: scope.clone(), code: code.clone(), detail: detail.clone() });
+            // One refused for now (`retry`) is not: `Live` asks again, and tells the app only
+            // when it gives up (taken from its work, below).
+            ServerMsg::Error { local: None, scope: Some(scope), code, detail, reason, retry_ms, .. }
+                if code.as_deref() != Some(craft_collab::RETRY) =>
+            {
+                self.lock_events.push(LockEvent::Failed {
+                    scope: scope.clone(),
+                    code: code.clone(),
+                    detail: detail.clone(),
+                    reason: reason.clone(),
+                    retry_ms: *retry_ms,
+                    token: None,
+                });
             }
-            // A step code without a scope, or on the step's own submit: still the step's.
-            ServerMsg::Error { code: Some(code), detail, .. } if craft_collab::is_step_refusal(code) => {
+            // A step code without a scope: still the step's. On the step's own submit it is
+            // `Live`'s, which names the grant (taken from its work, below).
+            ServerMsg::Error { local: None, code: Some(code), detail, reason, retry_ms, .. } if craft_collab::is_step_refusal(code) => {
                 self.lock_events.push(LockEvent::Failed {
                     scope: craft_collab::STEP_SCOPE.to_owned(),
                     code: Some(code.clone()),
                     detail: detail.clone(),
+                    reason: reason.clone(),
+                    retry_ms: *retry_ms,
+                    token: None,
                 });
             }
             // A step's op, in order with the release that follows it.
@@ -1084,10 +1099,17 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             // a lock answer on the wire, so it joins the events here. So does a fenced grant:
             // `Live` announces it when its fence starts, after an older fence of the scope has
             // settled, and leaves out one that a rejoin in the same poll made stale.
-            Work::Lock(event @ (LockEvent::Lost { .. } | LockEvent::Granted { token: Some(_), .. })) => lock(&self.seen).lock_events.push(event),
+            // So is a refusal of a step's own op, which `Live` ties to the grant whose run it
+            // ends, and a lock request `Live` gave up asking again after refusals for now.
+            Work::Lock(event @ (LockEvent::Lost { .. } | LockEvent::Granted { token: Some(_), .. } | LockEvent::Failed { token: Some(_), .. })) => {
+                lock(&self.seen).lock_events.push(event);
+            }
+            Work::Lock(event @ LockEvent::Failed { .. }) if matches!(&event, LockEvent::Failed { code: Some(c), .. } if c == craft_collab::RETRY) => {
+                lock(&self.seen).lock_events.push(event);
+            }
             // Other lock answers are read off the wire in `Seen`, in order with the joins: a
-            // refusal (`Failed`, also a step refusal of the step's own submit) and a step's op
-            // (`StepOrdered`) included, so `Live`'s copies of them are not taken twice.
+            // refusal (`Failed`) and a step's op (`StepOrdered`) included, so `Live`'s copies of
+            // them are not taken twice.
             Work::Lock(_) => {}
             // Local edits only this replica holds are about to be dropped: the app saves them.
             Work::Unmerged { state, edits } => {

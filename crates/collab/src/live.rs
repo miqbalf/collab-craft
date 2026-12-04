@@ -113,7 +113,17 @@ pub enum LockEvent {
     /// The relay refused this client's request for `scope` outright (a step the room cannot
     /// take now: `code` is [`crate::STEP_UNAVAILABLE`] or [`crate::STEP_RATE`]). Unlike
     /// [`LockEvent::Denied`] nobody holds it; asking again on a release does not help.
-    Failed { scope: Scope, code: Option<String>, detail: String },
+    ///
+    /// `reason` and `retry_ms` are the relay's: why steps are not available (the app's text for
+    /// it, as [`crate::StepCaps::reason`]) and how long the relay pauses this client. `token` is
+    /// set when this refuses the step's own op, made under that grant (for example
+    /// [`crate::STEP_TOO_LARGE`]): the run is already taken back, and no [`LockEvent::Lost`]
+    /// follows for it, so this is the end of that grant's run.
+    ///
+    /// A refusal for now ([`crate::RETRY`], the relay's bus did not answer) is not told: the
+    /// request goes again after a backoff, and only after five such answers in a row does
+    /// it end here, with that code.
+    Failed { scope: Scope, code: Option<String>, detail: String, reason: Option<String>, retry_ms: Option<u64>, token: Option<u64> },
     /// The op at `seq`, made under the step grant `token`, was ordered and is in the replica
     /// now (any [`Work::Doc`] for it came first). A paused editor resumes on its own step's.
     StepOrdered { token: u64, seq: u64 },
@@ -278,6 +288,23 @@ const RETRY_FIRST: Duration = Duration::from_millis(250);
 
 /// The longest wait before an edit refused for now is sent again.
 const RETRY_MOST: Duration = Duration::from_secs(5);
+
+/// How many times a lock request the relay refused for now ([`RETRY`]: its bus did not answer,
+/// step design row 20) is sent again before the refusal reaches the app as
+/// [`LockEvent::Failed`]. The waits are the relay's `retry_ms`, or [`RETRY_FIRST`] doubling up
+/// to [`RETRY_MOST`].
+const LOCK_RETRIES: u32 = 5;
+
+/// A lock request sent and not answered yet: sent again when the relay refuses it for now.
+struct AskedLock {
+    /// The request as it went, sent again as it is.
+    msg: ClientMsg,
+    /// How many refusals for now it has had.
+    tries: u32,
+    /// Refused for now: send it again at this time on [`now_ms`] (`None` with no clock: the
+    /// next pump).
+    again: Option<Option<f64>>,
+}
 
 /// A checkpoint snapshot this replica sent and the relay has not acknowledged yet.
 struct PendingCheckpoint {
@@ -556,6 +583,8 @@ pub struct Live<H, R: Replica = LiveDoc> {
     retry_at: Option<f64>,
     /// The wait before the next resend, doubling from [`RETRY_FIRST`] to [`RETRY_MOST`].
     retry_wait: Duration,
+    /// Lock requests not answered yet, by scope: one refused for now goes again.
+    asked_locks: std::collections::BTreeMap<String, AskedLock>,
     /// This replica joined a room that lost its history holding nothing from before, so the
     /// file it seeded is not the room's: it takes no edit until the room's snapshot restarts it.
     awaiting_snapshot: bool,
@@ -626,6 +655,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             retrying: std::collections::BTreeSet::new(),
             retry_at: None,
             retry_wait: RETRY_FIRST,
+            asked_locks: std::collections::BTreeMap::new(),
             awaiting_snapshot: false,
             told_lost: false,
             fence: None,
@@ -996,7 +1026,48 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// [`Work::Lock`].
     pub fn lock(&mut self, scope: &str) -> Result<()> {
         let msg = self.wire.request_lock(scope);
+        self.ask_lock(scope, msg)
+    }
+
+    /// Send a lock request, kept until it is answered so that a refusal for now sends it again.
+    fn ask_lock(&mut self, scope: &str, msg: ClientMsg) -> Result<()> {
+        self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, again: None });
         self.hub.send(msg)
+    }
+
+    /// The relay refused the lock request for `scope` for now. Schedules it again and says so,
+    /// or says it has been refused for now too often (or was never asked) and is refused.
+    fn retry_lock(&mut self, scope: &str, retry_ms: Option<u64>) -> bool {
+        let Some(asked) = self.asked_locks.get_mut(scope) else { return false };
+        if asked.tries >= LOCK_RETRIES || self.broken {
+            return false;
+        }
+        asked.tries += 1;
+        let wait = retry_ms.map_or_else(|| (RETRY_FIRST * 2u32.pow(asked.tries - 1)).min(RETRY_MOST), Duration::from_millis);
+        asked.again = Some(now_ms().map(|now| now + wait.as_secs_f64() * 1000.0));
+        true
+    }
+
+    /// Send again the lock requests refused for now whose wait is over, while the link is up.
+    fn send_lock_retries(&mut self) {
+        if self.broken || !self.hub.connected() {
+            return;
+        }
+        let now = now_ms();
+        let due: Vec<ClientMsg> = self
+            .asked_locks
+            .values_mut()
+            .filter(|a| matches!(a.again, Some(at) if at.is_none_or(|at| now.is_none_or(|now| now >= at))))
+            .map(|a| {
+                a.again = None;
+                a.msg.clone()
+            })
+            .collect();
+        for msg in due {
+            if let Err(e) = self.hub.send(msg) {
+                log::warn!("collab: a lock request refused for now could not be sent again: {e}");
+            }
+        }
     }
 
     /// [`lock`](Self::lock), saying what the lock is for: `kind` is a short code the other
@@ -1011,7 +1082,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             return Err(Error::Refused("this room does not take steps now".to_owned()));
         }
         let msg = self.wire.request_lock_for(scope, kind);
-        self.hub.send(msg)
+        self.ask_lock(scope, msg)
     }
 
     /// Whether the room can take steps, as the relay said last ([`Work::RoomCaps`]): `None`
@@ -1135,6 +1206,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         }
         self.time_out_checkpoint(&mut work);
         self.send_retries();
+        self.send_lock_retries();
         self.settle_fence(&mut work);
         // Unmerged states go first: each was taken before the work that drops its edits.
         let unmerged = std::mem::take(&mut self.unmerged).into_iter().map(|(state, edits)| Work::Unmerged { state, edits });
@@ -1244,6 +1316,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             // not, the relay answers this one.
             self.resend_fenced();
         }
+        self.asked_locks.clear();
         self.retrying.clear();
         self.retry_at = None;
         self.joined_once = true;
@@ -2158,23 +2231,34 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     self.notices.push("the other editors sent a document this window cannot install; reopen the file".to_owned());
                 }
             }
-            Effect::LockHeld { scope, seq, token, lease_ms } => match token {
-                Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
-                None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token })),
-            },
+            Effect::LockHeld { scope, seq, token, lease_ms } => {
+                self.asked_locks.remove(&scope);
+                match token {
+                    Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
+                    None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token })),
+                }
+            }
             Effect::LockLost { scope, token } => self.lose_fence(&scope, token, work),
             Effect::LockDropped { scope, reason, seq } => work.push(Work::Lock(LockEvent::Released { scope, reason, seq })),
             Effect::RemoteLocks { .. } => {}
             Effect::LockBusy { scope, holder, kind, token, lease_ms } => {
                 work.push(Work::Lock(LockEvent::HeldByOther { scope, holder, kind, token, lease_ms }));
             }
-            Effect::LockFailed { scope, code, detail } => {
+            Effect::LockFailed { scope, code, detail, reason, retry_ms } => {
+                if code.as_deref() == Some(RETRY) && self.retry_lock(&scope, retry_ms) {
+                    log::info!("collab: the relay refused the lock on {scope} for now; asking again: {detail}");
+                    return;
+                }
+                self.asked_locks.remove(&scope);
                 log::info!("collab: the relay refused the lock on {scope}: {detail}");
-                work.push(Work::Lock(LockEvent::Failed { scope, code, detail }));
+                work.push(Work::Lock(LockEvent::Failed { scope, code, detail, reason, retry_ms, token: None }));
             }
             Effect::StepOrdered { token, seq } => work.push(Work::Lock(LockEvent::StepOrdered { token, seq })),
             Effect::RoomCaps { step } => work.push(Work::RoomCaps { step }),
-            Effect::LockRefused { scope, holder } => work.push(Work::Lock(LockEvent::Denied { scope, holder })),
+            Effect::LockRefused { scope, holder } => {
+                self.asked_locks.remove(&scope);
+                work.push(Work::Lock(LockEvent::Denied { scope, holder }));
+            }
             Effect::Roster { roster } => {
                 let me = self.wire.me().cloned();
                 self.roster = roster.into_iter().filter(|p| Some(&p.peer) != me.as_ref()).collect();
@@ -2183,7 +2267,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 log::info!("collab: {detail}");
                 self.notices.push(detail);
             }
-            Effect::SubmitRefused { local, code: Some(code), detail }
+            Effect::SubmitRefused { local, code: Some(code), detail, reason, retry_ms }
                 if is_step_refusal(&code) && self.fence.as_ref().is_some_and(|f| f.sent.contains(&local)) =>
             {
                 // A step's op refused for good (too large, no right): never ordered, never sent
@@ -2199,7 +2283,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 f.refused = true;
                 let (scope, token) = (f.scope.clone(), f.token);
                 log::info!("collab: the relay refused the step made under {scope} (grant {token}) with {code}; taking it back");
-                work.push(Work::Lock(LockEvent::Failed { scope: scope.clone(), code: Some(code), detail }));
+                work.push(Work::Lock(LockEvent::Failed { scope: scope.clone(), code: Some(code), detail, reason, retry_ms, token: Some(token) }));
                 self.lose_fence(&scope, token, work);
             }
             Effect::SubmitRefused { local, code, .. }
@@ -2218,7 +2302,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 log::info!("collab: the relay refused an edit made under {scope} (grant {token}); taking the run back");
                 self.lose_fence(&scope, token, work);
             }
-            Effect::SubmitRefused { local, code, detail }
+            Effect::SubmitRefused { local, code, detail, .. }
                 if self.fence.as_ref().and_then(|f| f.inflight.as_ref()).and_then(|i| i.locals.last()) == Some(&local) && !self.broken =>
             {
                 let retry = code.as_deref() == Some(RETRY)
@@ -2241,7 +2325,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     work.push(Work::TextIncomplete { scope: DOC_SCOPE.to_owned() });
                 }
             }
-            Effect::SubmitRefused { local, detail, code } => {
+            Effect::SubmitRefused { local, detail, code, .. } => {
                 // The relay refused one of this client's submits by its counter. It is the
                 // checkpoint's own only while that has not been ordered.
                 let retry = code.as_deref() == Some(RETRY)
@@ -3307,14 +3391,89 @@ mod tests {
             work.extend(live.pump());
         }
         assert_eq!(hub.submits().len(), 1, "a step refused as too large was sent again");
-        assert!(
-            work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { scope, code: Some(c), .. }) if scope == STEP_SCOPE && c == crate::proto::STEP_TOO_LARGE)),
-            "{work:?}"
+        let failed: Vec<&LockEvent> = work
+            .iter()
+            .filter_map(|w| match w {
+                Work::Lock(e @ LockEvent::Failed { .. }) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [&LockEvent::Failed {
+                scope: STEP_SCOPE.to_owned(),
+                code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
+                detail: "refused".to_owned(),
+                reason: None,
+                retry_ms: None,
+                token: Some(4),
+            }],
+            "the refusal names the grant whose run it ends"
         );
         assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
         assert_eq!(live.doc().and_then(|d| d.block(1)).map(|b| b.text).as_deref(), Some("hello"));
         assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// A lock request the relay refused for now (`retry` with its scope and no `local`: its bus,
+    /// Valkey, did not answer; step design row 20) is asked again after the wait, not told as a
+    /// final refusal. Only refused for now too often in a row does it end as `Failed`, with that
+    /// code.
+    #[test]
+    fn a_lock_refused_for_now_is_asked_again() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        let asks = |hub: &Flaky| hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Lock { scope, .. } if scope == "part/7")).count();
+        let later_on = |scope: &str, retry_ms| ServerMsg::Error {
+            doc: "d".to_owned(),
+            detail: "the lock service did not answer".to_owned(),
+            local: None,
+            code: Some(RETRY.to_owned()),
+            scope: Some(scope.to_owned()),
+            reason: None,
+            retry_ms,
+        };
+        let later = |retry_ms| later_on("part/7", retry_ms);
+        live.lock_for("part/7", "note").unwrap();
+        assert_eq!(asks(&hub), 1);
+        hub.deliver(later(None));
+        let work = live.pump();
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(_))), "refused for now was told: {work:?}");
+        assert_eq!(asks(&hub), 1, "asked again before the wait");
+        std::thread::sleep(Duration::from_millis(300));
+        live.pump();
+        assert_eq!(asks(&hub), 2, "not asked again after the wait");
+        // The relay's own wait counts; the grant ends the retries.
+        hub.deliver(later(Some(1)));
+        live.pump();
+        std::thread::sleep(Duration::from_millis(5));
+        live.pump();
+        assert_eq!(asks(&hub), 3);
+        hub.deliver(ServerMsg::LockGranted { doc: "d".to_owned(), scope: "part/7".to_owned(), seq: Some(0), token: None, lease_ms: None });
+        let work = live.pump();
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Granted { .. }))), "{work:?}");
+        hub.deliver(later(Some(1)));
+        let mut work = live.pump();
+        std::thread::sleep(Duration::from_millis(5));
+        work.extend(live.pump());
+        assert_eq!(asks(&hub), 3, "a request already answered was asked again");
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), .. }) if c == RETRY)), "{work:?}");
+        // Refused for now too often: told, with the code, once.
+        live.lock("part/8").unwrap();
+        let mut failed = Vec::new();
+        for _ in 0..=LOCK_RETRIES {
+            hub.deliver(later_on("part/8", Some(1)));
+            failed.extend(live.pump().into_iter().filter(|w| matches!(w, Work::Lock(LockEvent::Failed { .. }))));
+            std::thread::sleep(Duration::from_millis(5));
+            live.pump();
+        }
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(matches!(&failed[0], Work::Lock(LockEvent::Failed { scope, code: Some(c), token: None, .. }) if scope == "part/8" && c == RETRY));
     }
 
     /// No step lock is asked for in a room that did not say it takes steps: an older relay would

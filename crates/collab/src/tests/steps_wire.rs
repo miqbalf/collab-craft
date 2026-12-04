@@ -401,14 +401,31 @@ fn a_step_op_is_marked_after_it_is_applied_or_confirmed() {
 #[test]
 fn a_refused_step_request_reaches_the_caller_without_a_notice() {
     let mut s = session();
-    let msg =
-        receive("error", json!({ "doc": DOC, "detail": "steps are not available here", "code": "step_unavailable", "scope": "doc/step" })).unwrap();
+    let msg = receive(
+        "error",
+        json!({ "doc": DOC, "detail": "steps are not available here", "code": "step_unavailable", "scope": "doc/step", "reason": "old_peer" }),
+    )
+    .unwrap();
     assert_eq!(
         s.handle(msg),
         vec![Effect::LockFailed {
             scope: "doc/step".to_owned(),
             code: Some("step_unavailable".to_owned()),
-            detail: "steps are not available here".to_owned()
+            detail: "steps are not available here".to_owned(),
+            reason: Some(crate::REASON_OLD_PEER.to_owned()),
+            retry_ms: None,
+        }]
+    );
+    // The pause of the looping-client guard reaches the caller too, scoped or not.
+    let rate = receive("error", json!({ "doc": DOC, "detail": "slow down", "code": "step_rate", "retry_ms": 30000 })).unwrap();
+    assert_eq!(
+        s.handle(rate),
+        vec![Effect::LockFailed {
+            scope: "doc/step".to_owned(),
+            code: Some("step_rate".to_owned()),
+            detail: "slow down".to_owned(),
+            reason: None,
+            retry_ms: Some(30_000),
         }]
     );
     // An unscoped error stays a notice, as before.
@@ -509,10 +526,28 @@ fn live_reports_room_caps_and_a_refused_step() {
         hub.0.borrow().0.last(),
         Some(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("layout".to_owned()) })
     );
-    hub.0.borrow_mut().1.push(receive("error", json!({ "doc": DOC, "detail": "too many", "code": "step_rate", "scope": "doc/step" })).unwrap());
+    hub.0
+        .borrow_mut()
+        .1
+        .push(receive("error", json!({ "doc": DOC, "detail": "too many", "code": "step_rate", "scope": "doc/step", "retry_ms": 30000 })).unwrap());
     let work = live.pump();
-    assert!(
-        work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { scope, code: Some(c), .. }) if scope == "doc/step" && c == crate::STEP_RATE)),
+    let failed: Vec<&LockEvent> = work
+        .iter()
+        .filter_map(|w| match w {
+            Work::Lock(e @ LockEvent::Failed { .. }) => Some(e),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        [&LockEvent::Failed {
+            scope: "doc/step".to_owned(),
+            code: Some(crate::STEP_RATE.to_owned()),
+            detail: "too many".to_owned(),
+            reason: None,
+            retry_ms: Some(30_000),
+            token: None,
+        }],
         "{work:?}"
     );
     assert!(!work.iter().any(|w| matches!(w, Work::ConnectionRefused { .. })));

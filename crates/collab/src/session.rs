@@ -55,8 +55,10 @@ pub enum Effect {
     LockBusy { scope: Scope, holder: PeerId, kind: Option<String>, token: Option<u64>, lease_ms: Option<u64> },
     /// The relay refused this client's request for `scope` with an error naming it (a step the
     /// room cannot take: `code` is [`crate::STEP_UNAVAILABLE`] or [`crate::STEP_RATE`]). The
-    /// caller explains it; no [`Effect::Notice`] is raised.
-    LockFailed { scope: Scope, code: Option<String>, detail: String },
+    /// caller explains it; no [`Effect::Notice`] is raised. `reason` and `retry_ms` are the
+    /// relay's ([`ServerMsg::Error`]): why steps are not available, and how long it pauses this
+    /// client. A [`crate::RETRY`] code is a refusal for now (the relay's bus did not answer).
+    LockFailed { scope: Scope, code: Option<String>, detail: String, reason: Option<String>, retry_ms: Option<u64> },
     /// The op just applied or confirmed at `seq` was a step's change, made under the grant
     /// `token`. Raised right after that op's [`Effect::Apply`] or [`Effect::Confirmed`].
     StepOrdered { token: u64, seq: u64 },
@@ -69,8 +71,9 @@ pub enum Effect {
     Notice { detail: String },
     /// The relay refused this client's submit with counter `local`. Raised next to the
     /// [`Effect::Notice`] for the same error, for a caller tracking that submit; without one
-    /// when `code` is [`crate::RETRY`], a transient failure the caller sends again.
-    SubmitRefused { local: u64, detail: String, code: Option<String> },
+    /// when `code` is [`crate::RETRY`], a transient failure the caller sends again. `reason` and
+    /// `retry_ms` are the relay's, as on [`Effect::LockFailed`].
+    SubmitRefused { local: u64, detail: String, code: Option<String>, reason: Option<String>, retry_ms: Option<u64> },
     /// The relay took this client's save report through `seq`.
     SavedAck { seq: u64 },
     /// The relay refused this client's save report through `seq`.
@@ -411,15 +414,17 @@ impl Session {
             ServerMsg::Ephemeral { origin, kind, payload, .. } => vec![Effect::Ephemeral { origin, kind, payload }],
 
             // A refused lock request, named by its scope: the caller explains it.
-            ServerMsg::Error { detail, local: None, code, scope: Some(scope), .. } => vec![Effect::LockFailed { scope, code, detail }],
+            ServerMsg::Error { detail, local: None, code, scope: Some(scope), reason, retry_ms, .. } => {
+                vec![Effect::LockFailed { scope, code, detail, reason, retry_ms }]
+            }
 
             // A step code without a scope still refuses a step, never the connection, and the
             // app has its own text for it: no notice in the relay's words.
-            ServerMsg::Error { detail, local: None, code: Some(code), .. } if crate::proto::is_step_refusal(&code) => {
-                vec![Effect::LockFailed { scope: crate::proto::STEP_SCOPE.to_owned(), code: Some(code), detail }]
+            ServerMsg::Error { detail, local: None, code: Some(code), reason, retry_ms, .. } if crate::proto::is_step_refusal(&code) => {
+                vec![Effect::LockFailed { scope: crate::proto::STEP_SCOPE.to_owned(), code: Some(code), detail, reason, retry_ms }]
             }
 
-            ServerMsg::Error { detail, local, code, .. } => match local {
+            ServerMsg::Error { detail, local, code, reason, retry_ms, .. } => match local {
                 // A transient failure is not news for the user: the edit is sent again.
                 // Nor is a fenced refusal: the caller says what it means for the run. Nor is a
                 // step refusal, which the app explains in its own words.
@@ -429,11 +434,11 @@ impl Session {
                         || code.as_deref().is_some_and(crate::proto::is_step_refusal) =>
                 {
                     self.inflight.remove(&local);
-                    vec![Effect::SubmitRefused { local, detail, code }]
+                    vec![Effect::SubmitRefused { local, detail, code, reason, retry_ms }]
                 }
                 Some(local) => {
                     self.inflight.remove(&local);
-                    vec![Effect::Notice { detail: detail.clone() }, Effect::SubmitRefused { local, detail, code }]
+                    vec![Effect::Notice { detail: detail.clone() }, Effect::SubmitRefused { local, detail, code, reason, retry_ms }]
                 }
                 None => vec![Effect::Notice { detail }],
             },

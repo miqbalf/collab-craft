@@ -59,6 +59,9 @@ struct Relay {
     refreshes: Vec<(String, u64)>,
     /// How many of the next submits the relay refuses for now (the retry code).
     refuse_submits: usize,
+    /// How many of the next lock requests the relay refuses for now (the retry code, with the
+    /// scope and no `local`: its bus did not answer).
+    refuse_locks: usize,
 }
 
 /// The relay, shared by its hubs.
@@ -133,6 +136,12 @@ impl MemRelay {
     /// sends them again later.
     pub fn refuse_next_submits(&self, count: usize) {
         self.0.borrow_mut().refuse_submits = count;
+    }
+
+    /// The next `count` lock requests are refused for now (the relay's bus did not answer): the
+    /// client asks again later.
+    pub fn refuse_next_locks(&self, count: usize) {
+        self.0.borrow_mut().refuse_locks = count;
     }
 
     /// While `fail`, every send from `hub` returns an error and reaches nobody.
@@ -445,6 +454,19 @@ impl Relay {
                         local: None,
                         code: None,
                         scope: None,
+                        reason: None,
+                        retry_ms: None,
+                    });
+                    return;
+                }
+                if self.refuse_locks > 0 {
+                    self.refuse_locks -= 1;
+                    conn.inbox.push_back(ServerMsg::Error {
+                        doc: ROOM.into(),
+                        detail: "the relay's bus did not answer".into(),
+                        local: None,
+                        code: Some(craft_collab::RETRY.into()),
+                        scope: Some(scope),
                         reason: None,
                         retry_ms: None,
                     });

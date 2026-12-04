@@ -696,7 +696,13 @@ fn a_lost_lock_and_a_fenced_refusal_reach_the_caller_alone() {
     assert!(refused.refuses_connection().is_none(), "a fenced refusal read as a refused connection");
     assert_eq!(
         s.handle(refused),
-        vec![Effect::SubmitRefused { local: 4, detail: "you no longer hold grid/struct".to_owned(), code: Some(crate::FENCED.to_owned()) }]
+        vec![Effect::SubmitRefused {
+            local: 4,
+            detail: "you no longer hold grid/struct".to_owned(),
+            code: Some(crate::FENCED.to_owned()),
+            reason: None,
+            retry_ms: None
+        }]
     );
 }
 
