@@ -37,6 +37,7 @@ fn op_msg(doc: &str, op: &crate::room::Op) -> craft_collab::ServerMsg {
         command: op.command.clone(),
         params: op.params.clone(),
         scope: op.scope.clone(),
+        step: None,
     }
 }
 
@@ -53,6 +54,7 @@ fn joined(doc: &str, me: &str, seq: u64) -> craft_collab::ServerMsg {
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     }
 }
 
@@ -438,7 +440,7 @@ mod e2e {
         let relay_roster: Vec<String> =
             h.relay.rooms.lock().await.get(&room).map(|r| r.peers().iter().map(|p| p.peer.clone()).collect()).unwrap_or_default();
         let bob_sees: Vec<String> = bob.s.roster().iter().map(|p| p.peer.clone()).collect();
-        let bob_saw_release = bob.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope } if scope == "B2"));
+        let bob_saw_release = bob.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope, .. } if scope == "B2"));
         // Bob now asks for B2 while alice's live connection still believes it holds it.
         let m = bob.s.request_lock("B2");
         bob.send(m);

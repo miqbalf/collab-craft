@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::hub::Hub;
-use crate::proto::{CRDT_TEXT, ClientMsg, FENCED, Fence, PeerId, RETRY, Scope, ServerMsg};
+use crate::proto::{CRDT_TEXT, ClientMsg, FENCED, Fence, PeerId, RETRY, ReleaseReason, Scope, ServerMsg, StepCaps};
 use crate::replica::Replica;
 use crate::session::{Effect, Session};
 use crate::ydoc::{BlockChange, LiveDoc, LiveError};
@@ -100,10 +100,22 @@ pub enum LockEvent {
     Granted { scope: Scope, seq: Option<u64>, token: Option<u64> },
     /// The request was refused; `holder` has the scope.
     Denied { scope: Scope, holder: PeerId },
-    /// A scope this client held, or was refused, is free or no longer held.
-    Released { scope: Scope },
-    /// Somebody else took `scope`.
-    HeldByOther { scope: Scope, holder: PeerId },
+    /// A scope this client held, or was refused, is free or no longer held. `reason` says why
+    /// and `seq` is the step op's sequence when the reason is [`ReleaseReason::Done`], when the
+    /// relay says (an older relay says neither).
+    Released { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64> },
+    /// Somebody else took `scope`. For a step, `kind` is what it is for (a short code, see
+    /// [`crate::proto::step_kind`]), `token` the grant's fencing token that the step's op will
+    /// carry ([`LockEvent::StepOrdered`]) and `lease_ms` how long the lock lasts at most; an
+    /// older relay says none of them.
+    HeldByOther { scope: Scope, holder: PeerId, kind: Option<String>, token: Option<u64>, lease_ms: Option<u64> },
+    /// The relay refused this client's request for `scope` outright (a step the room cannot
+    /// take now: `code` is [`crate::STEP_UNAVAILABLE`] or [`crate::STEP_RATE`]). Unlike
+    /// [`LockEvent::Denied`] nobody holds it; asking again on a release does not help.
+    Failed { scope: Scope, code: Option<String>, detail: String },
+    /// The op at `seq`, made under the step grant `token`, was ordered and is in the replica
+    /// now (any [`Work::Doc`] for it came first). A paused editor resumes on its own step's.
+    StepOrdered { token: u64, seq: u64 },
     /// This client no longer holds `scope` under the grant `token`: the relay refused an edit
     /// made under it (the lease lapsed and the scope may have been granted again), or a lease
     /// refresh found it gone. When an edit was refused, the edits under the lock that the relay
@@ -199,6 +211,9 @@ pub enum Work<C = BlockChange> {
     ///   ([`Live::awaiting_snapshot`]) until the room's next checkpoint snapshot arrives, then
     ///   restarts from it ([`Work::Reset`], or the snapshot is what [`Live::seed`] restores).
     HistoryLost,
+    /// Whether the room can take steps changed (on a join, or later): `None` means no steps
+    /// here (also from a relay without steps). [`Live::step_caps`] holds the latest.
+    RoomCaps { step: Option<StepCaps> },
 }
 
 /// Whether a relay error says something a retry cannot change.
@@ -972,6 +987,25 @@ impl<H: Hub, R: Replica> Live<H, R> {
     pub fn lock(&mut self, scope: &str) -> Result<()> {
         let msg = self.wire.request_lock(scope);
         self.hub.send(msg)
+    }
+
+    /// [`lock`](Self::lock), saying what the lock is for: `kind` is a short code the other
+    /// editors see ([`crate::proto::step_kind`]). A step asks for [`crate::STEP_SCOPE`].
+    pub fn lock_for(&mut self, scope: &str, kind: &str) -> Result<()> {
+        let msg = self.wire.request_lock_for(scope, kind);
+        self.hub.send(msg)
+    }
+
+    /// Whether the room can take steps, as the relay said last ([`Work::RoomCaps`]): `None`
+    /// before a join, and from a relay without steps.
+    pub fn step_caps(&self) -> Option<&StepCaps> {
+        self.wire.step_caps()
+    }
+
+    /// The lock somebody else holds on `scope`, as the relay described it (a step's kind,
+    /// token and lease, when the relay says).
+    pub fn remote_lock(&self, scope: &str) -> Option<&crate::proto::LockState> {
+        self.wire.remote_lock(scope)
     }
 
     /// Give `scope` back. Nothing waits on it: a release cannot be refused.
@@ -2076,9 +2110,17 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token })),
             },
             Effect::LockLost { scope, token } => self.lose_fence(&scope, token, work),
-            Effect::LockDropped { scope } => work.push(Work::Lock(LockEvent::Released { scope })),
+            Effect::LockDropped { scope, reason, seq } => work.push(Work::Lock(LockEvent::Released { scope, reason, seq })),
             Effect::RemoteLocks { .. } => {}
-            Effect::LockBusy { scope, holder } => work.push(Work::Lock(LockEvent::HeldByOther { scope, holder })),
+            Effect::LockBusy { scope, holder, kind, token, lease_ms } => {
+                work.push(Work::Lock(LockEvent::HeldByOther { scope, holder, kind, token, lease_ms }));
+            }
+            Effect::LockFailed { scope, code, detail } => {
+                log::info!("collab: the relay refused the lock on {scope}: {detail}");
+                work.push(Work::Lock(LockEvent::Failed { scope, code, detail }));
+            }
+            Effect::StepOrdered { token, seq } => work.push(Work::Lock(LockEvent::StepOrdered { token, seq })),
+            Effect::RoomCaps { step } => work.push(Work::RoomCaps { step }),
             Effect::LockRefused { scope, holder } => work.push(Work::Lock(LockEvent::Denied { scope, holder })),
             Effect::Roster { roster } => {
                 let me = self.wire.me().cloned();
@@ -2227,6 +2269,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         }
     }
 
@@ -2241,8 +2284,8 @@ mod tests {
         hub.0.borrow_mut().1.extend([
             ServerMsg::LockGranted { doc: d(), scope: b2(), seq: Some(7), token: None, lease_ms: None },
             ServerMsg::LockDenied { doc: d(), scope: "C3".to_owned(), holder: "bob".to_owned() },
-            ServerMsg::LockReleased { doc: d(), scope: b2() },
-            ServerMsg::PresenceLock { doc: d(), scope: "D4".to_owned(), holder: "carol".to_owned() },
+            ServerMsg::LockReleased { doc: d(), scope: b2(), reason: None, seq: None },
+            ServerMsg::PresenceLock { doc: d(), scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
         ]);
         let events: Vec<LockEvent> = live
             .pump()
@@ -2257,8 +2300,8 @@ mod tests {
             vec![
                 LockEvent::Granted { scope: b2(), seq: Some(7), token: None },
                 LockEvent::Denied { scope: "C3".to_owned(), holder: "bob".to_owned() },
-                LockEvent::Released { scope: b2() },
-                LockEvent::HeldByOther { scope: "D4".to_owned(), holder: "carol".to_owned() },
+                LockEvent::Released { scope: b2(), reason: None, seq: None },
+                LockEvent::HeldByOther { scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
             ]
         );
     }
@@ -2273,7 +2316,7 @@ mod tests {
         assert_eq!(
             sent,
             vec![
-                ClientMsg::Lock { doc: "d".to_owned(), scope: "grid/struct".to_owned() },
+                ClientMsg::Lock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), kind: None },
                 ClientMsg::Unlock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), token: None },
             ]
         );
@@ -2313,6 +2356,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         });
         live.pump();
         live.edit(|d| d.insert_text(1, 0, "x", &Map::new())).unwrap();
@@ -2377,7 +2421,13 @@ mod tests {
             hub.0.borrow().0
         );
         // The old edit is refused: taken back, and the new grant starts and is announced.
-        hub.0.borrow_mut().1.push(ServerMsg::Error { doc: d(), detail: "fenced".to_owned(), local: Some(local), code: Some(FENCED.to_owned()) });
+        hub.0.borrow_mut().1.push(ServerMsg::Error {
+            doc: d(),
+            detail: "fenced".to_owned(),
+            local: Some(local),
+            code: Some(FENCED.to_owned()),
+            scope: None,
+        });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)));
         assert_eq!(lock_events::<LiveDoc>(work), vec![LockEvent::Granted { scope: scope(), seq: Some(0), token: Some(2) }]);
@@ -2452,6 +2502,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost,
+            step: None,
         }
     }
 
@@ -2466,6 +2517,7 @@ mod tests {
             command: CRDT_TEXT.to_owned(),
             params: serde_json::to_value(payload).unwrap(),
             scope: None,
+            step: None,
         }
     }
 
@@ -2502,6 +2554,7 @@ mod tests {
             command,
             params,
             scope: None,
+            step: None,
         });
         let work = a.pump();
         let unmerged = work.iter().position(|w| matches!(w, Work::Unmerged { .. }));
@@ -2889,6 +2942,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         }
     }
 
@@ -2909,7 +2963,7 @@ mod tests {
         a.edit(|n| n.append(" there")).unwrap();
         let sent = std::mem::take(&mut ha.0.borrow_mut().0);
         let Some(ClientMsg::Submit { command, params, local, .. }) = sent.into_iter().next() else { panic!("nothing was sent") };
-        let op = ServerMsg::Op { doc: "d".to_owned(), seq: 1, origin: "p1".to_owned(), local: Some(local), command, params, scope: None };
+        let op = ServerMsg::Op { doc: "d".to_owned(), seq: 1, origin: "p1".to_owned(), local: Some(local), command, params, scope: None, step: None };
         hb.0.borrow_mut().1.push(op);
         let work = b.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Doc { changes } if !changes.is_empty())), "{work:?}");
@@ -2919,7 +2973,16 @@ mod tests {
 
     fn snapshot_op(seq: u64, state: &[u8]) -> ServerMsg {
         let params = serde_json::to_value(TextPayload::snapshot(state)).unwrap();
-        ServerMsg::Op { doc: "d".to_owned(), seq, origin: "service".to_owned(), local: None, command: CRDT_TEXT.to_owned(), params, scope: None }
+        ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq,
+            origin: "service".to_owned(),
+            local: None,
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step: None,
+        }
     }
 
     /// "hi", and a peer's later state of it with " there" appended.
@@ -2982,6 +3045,7 @@ mod tests {
             detail: "fenced".to_owned(),
             local: Some(local),
             code: Some(FENCED.to_owned()),
+            scope: None,
         });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "{work:?}");
@@ -3056,6 +3120,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         };
         STATE_APPLIES.with(|n| n.set(0));
         hub.0.borrow_mut().1.extend([fallback, snapshot_op(1, &second)]);

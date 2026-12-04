@@ -130,7 +130,7 @@ impl<P> Ordered<P> {
                 }
                 Vec::new()
             }
-            LockEvent::HeldByOther { scope, holder } if *scope == self.scope => {
+            LockEvent::HeldByOther { scope, holder, .. } if *scope == self.scope => {
                 // Only a refused request tracks who holds it; an unanswered one hears `Denied`.
                 if let State::Denied { holder: was } = &mut self.state {
                     was.clone_from(holder);
@@ -154,7 +154,7 @@ impl<P> Ordered<P> {
                 }
                 _ => Vec::new(),
             },
-            LockEvent::Released { scope } if *scope == self.scope => {
+            LockEvent::Released { scope, .. } if *scope == self.scope => {
                 match self.state {
                     State::Denied { .. } => {
                         self.state = State::Asking;

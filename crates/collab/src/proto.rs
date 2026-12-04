@@ -74,6 +74,121 @@ pub const FENCED: &str = "fenced";
 /// Insert or move a sibling by fractional key. Payload is a position change.
 pub const CRDT_POS: &str = "crdt.pos";
 
+// ---- exclusive steps --------------------------------------------------------------------------
+//
+// A step is a short, room-wide lock for one change that live editing cannot merge yet: the
+// holder asks for [`STEP_SCOPE`], the other editors pause, the holder publishes the change as
+// one fenced `crdt.text` submit, and the relay releases the lock itself once that op is ordered.
+// Every field below is optional on the wire: a client or relay from before steps neither sends
+// nor needs any of them, and reads a message that carries them exactly as it did before.
+
+/// The lock scope of a step: one per room.
+pub const STEP_SCOPE: &str = "doc/step";
+
+/// The prefix of a part hold's scope (`part/<id>`): one story (a header, a footnote) held by one
+/// editor while the rest of the room keeps editing the body. Not a step: nobody pauses.
+pub const PART_SCOPE_PREFIX: &str = "part/";
+
+/// The handshake capability a document service names when it can save a room's steps
+/// (`caps: ["step"]`). The relay offers steps only in a room that has such a saver.
+pub const CAP_STEP: &str = "step";
+
+/// [`ServerMsg::Error`] `code` on a refused step request: the room cannot take steps now (no
+/// step-capable saver, an editor on an older build, steps switched off). Carries the request's
+/// `scope`. Asking again helps only once [`ServerMsg::RoomCaps`] says steps are available.
+pub const STEP_UNAVAILABLE: &str = "step_unavailable";
+
+/// [`ServerMsg::Error`] `code` on a refused step request: this user, or the room, made too many
+/// steps lately. Carries the request's `scope`. A later request may pass.
+pub const STEP_RATE: &str = "step_rate";
+
+/// [`ServerMsg::Error`] `code` on a refused step submit: the op is larger than a step may be
+/// ([`StepCaps::max_bytes`]). Nothing was ordered.
+pub const STEP_TOO_LARGE: &str = "step_too_large";
+
+/// The ephemeral kind a paused editor sends once all its own edits are ordered:
+/// [`StepReady`] as the payload.
+pub const STEP_READY_KIND: &str = "step_ready";
+
+/// The ephemeral kind an editor whose window is hidden sends: [`Standby`] as the payload. A step
+/// holder does not wait for an editor on standby.
+pub const STANDBY_KIND: &str = "standby";
+
+/// The longest [`ClientMsg::Lock::kind`] that is kept: a short code, never text.
+pub const STEP_KIND_MAX: usize = 16;
+
+/// `kind` when it is a step kind a relay passes on (1 to [`STEP_KIND_MAX`] ASCII letters, the
+/// code a client maps to its own text), `None` for anything else. The relay drops a kind this
+/// refuses, so no peer can put text of its own on other people's screens.
+#[must_use]
+pub fn step_kind(kind: &str) -> Option<&str> {
+    (!kind.is_empty() && kind.len() <= STEP_KIND_MAX && kind.bytes().all(|b| b.is_ascii_alphabetic())).then_some(kind)
+}
+
+/// Whether a room can take steps now, and on what terms: [`ServerMsg::Joined::step`] and
+/// [`ServerMsg::RoomCaps::step`].
+///
+/// Every field reads as its default when absent, so a relay that sends only some of them still
+/// says something. A relay that sends none of this does not offer steps at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepCaps {
+    /// A step request would be considered now.
+    #[serde(default)]
+    pub available: bool,
+    /// How long a step's lock lasts, in milliseconds. It is not extended.
+    #[serde(default)]
+    pub lease_ms: u64,
+    /// The largest step op the relay orders, in wire bytes.
+    #[serde(default)]
+    pub max_bytes: u64,
+}
+
+/// Why the relay released a lock: [`ServerMsg::LockReleased::reason`].
+///
+/// A value this client does not know (a later relay's) reads as [`ReleaseReason::Other`], so a
+/// release never fails to parse over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseReason {
+    /// The step's one op was ordered (its sequence is in `seq`).
+    Done,
+    /// The holder left the room or lost its link.
+    Left,
+    /// The lease ran out.
+    Timeout,
+    /// The holder gave the scope back.
+    Unlocked,
+    // Last: serde's catch-all for an unknown value must be the last variant.
+    #[serde(other)]
+    Other,
+}
+
+/// The payload of a [`STEP_READY_KIND`] ephemeral: a paused editor has every edit of its own
+/// ordered, up to `seq`, for the step under `token`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepReady {
+    pub token: u64,
+    pub seq: u64,
+}
+
+/// The payload of a [`STANDBY_KIND`] ephemeral: `on` while this editor's window is hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standby {
+    pub on: bool,
+}
+
+/// Read an optional field leniently: a value of the wrong shape reads as absent instead of
+/// failing the whole message. For fields added after a message shipped, so a relay that gets
+/// one wrong can never cost a client the message it rides on (an op, a join).
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
 /// Who is in a document.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Presence {
@@ -121,6 +236,24 @@ pub struct Fence {
 pub struct LockState {
     pub scope: Scope,
     pub holder: PeerId,
+    /// The step kind the holder named ([`ClientMsg::Lock::kind`]). Absent from an older relay
+    /// and for a lock taken without one.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub kind: Option<String>,
+    /// The grant's fencing token. Absent from an older relay.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub token: Option<u64>,
+    /// How long the lease lasts from the grant, in milliseconds. Absent from an older relay.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lease_ms: Option<u64>,
+}
+
+impl LockState {
+    /// A held lock with nothing but its scope and holder, as an older relay reports it.
+    #[must_use]
+    pub fn new(scope: impl Into<Scope>, holder: impl Into<PeerId>) -> LockState {
+        LockState { scope: scope.into(), holder: holder.into(), kind: None, token: None, lease_ms: None }
+    }
 }
 
 /// Client to relay.
@@ -151,8 +284,18 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fence: Option<Fence>,
     },
-    /// Ask for a scope. Answered by [`ServerMsg::LockGranted`] or [`ServerMsg::LockDenied`].
-    Lock { doc: DocId, scope: Scope },
+    /// Ask for a scope. Answered by [`ServerMsg::LockGranted`] or [`ServerMsg::LockDenied`], or,
+    /// for a step that the room cannot take, by [`ServerMsg::Error`] naming this `scope`.
+    Lock {
+        doc: DocId,
+        scope: Scope,
+        /// What the lock is for, as a short code the other editors map to their own text
+        /// (`"layout"`, `"table"`; see [`step_kind`]). Passed on in
+        /// [`ServerMsg::PresenceLock::kind`]. Absent on an ordinary lock; an older relay
+        /// ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+    },
     /// Give a scope back. With `token` only that grant is released, so a stale unlock cannot
     /// release a newer grant (to another peer, or to this one again).
     Unlock {
@@ -233,6 +376,20 @@ pub enum ServerMsg {
         /// checkpoint at once. Absent (false) from an older relay.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         history_lost: bool,
+        /// Whether this room can take steps, and on what terms. Absent from a relay without
+        /// steps, which a client reads as "no steps here". Later changes come as
+        /// [`ServerMsg::RoomCaps`].
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        step: Option<StepCaps>,
+    },
+    /// What the room can do changed since [`ServerMsg::Joined`] (a step-capable saver came or
+    /// went, an editor on an older build joined or left). Sent only by a relay with steps, on
+    /// an event an older client never listens for.
+    RoomCaps {
+        doc: DocId,
+        /// `None` (or absent) means no steps here.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        step: Option<StepCaps>,
     },
     /// CRDT operations a joining peer missed, outside the sequence.
     ///
@@ -277,12 +434,7 @@ pub enum ServerMsg {
     /// A camera, a selection, a caret. `kind` is the caller's own label and the relay keeps
     /// only the newest value per peer and kind, which is what a joining peer is sent. Never
     /// echoed to the sender, never ordered, never journaled.
-    Ephemeral {
-        doc: DocId,
-        origin: PeerId,
-        kind: String,
-        payload: Value,
-    },
+    Ephemeral { doc: DocId, origin: PeerId, kind: String, payload: Value },
     /// An ordered edit. Every peer receives every op, including the one that sent it.
     Op {
         doc: DocId,
@@ -296,6 +448,11 @@ pub enum ServerMsg {
         params: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<Scope>,
+        /// Set when this op is a step's change: the fencing token of the step's grant. A paused
+        /// editor resumes once it has applied the op of the step it paused for. Absent on every
+        /// other op and from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        step: Option<u64>,
     },
     LockGranted {
         doc: DocId,
@@ -313,22 +470,20 @@ pub enum ServerMsg {
         lease_ms: Option<u64>,
     },
     /// Refused, with whoever holds it so the UI can say who.
-    LockDenied {
-        doc: DocId,
-        scope: Scope,
-        holder: PeerId,
-    },
+    LockDenied { doc: DocId, scope: Scope, holder: PeerId },
     LockReleased {
         doc: DocId,
         scope: Scope,
+        /// Why. Absent from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        reason: Option<ReleaseReason>,
+        /// With [`ReleaseReason::Done`]: the sequence of the step's op.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        seq: Option<u64>,
     },
     /// This peer no longer holds `scope` under `token`: a [`ClientMsg::Refresh`] found the
     /// lease lapsed or granted again. Sent to that peer alone.
-    LockLost {
-        doc: DocId,
-        scope: Scope,
-        token: u64,
-    },
+    LockLost { doc: DocId, scope: Scope, token: u64 },
     /// Somebody else in the room took a scope.
     ///
     /// The relay broadcasts this to the rest of the room when it grants a lock,
@@ -339,21 +494,26 @@ pub enum ServerMsg {
         doc: DocId,
         scope: Scope,
         holder: PeerId,
+        /// The step kind the holder named, when the relay kept it ([`step_kind`]). Absent from
+        /// an older relay and for a lock taken without one.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        kind: Option<String>,
+        /// The grant's fencing token: the step op that ends a pause carries it
+        /// ([`ServerMsg::Op::step`]). Absent from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        token: Option<u64>,
+        /// How long the lease lasts from the grant, in milliseconds: a paused editor's
+        /// watchdog. Absent from an older relay.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        lease_ms: Option<u64>,
     },
     /// The roster changed.
-    Presence {
-        doc: DocId,
-        roster: Vec<Presence>,
-    },
+    Presence { doc: DocId, roster: Vec<Presence> },
     /// Start again from this document state at this sequence.
     ///
     /// Sent when a resync asks for ops the relay has dropped, which is also the recovery path for
     /// a client that fell too far behind.
-    Snapshot {
-        doc: DocId,
-        seq: u64,
-        document: Value,
-    },
+    Snapshot { doc: DocId, seq: u64, document: Value },
     /// Something was refused. Advisory, and never fatal on its own.
     Error {
         doc: DocId,
@@ -368,20 +528,18 @@ pub enum ServerMsg {
         /// connection, that a later attempt may get past. Absent from an older relay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         code: Option<String>,
+        /// The scope of the lock request this refuses, when it refuses one (a step the room
+        /// cannot take: [`STEP_UNAVAILABLE`], [`STEP_RATE`]). Absent from an older relay and on
+        /// errors that are not about a lock request.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        scope: Option<Scope>,
     },
     /// The relay took a [`ClientMsg::Saved`] through `seq`: the join baseline is `seq` now,
     /// so the file this save reflects may be written.
-    SavedAck {
-        doc: DocId,
-        seq: u64,
-    },
+    SavedAck { doc: DocId, seq: u64 },
     /// The relay refused a [`ClientMsg::Saved`] through `seq`. Nothing was dropped and the
     /// baseline did not move. `reason` is in the relay's words.
-    SavedRefused {
-        doc: DocId,
-        seq: u64,
-        reason: String,
-    },
+    SavedRefused { doc: DocId, seq: u64, reason: String },
 }
 
 impl ServerMsg {
@@ -402,15 +560,28 @@ impl ServerMsg {
             | ServerMsg::Ephemeral { doc, .. }
             | ServerMsg::Error { doc, .. }
             | ServerMsg::SavedAck { doc, .. }
-            | ServerMsg::SavedRefused { doc, .. } => doc,
+            | ServerMsg::SavedRefused { doc, .. }
+            | ServerMsg::RoomCaps { doc, .. } => doc,
         }
     }
 
     /// The code of a refusal of the connection itself, when this is one. [`RETRY`] never is:
-    /// the hub reconnects past it as after any drop.
+    /// the hub reconnects past it as after any drop. Nor is a refusal of one request: one that
+    /// names the refused lock's `scope`, or carries a step code ([`STEP_UNAVAILABLE`],
+    /// [`STEP_RATE`], [`STEP_TOO_LARGE`]), which a relay sends only to a client that asked for
+    /// a step.
     pub fn refuses_connection(&self) -> Option<&str> {
         match self {
-            ServerMsg::Error { code: Some(code), local: None, .. } if code != RETRY => Some(code),
+            ServerMsg::Error { code: Some(code), local: None, scope: None, .. } if code != RETRY && !is_step_refusal(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The step refusal code of an error, when it is one: [`STEP_UNAVAILABLE`], [`STEP_RATE`]
+    /// or [`STEP_TOO_LARGE`].
+    pub fn step_refusal(&self) -> Option<&str> {
+        match self {
+            ServerMsg::Error { code: Some(code), .. } if is_step_refusal(code) => Some(code),
             _ => None,
         }
     }
@@ -419,4 +590,10 @@ impl ServerMsg {
     pub fn is_retry(&self) -> bool {
         matches!(self, ServerMsg::Error { code: Some(code), .. } if code == RETRY)
     }
+}
+
+/// Whether `code` refuses a step request or a step submit, never the connection.
+#[must_use]
+pub fn is_step_refusal(code: &str) -> bool {
+    matches!(code, STEP_UNAVAILABLE | STEP_RATE | STEP_TOO_LARGE)
 }

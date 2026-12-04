@@ -798,6 +798,7 @@ fn joined(peer: &str, space: u32) -> ServerMsg {
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     }
 }
 
@@ -851,6 +852,7 @@ fn live_sends_yrs_updates_as_crdt_text() {
         command: craft_collab::CRDT_TEXT.to_owned(),
         params,
         scope: None,
+        step: None,
     });
     let work = bob.pump();
     assert!(matches!(work.as_slice(), [Work::Doc { changes }] if changes == &vec![BlockChange::Text { id: 1 }]), "{work:?}");
@@ -870,7 +872,16 @@ fn live_doc_is_send() {
 }
 
 fn op(seq: u64, origin: &str, local: Option<u64>, params: Value) -> ServerMsg {
-    ServerMsg::Op { doc: "d".to_owned(), seq, origin: origin.to_owned(), local, command: craft_collab::CRDT_TEXT.to_owned(), params, scope: None }
+    ServerMsg::Op {
+        doc: "d".to_owned(),
+        seq,
+        origin: origin.to_owned(),
+        local,
+        command: craft_collab::CRDT_TEXT.to_owned(),
+        params,
+        scope: None,
+        step: None,
+    }
 }
 
 fn last_submit(hub: &FakeHub) -> (u64, Value) {
@@ -1000,6 +1011,7 @@ fn joined_at(peer: &str, space: u32, seq: u64, replay_until: Option<u64>) -> Ser
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     }
 }
 
@@ -1217,11 +1229,12 @@ fn fallback_join(peer: &str, space: u32, seq: u64) -> ServerMsg {
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     }
 }
 
 fn submit_refused(local: u64, detail: &str) -> ServerMsg {
-    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: Some(local), code: None }
+    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: Some(local), code: None, scope: None }
 }
 
 fn saved_ack(seq: u64) -> ServerMsg {
@@ -1229,7 +1242,7 @@ fn saved_ack(seq: u64) -> ServerMsg {
 }
 
 fn relay_error(detail: &str) -> ServerMsg {
-    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: None, code: None }
+    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: None, code: None, scope: None }
 }
 
 /// 1b: a checkpoint needs a ready replica and waits for the join's catch-up, ordered or not,
@@ -1769,10 +1782,11 @@ fn a_refused_connection_is_a_typed_event() {
         detail: "token rejected".to_owned(),
         local: None,
         code: Some(craft_collab::REFUSED_AUTH.to_owned()),
+        scope: None,
     });
     let work = live.pump();
     assert!(matches!(work.as_slice(), [Work::ConnectionRefused { code, .. }] if code == craft_collab::REFUSED_AUTH), "{work:?}");
-    hub.0.borrow_mut().inbox.push(ServerMsg::Error { doc: String::new(), detail: "busy".to_owned(), local: None, code: None });
+    hub.0.borrow_mut().inbox.push(ServerMsg::Error { doc: String::new(), detail: "busy".to_owned(), local: None, code: None, scope: None });
     assert!(live.pump().is_empty(), "an ordinary error is not one");
 }
 
@@ -1851,6 +1865,7 @@ fn retry_refused(local: u64) -> ServerMsg {
         detail: "relay could not order that edit".to_owned(),
         local: Some(local),
         code: Some(craft_collab::RETRY.to_owned()),
+        scope: None,
     }
 }
 
@@ -2101,6 +2116,7 @@ fn an_invalid_refusal_is_permanent() {
         detail: "that change is not a valid document update".to_owned(),
         local: Some(local),
         code: Some("invalid".to_owned()),
+        scope: None,
     });
     let work = live.pump();
     assert!(work.iter().any(|w| matches!(w, Work::TextIncomplete { .. })), "{work:?}");

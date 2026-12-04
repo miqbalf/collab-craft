@@ -2648,3 +2648,40 @@ mod log_cap {
         });
     }
 }
+
+// ---- exclusive steps: what this relay reads of a newer client --------------
+
+/// Steps lane R1: a client with step support adds `caps` to its handshake and `kind` to a lock
+/// request. This relay (no step rules yet) reads both messages as before and ignores the new
+/// fields, so a newer client never fails against it.
+mod step_fields_compat {
+    use serde_json::json;
+
+    use crate::{Handshake, PROTO, ScopeMsg, check_proto, check_schema};
+
+    #[test]
+    fn a_handshake_naming_caps_is_read_as_before() {
+        let mut auth = json!({"token": "t", "proto": PROTO, "schema": "wordcraft/2_x1"});
+        craft_collab::add_caps(&mut auth, &["step".to_owned()]);
+        assert_eq!(auth["caps"], json!(["step"]));
+        let h: Handshake = serde_json::from_value(auth).expect("a handshake");
+        assert!(check_proto(&h).is_ok() && check_schema(&h).is_ok());
+        assert_eq!(h.schema.as_deref(), Some("wordcraft/2_x1"));
+        // No caps: the handshake is what it was before the field.
+        let mut plain = json!({"token": "t", "proto": PROTO});
+        craft_collab::add_caps(&mut plain, &[]);
+        assert_eq!(plain, json!({"token": "t", "proto": PROTO}));
+    }
+
+    #[test]
+    fn a_lock_request_naming_a_kind_is_read_as_before() {
+        let (event, body) = craft_collab::emit(&craft_collab::ClientMsg::Lock {
+            doc: "d".to_owned(),
+            scope: craft_collab::STEP_SCOPE.to_owned(),
+            kind: Some("layout".to_owned()),
+        });
+        assert_eq!(event, "lock");
+        let msg: ScopeMsg = serde_json::from_value(body).expect("a lock request");
+        assert_eq!(msg.scope, "doc/step");
+    }
+}

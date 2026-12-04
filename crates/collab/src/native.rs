@@ -51,6 +51,9 @@ struct Shared {
     /// The replica schema every (re)connect names, if the app named one
     /// ([`NativeHub::connect_as`]).
     schema: Option<String>,
+    /// The capabilities every (re)connect names ([`NativeHub::connect_with_caps`]); empty for
+    /// none, and then the handshake carries no `caps` at all.
+    caps: Vec<String>,
     /// The id space the replica mints in, which every rejoin names ([`Hub::set_space`]); 0 for
     /// none yet.
     space: std::sync::atomic::AtomicU32,
@@ -68,6 +71,7 @@ impl Shared {
         let (token, generation) = self.token();
         let mut auth = serde_json::json!({ "token": token, "proto": crate::proto::PROTO });
         add_schema(&mut auth, self.schema.as_deref());
+        crate::hub::add_caps(&mut auth, &self.caps);
         let space = self.space.load(Ordering::SeqCst);
         if let (true, Some(map)) = (space > 0, auth.as_object_mut()) {
             map.insert("space".to_owned(), serde_json::json!(space));
@@ -136,6 +140,14 @@ impl NativeHub {
     /// every handshake, so the relay pins the room to it and refuses a join naming another
     /// ([`crate::REFUSED_SCHEMA`]). `None` names none, as [`NativeHub::connect`] does.
     pub async fn connect_as(url: &str, token: &str, applied: Option<u64>, schema: Option<&str>) -> Result<NativeHub> {
+        NativeHub::connect_with_caps(url, token, applied, schema, &[]).await
+    }
+
+    /// [`NativeHub::connect_as`] also naming what this peer can do in every handshake
+    /// (`caps`): the document service names [`crate::CAP_STEP`] when it saves a room's steps.
+    /// An older relay ignores the field; an empty list sends none.
+    pub async fn connect_with_caps(url: &str, token: &str, applied: Option<u64>, schema: Option<&str>, caps: &[&str]) -> Result<NativeHub> {
+        let caps: Vec<String> = caps.iter().map(|c| (*c).to_owned()).collect();
         let (in_tx, inbox) = unbounded_channel::<ServerMsg>();
         let (outbox, out_rx) = unbounded_channel::<ClientMsg>();
         let (control, control_rx) = unbounded_channel::<Control>();
@@ -144,12 +156,14 @@ impl NativeHub {
             generation: AtomicU64::new(0),
             token: Mutex::new((token.to_owned(), 0)),
             schema: schema.map(str::to_owned),
+            caps: caps.clone(),
             space: std::sync::atomic::AtomicU32::new(0),
         });
         let link = Link { url: Endpoint::of(url).url(), in_tx, control: control.clone(), shared: shared.clone() };
 
         let mut first = serde_json::json!({ "token": token, "applied": applied, "proto": crate::proto::PROTO });
         add_schema(&mut first, schema);
+        crate::hub::add_caps(&mut first, &caps);
         // Bounded like every later attempt: a relay that accepts the TCP connection and never
         // answers (a stalled proxy, a half-open route) would otherwise hang the caller for ever.
         let client = match tokio::time::timeout(EMIT_TIMEOUT, link.builder(0).auth(first).connect()).await {
@@ -468,6 +482,7 @@ impl Link {
                     detail: "not connected to the relay for too long; that change was not sent".to_owned(),
                     local: Some(local),
                     code: None,
+                    scope: None,
                 });
             }
             other => {

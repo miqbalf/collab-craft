@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::proto::{ClientMsg, DocId, Fence, LockState, PeerId, Presence, Scope, ServerMsg};
+use crate::proto::{ClientMsg, DocId, Fence, LockState, PeerId, Presence, ReleaseReason, Scope, ServerMsg, StepCaps};
 
 /// Ops held past this many waiting for a gap to fill. Beyond it the session asks for a resync,
 /// because a gap that wide means something was lost rather than reordered.
@@ -44,12 +44,25 @@ pub enum Effect {
     LockLost { scope: Scope, token: u64 },
     /// A lock request failed. `holder` is who has it.
     LockRefused { scope: Scope, holder: PeerId },
-    /// A scope this client held is no longer held.
-    LockDropped { scope: Scope },
+    /// A scope this client held is no longer held. `reason` and `seq` are the relay's, when it
+    /// says ([`ServerMsg::LockReleased`]).
+    LockDropped { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64> },
     /// Somebody else's lock changed. Useful for showing a region as busy.
     RemoteLocks { locks: Vec<LockState> },
     /// Somebody else just took `scope`. Raised with the [`Effect::RemoteLocks`] it belongs to.
-    LockBusy { scope: Scope, holder: PeerId },
+    /// `kind`, `token` and `lease_ms` are the relay's, when it says
+    /// ([`ServerMsg::PresenceLock`]).
+    LockBusy { scope: Scope, holder: PeerId, kind: Option<String>, token: Option<u64>, lease_ms: Option<u64> },
+    /// The relay refused this client's request for `scope` with an error naming it (a step the
+    /// room cannot take: `code` is [`crate::STEP_UNAVAILABLE`] or [`crate::STEP_RATE`]). The
+    /// caller explains it; no [`Effect::Notice`] is raised.
+    LockFailed { scope: Scope, code: Option<String>, detail: String },
+    /// The op just applied or confirmed at `seq` was a step's change, made under the grant
+    /// `token`. Raised right after that op's [`Effect::Apply`] or [`Effect::Confirmed`].
+    StepOrdered { token: u64, seq: u64 },
+    /// Whether the room can take steps changed: from a join (`None` from a relay without
+    /// steps) or a [`ServerMsg::RoomCaps`] that says something else than the last one did.
+    RoomCaps { step: Option<StepCaps> },
     /// The roster changed.
     Roster { roster: Vec<Presence> },
     /// Tell the user something was refused.
@@ -95,11 +108,13 @@ pub struct Session {
     inflight: HashSet<u64>,
     /// Scopes this client holds.
     held: HashSet<Scope>,
-    /// Scopes other peers hold.
-    remote_locks: HashMap<Scope, PeerId>,
+    /// Scopes other peers hold, as the relay described each.
+    remote_locks: HashMap<Scope, LockState>,
     roster: Vec<Presence>,
     /// The CRDT id space the relay granted, once it has.
     space: Option<u32>,
+    /// Whether the room can take steps, as the relay said last.
+    step_caps: Option<StepCaps>,
 }
 
 impl Session {
@@ -123,6 +138,7 @@ impl Session {
             remote_locks: HashMap::new(),
             roster: Vec::new(),
             space: None,
+            step_caps: None,
         }
     }
 
@@ -159,7 +175,19 @@ impl Session {
 
     /// Who holds `scope`, when somebody else does.
     pub fn blocked_by(&self, scope: &str) -> Option<&str> {
-        self.remote_locks.get(scope).map(String::as_str)
+        self.remote_locks.get(scope).map(|l| l.holder.as_str())
+    }
+
+    /// The lock somebody else holds on `scope`, with whatever the relay said of it (a step's
+    /// kind, token and lease).
+    pub fn remote_lock(&self, scope: &str) -> Option<&LockState> {
+        self.remote_locks.get(scope)
+    }
+
+    /// Whether the room can take steps, as the relay said last: `None` before a join, and
+    /// from a relay without steps.
+    pub fn step_caps(&self) -> Option<&StepCaps> {
+        self.step_caps.as_ref()
     }
 
     /// Whether this client may edit `scope` right now.
@@ -177,7 +205,14 @@ impl Session {
 
     /// Ask for a scope.
     pub fn request_lock(&self, scope: impl Into<Scope>) -> ClientMsg {
-        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into() }
+        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into(), kind: None }
+    }
+
+    /// Ask for a scope, saying what it is for: `kind` is a short code the other editors map to
+    /// their own text ([`crate::proto::step_kind`]; a kind it refuses is left out, as the relay
+    /// would drop it). For a step, `scope` is [`crate::STEP_SCOPE`].
+    pub fn request_lock_for(&self, scope: impl Into<Scope>, kind: &str) -> ClientMsg {
+        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into(), kind: crate::proto::step_kind(kind).map(str::to_owned) }
     }
 
     /// The message reporting that the saved file is covered through `seq`.
@@ -264,7 +299,7 @@ impl Session {
             return Vec::new();
         }
         match msg {
-            ServerMsg::Joined { peer, seq, space, roster, locks, .. } => {
+            ServerMsg::Joined { peer, seq, space, roster, locks, step, .. } => {
                 self.me = Some(peer);
                 self.applied = seq;
                 self.space = (space > 0).then_some(space);
@@ -281,10 +316,15 @@ impl Session {
                     if l.holder == me {
                         self.held.insert(l.scope.clone());
                     } else {
-                        self.remote_locks.insert(l.scope.clone(), l.holder.clone());
+                        self.remote_locks.insert(l.scope.clone(), l.clone());
                     }
                 }
                 let mut out = vec![Effect::Roster { roster }, Effect::RemoteLocks { locks }];
+                // Every join says it, so a rejoin to a relay without steps turns them off.
+                if step != self.step_caps {
+                    self.step_caps.clone_from(&step);
+                    out.push(Effect::RoomCaps { step });
+                }
                 if let Some(space) = self.space {
                     out.push(Effect::Space { space });
                 } else {
@@ -321,17 +361,24 @@ impl Session {
 
             ServerMsg::LockDenied { scope, holder, .. } => {
                 self.held.remove(&scope);
-                self.remote_locks.insert(scope.clone(), holder.clone());
+                // A denial names the holder only; what a presence message said of that grant
+                // is kept when it is the same holder's.
+                match self.remote_locks.get_mut(&scope) {
+                    Some(known) if known.holder == holder => {}
+                    _ => {
+                        self.remote_locks.insert(scope.clone(), LockState::new(scope.clone(), holder.clone()));
+                    }
+                }
                 vec![Effect::LockRefused { scope, holder }]
             }
 
-            ServerMsg::LockReleased { scope, .. } => {
+            ServerMsg::LockReleased { scope, reason, seq, .. } => {
                 self.held.remove(&scope);
                 self.remote_locks.remove(&scope);
-                vec![Effect::LockDropped { scope }]
+                vec![Effect::LockDropped { scope, reason, seq }]
             }
 
-            ServerMsg::PresenceLock { scope, holder, .. } => {
+            ServerMsg::PresenceLock { scope, holder, kind, token, lease_ms, .. } => {
                 // Somebody else took the scope. Record it so an edit into that
                 // region is held back here rather than refused by the relay, and
                 // tell the app so it can show the region as busy.
@@ -339,10 +386,18 @@ impl Session {
                     return Vec::new();
                 }
                 self.held.remove(&scope);
-                self.remote_locks.insert(scope.clone(), holder.clone());
-                let locks = self.remote_locks.iter().map(|(scope, holder)| LockState { scope: scope.clone(), holder: holder.clone() }).collect();
-                vec![Effect::RemoteLocks { locks }, Effect::LockBusy { scope, holder }]
+                let state = LockState { scope: scope.clone(), holder: holder.clone(), kind: kind.clone(), token, lease_ms };
+                self.remote_locks.insert(scope.clone(), state);
+                let mut locks: Vec<LockState> = self.remote_locks.values().cloned().collect();
+                locks.sort_by(|a, b| a.scope.cmp(&b.scope));
+                vec![Effect::RemoteLocks { locks }, Effect::LockBusy { scope, holder, kind, token, lease_ms }]
             }
+
+            ServerMsg::RoomCaps { step, .. } if step != self.step_caps => {
+                self.step_caps.clone_from(&step);
+                vec![Effect::RoomCaps { step }]
+            }
+            ServerMsg::RoomCaps { .. } => Vec::new(),
 
             ServerMsg::Presence { roster, .. } => {
                 self.roster = roster.clone();
@@ -354,6 +409,9 @@ impl Session {
             ServerMsg::Frame { origin, payload, .. } => vec![Effect::Frame { origin, payload }],
 
             ServerMsg::Ephemeral { origin, kind, payload, .. } => vec![Effect::Ephemeral { origin, kind, payload }],
+
+            // A refused lock request, named by its scope: the caller explains it.
+            ServerMsg::Error { detail, local: None, code, scope: Some(scope), .. } => vec![Effect::LockFailed { scope, code, detail }],
 
             ServerMsg::Error { detail, local, code, .. } => match local {
                 // A transient failure is not news for the user: the edit is sent again.
@@ -416,7 +474,7 @@ impl Session {
 
     /// Apply or confirm one in-order op.
     fn consume(&mut self, op: ServerMsg, out: &mut Vec<Effect>) {
-        let ServerMsg::Op { seq, origin, local, command, params, .. } = op else { return };
+        let ServerMsg::Op { seq, origin, local, command, params, step, .. } = op else { return };
         self.applied = seq;
 
         let mine = self.me.as_deref() == Some(origin.as_str());
@@ -430,6 +488,9 @@ impl Session {
             // edit, so it is dropped with a note in the log.
             (true, None) => log::warn!("doc {}: own op at seq {seq} carried no local counter", self.doc),
             (false, _) => out.push(Effect::Apply { command, params, seq }),
+        }
+        if let Some(token) = step {
+            out.push(Effect::StepOrdered { token, seq });
         }
     }
 }

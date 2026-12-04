@@ -160,7 +160,10 @@ impl Endpoint {
 /// Listed explicitly because a Socket.IO client registers one callback per event name, so a hub
 /// has to know the whole set before anything arrives. An event missing from here is an event
 /// nobody is listening for, which looks like a relay that connects and then says nothing.
-pub const EVENTS: [&str; 15] = [
+///
+/// A client built before an event existed never registers for it, so a relay may send a newer
+/// event (`room_caps`) to every client: an older one simply never hears it.
+pub const EVENTS: [&str; 16] = [
     "joined",
     "op",
     "lock_granted",
@@ -176,11 +179,21 @@ pub const EVENTS: [&str; 15] = [
     "error",
     "saved_ack",
     "saved_refused",
+    "room_caps",
 ];
 
 /// Encode a client message as the JSON a Socket.IO event carries.
 pub fn encode(msg: &ClientMsg) -> Result<String> {
     serde_json::to_string(msg).map_err(|e| crate::error::Error::malformed("client", e.to_string()))
+}
+
+/// Name `caps` in a handshake's auth (`"caps": ["step"]`), when there are any. Left out
+/// otherwise, so a handshake without capabilities is byte for byte what it was before the field.
+/// A relay without the field ignores it (its handshake reader skips unknown fields).
+pub fn add_caps(auth: &mut serde_json::Value, caps: &[String]) {
+    if let (false, Some(map)) = (caps.is_empty(), auth.as_object_mut()) {
+        map.insert("caps".to_owned(), serde_json::json!(caps));
+    }
 }
 
 /// Decode one relay payload.
@@ -213,7 +226,8 @@ pub fn emit(msg: &ClientMsg) -> (&'static str, serde_json::Value) {
             Some(fence) => ("submit", serde_json::json!({ "local": local, "command": command, "params": params, "scope": scope, "fence": fence })),
             None => ("submit", serde_json::json!({ "local": local, "command": command, "params": params, "scope": scope })),
         },
-        ClientMsg::Lock { scope, .. } => ("lock", serde_json::json!({ "scope": scope })),
+        ClientMsg::Lock { scope, kind: None, .. } => ("lock", serde_json::json!({ "scope": scope })),
+        ClientMsg::Lock { scope, kind: Some(kind), .. } => ("lock", serde_json::json!({ "scope": scope, "kind": kind })),
         ClientMsg::Unlock { scope, token: Some(token), .. } => ("unlock", serde_json::json!({ "scope": scope, "token": token })),
         ClientMsg::Unlock { scope, token: None, .. } => ("unlock", serde_json::json!({ "scope": scope })),
         ClientMsg::Refresh { scope, token, .. } => ("refresh", serde_json::json!({ "scope": scope, "token": token })),

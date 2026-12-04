@@ -379,7 +379,7 @@ fn denied(holder: &str) -> LockEvent {
 }
 
 fn released() -> LockEvent {
-    LockEvent::Released { scope: SCOPE.into() }
+    LockEvent::Released { scope: SCOPE.into(), reason: None, seq: None }
 }
 
 /// With a grant at seq 5 the item waits for the replica to apply up to it.
@@ -422,10 +422,10 @@ fn held_by_other_updates_the_holder_and_other_scopes_are_ignored() {
     let mut q = Ordered::<u8>::new(SCOPE);
     q.request(1, 0.0).unwrap();
     q.on_lock(&denied("alice~1"), 1.0);
-    q.on_lock(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: "carol~3".into() }, 2.0);
+    q.on_lock(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: "carol~3".into(), kind: None, token: None, lease_ms: None }, 2.0);
     assert_eq!(q.waiting_for(), Some("carol~3"));
     let other = "grid/other".to_owned();
-    assert!(q.on_lock(&LockEvent::Released { scope: other.clone() }, 3.0).is_empty());
+    assert!(q.on_lock(&LockEvent::Released { scope: other.clone(), reason: None, seq: None }, 3.0).is_empty());
     assert!(q.on_lock(&LockEvent::Granted { scope: other, seq: Some(1), token: None }, 3.0).is_empty());
     assert_eq!(q.waiting_for(), Some("carol~3"));
     assert_eq!(q.poll(99, 4.0), Polled::Nothing);
@@ -531,7 +531,13 @@ fn mem_relay_serialises_two_holders() {
     lock_both(&mut a, &mut b);
     let (_, token) = relay.holder(SCOPE).expect("A holds it");
     assert_eq!(a.le.take_lock_events(), vec![LockEvent::Granted { scope: SCOPE.into(), seq: Some(relay.seq()), token: Some(token) }]);
-    assert!(b.le.take_lock_events().contains(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: a_peer.clone() }));
+    assert!(b.le.take_lock_events().contains(&LockEvent::HeldByOther {
+        scope: SCOPE.into(),
+        holder: a_peer.clone(),
+        kind: None,
+        token: None,
+        lease_ms: None
+    }));
     // B asks while A holds: refused with A's peer id.
     b.le.lock(SCOPE).unwrap();
     settle(&mut [&mut a, &mut b]);
@@ -802,7 +808,7 @@ fn a_grant_before_the_join_in_one_poll_is_dropped() {
     // The new link's grant comes after its join and is kept, in order with what follows.
     relay.restore_link(a.le.hub());
     relay.inject(a.le.hub(), ServerMsg::LockGranted { doc: ROOM.into(), scope: SCOPE.into(), seq: Some(2), token: None, lease_ms: None });
-    relay.inject(a.le.hub(), ServerMsg::LockReleased { doc: ROOM.into(), scope: SCOPE.into() });
+    relay.inject(a.le.hub(), ServerMsg::LockReleased { doc: ROOM.into(), scope: SCOPE.into(), reason: None, seq: None });
     a.pump();
     assert_eq!(a.le.take_lock_events(), vec![granted(2), released()]);
 }
@@ -872,13 +878,20 @@ fn own_presence_lock_is_never_held_by_other() {
     settle(&mut [&mut a, &mut b]);
     let me = peer_of(&relay, &a);
     let them = peer_of(&relay, &b);
-    let presence = |holder: &str| ServerMsg::PresenceLock { doc: ROOM.into(), scope: SCOPE.into(), holder: holder.into() };
+    let presence = |holder: &str| ServerMsg::PresenceLock {
+        doc: ROOM.into(),
+        scope: SCOPE.into(),
+        holder: holder.into(),
+        kind: None,
+        token: None,
+        lease_ms: None,
+    };
     relay.inject(a.le.hub(), presence(&me));
     a.pump();
     assert!(a.le.take_lock_events().is_empty(), "this peer waited on itself");
     relay.inject(a.le.hub(), presence(&them));
     a.pump();
-    assert_eq!(a.le.take_lock_events(), vec![LockEvent::HeldByOther { scope: SCOPE.into(), holder: them }]);
+    assert_eq!(a.le.take_lock_events(), vec![LockEvent::HeldByOther { scope: SCOPE.into(), holder: them, kind: None, token: None, lease_ms: None }]);
 }
 
 /// Lock events not yet taken belong to the link that said them: a rejoin drops them.
@@ -1758,6 +1771,7 @@ fn a_history_lost_rejoin_takes_the_new_space() {
             text_cap: None,
             heartbeat: false,
             history_lost: true,
+            step: None,
         },
     );
     a.pump();

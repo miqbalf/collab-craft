@@ -86,6 +86,13 @@ impl WebHub {
     /// the handshake, which socket.io-client sends again on every reconnect. The relay pins the
     /// room to it and refuses a join naming another ([`crate::REFUSED_SCHEMA`]).
     pub fn connect_as(url: &str, token: &str, applied: Option<u64>, schema: Option<&str>) -> Result<WebHub> {
+        WebHub::connect_with_caps(url, token, applied, schema, &[])
+    }
+
+    /// [`WebHub::connect_as`] also naming what this peer can do in the handshake (`caps`), which
+    /// socket.io-client sends again on every reconnect. An older relay ignores the field; an
+    /// empty list sends none.
+    pub fn connect_with_caps(url: &str, token: &str, applied: Option<u64>, schema: Option<&str>, caps: &[&str]) -> Result<WebHub> {
         let global = js_sys::global();
         let io = function(global.as_ref(), "io").ok_or_else(|| Error::Hub("this page has not loaded socket.io-client".to_owned()))?;
 
@@ -99,6 +106,13 @@ impl WebHub {
         Reflect::set(&auth, &JsValue::from_str("proto"), &JsValue::from_str(crate::proto::PROTO)).map_err(js)?;
         if let Some(schema) = schema {
             Reflect::set(&auth, &JsValue::from_str("schema"), &JsValue::from_str(schema)).map_err(js)?;
+        }
+        if !caps.is_empty() {
+            let list = js_sys::Array::new();
+            for cap in caps {
+                list.push(&JsValue::from_str(cap));
+            }
+            Reflect::set(&auth, &JsValue::from_str("caps"), &list).map_err(js)?;
         }
         let options = Object::new();
         Reflect::set(&options, &JsValue::from_str("auth"), &auth).map_err(js)?;

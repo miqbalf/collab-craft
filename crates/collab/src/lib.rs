@@ -75,14 +75,15 @@ mod tests;
 
 pub use error::{Error, Result};
 pub use handover::{Handover, Opener, Reopen};
-pub use hub::{EVENTS, Endpoint, Hub, SLOW_LINK_BYTES_PER_SEC, decode, emit, encode, receive, transfer_time};
+pub use hub::{EVENTS, Endpoint, Hub, SLOW_LINK_BYTES_PER_SEC, add_caps, decode, emit, encode, receive, transfer_time};
 pub use live::{
     CHECKPOINT_TIMEOUT, DOC_SCOPE, Live, LockEvent, MAX_UNCONFIRMED_BYTES, MAX_UNCONFIRMED_EDITS, OFFLINE_MAX_BYTES, PAST_BOUND, TextPayload, Work,
     refusal_is_permanent, update_from_wire, update_to_wire,
 };
 pub use proto::{
-    CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, PROTO, PeerAccess, PeerId, Presence, REFUSED_AUTH, REFUSED_FULL, REFUSED_PROTO,
-    REFUSED_SCHEMA, RETRY, Scope, ServerMsg, is_crdt_command,
+    CAP_STEP, CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, PART_SCOPE_PREFIX, PROTO, PeerAccess, PeerId, Presence, REFUSED_AUTH,
+    REFUSED_FULL, REFUSED_PROTO, REFUSED_SCHEMA, RETRY, ReleaseReason, STANDBY_KIND, STEP_KIND_MAX, STEP_RATE, STEP_READY_KIND, STEP_SCOPE,
+    STEP_TOO_LARGE, STEP_UNAVAILABLE, Scope, ServerMsg, Standby, StepCaps, StepReady, is_crdt_command, is_step_refusal, step_kind,
 };
 pub use replica::{MAX_OP_BLOCKS, MAX_STATE_BLOCKS, Replica, YReplica, update_blocks, update_exceeds_blocks, update_is_sound};
 pub use session::{Effect, Session};

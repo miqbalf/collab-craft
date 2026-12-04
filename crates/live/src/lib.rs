@@ -391,10 +391,18 @@ impl Seen {
                 self.lock_events.push(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None });
             }
             ServerMsg::LockDenied { scope, holder, .. } => self.lock_events.push(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
-            ServerMsg::LockReleased { scope, .. } => self.lock_events.push(LockEvent::Released { scope: scope.clone() }),
+            ServerMsg::LockReleased { scope, reason, seq, .. } => {
+                self.lock_events.push(LockEvent::Released { scope: scope.clone(), reason: *reason, seq: *seq });
+            }
             // This peer's own take is not somebody else's.
-            ServerMsg::PresenceLock { scope, holder, .. } if self.me.as_ref() != Some(holder) => {
-                self.lock_events.push(LockEvent::HeldByOther { scope: scope.clone(), holder: holder.clone() });
+            ServerMsg::PresenceLock { scope, holder, kind, token, lease_ms, .. } if self.me.as_ref() != Some(holder) => {
+                self.lock_events.push(LockEvent::HeldByOther {
+                    scope: scope.clone(),
+                    holder: holder.clone(),
+                    kind: kind.clone(),
+                    token: *token,
+                    lease_ms: *lease_ms,
+                });
             }
             ServerMsg::Joined { peer, seq, space, replay_until, fallback, .. } => {
                 // The relay released this peer's locks with the old link and told nobody here:
@@ -1055,6 +1063,8 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 log::warn!("live: the room lost its history");
                 self.history_lost = true;
             }
+            // Whether the room takes steps: read through `Live::step_caps` when needed.
+            Work::RoomCaps { .. } => {}
             // The relay refused the ticket or the protocol and closed the link, and the hub has
             // stopped reconnecting until the host gives it a new ticket (`Hub::set_token`
             // through `live().hub_mut()`). Refused until a later join is granted a space.

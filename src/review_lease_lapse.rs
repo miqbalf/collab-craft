@@ -143,7 +143,7 @@ mod e2e {
         alice.send(m);
         let submitted = alice.until(Duration::from_secs(3), |_, fx| confirmed(fx, 1).is_some()).await;
         alice.settle(Duration::from_millis(500)).await;
-        let announced = alice.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope } if scope == "B2"));
+        let announced = alice.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope, .. } if scope == "B2"));
 
         assert!(
             submitted && announced,
@@ -194,7 +194,7 @@ mod e2e {
         bob.send(m);
         alice.settle(Duration::from_millis(500)).await;
 
-        let alice_lost_it = alice.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope } if scope == "B2"));
+        let alice_lost_it = alice.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope, .. } if scope == "B2"));
         let room_holder = h.relay.rooms.lock().await.get(&room).and_then(|r| r.holder_of("B2")).map(str::to_owned);
         assert!(
             alice.s.holds("B2") && !alice_lost_it && room_holder.as_deref() == Some("alice"),

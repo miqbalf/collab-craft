@@ -85,10 +85,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Effect::Replace { seq, .. } => println!("REPLACE from seq {seq}"),
                     Effect::LockHeld { scope, .. } => println!("LOCK    held {scope}"),
                     Effect::LockRefused { scope, holder } => println!("LOCK    {scope} refused, {holder} has it"),
-                    Effect::LockDropped { scope } => println!("LOCK    dropped {scope}"),
+                    Effect::LockDropped { scope, .. } => println!("LOCK    dropped {scope}"),
                     Effect::LockLost { scope, token } => println!("LOCK    lost {scope} (grant {token})"),
                     Effect::RemoteLocks { locks } => println!("LOCKS   {locks:?}"),
-                    Effect::LockBusy { scope, holder } => println!("LOCK    {scope} taken by {holder}"),
+                    Effect::LockBusy { scope, holder, kind, .. } => println!("LOCK    {scope} taken by {holder} ({kind:?})"),
+                    Effect::LockFailed { scope, code, detail } => println!("LOCK    {scope} refused ({code:?}): {detail}"),
+                    Effect::StepOrdered { token, seq } => println!("STEP    {token} ordered at seq {seq}"),
+                    Effect::RoomCaps { step } => println!("CAPS    steps {step:?}"),
                     Effect::Roster { roster } => {
                         println!("ROSTER  {:?}", roster.iter().map(|p| &p.display).collect::<Vec<_>>())
                     }

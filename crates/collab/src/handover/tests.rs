@@ -79,6 +79,7 @@ fn joined_at(doc: &str, peer: &str, seq: u64, until: u64) -> ServerMsg {
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     }
 }
 
@@ -87,7 +88,16 @@ fn joined(peer: &str) -> ServerMsg {
 }
 
 fn op(seq: u64) -> ServerMsg {
-    ServerMsg::Op { doc: "d".into(), seq, origin: "o".into(), local: None, command: "c".into(), params: serde_json::Value::Null, scope: None }
+    ServerMsg::Op {
+        doc: "d".into(),
+        seq,
+        origin: "o".into(),
+        local: None,
+        command: "c".into(),
+        params: serde_json::Value::Null,
+        scope: None,
+        step: None,
+    }
 }
 
 fn presence() -> ServerMsg {
@@ -172,7 +182,13 @@ fn a_refused_new_link_is_dropped_and_the_current_one_kept() {
     let (first, mut h, opened) = joined_hub();
     h.set_token("bad".into());
     let second = opened.borrow()[0].clone();
-    second.deliver([ServerMsg::Error { doc: String::new(), detail: "token rejected".into(), local: None, code: Some(crate::REFUSED_AUTH.into()) }]);
+    second.deliver([ServerMsg::Error {
+        doc: String::new(),
+        detail: "token rejected".into(),
+        local: None,
+        code: Some(crate::REFUSED_AUTH.into()),
+        scope: None,
+    }]);
     assert!(h.poll().is_empty(), "the refusal is not the current link's");
     assert!(second.0.borrow().closed && !h.switching());
     assert!(h.connected() && !first.0.borrow().closed);
@@ -203,6 +219,7 @@ fn the_new_links_errors_are_not_delivered() {
             detail: "the relay could not start a session".into(),
             local: None,
             code: Some(crate::RETRY.into()),
+            scope: None,
         }]);
         assert!(h.poll().is_empty());
     }
@@ -282,7 +299,7 @@ fn the_new_link_resumes_where_the_current_one_stands() {
         panic!("a join")
     };
     fourth.deliver([
-        ServerMsg::Joined { doc, peer, seq, space, roster, locks, replay_until, fallback: true, text_cap, heartbeat, history_lost },
+        ServerMsg::Joined { doc, peer, seq, space, roster, locks, replay_until, fallback: true, text_cap, heartbeat, history_lost, step: None },
         op(9),
     ]);
     h.poll();
