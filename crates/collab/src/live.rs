@@ -385,9 +385,12 @@ struct Fenced {
     /// The app gave the lock back. The unlock goes out once every edit under the fence is
     /// answered, and the fence ends then.
     unlocked: bool,
-    /// Edits made after [`Live::unlock`] while the fence drains, or after a step under the step
-    /// lock ([`Fenced::stepped`]). Sent free once it ends cleanly; dropped with the run if it is
-    /// taken back (they were made on state the room may not have).
+    /// Edits made after [`Live::unlock`] while the fence drains, or from the grant on under the
+    /// step lock (before and after the step: the relay orders the first fenced submit of a
+    /// step grant as its step). Sent free once it ends cleanly; dropped with the run if it is
+    /// taken back (they were made on state the room may not have). A step grant that ends with
+    /// no step made and nothing of it refused sends them free too: nothing they follow is
+    /// missing from the room.
     held_back: Vec<Vec<u8>>,
     /// A step was queued under this fence ([`Live::step_edit`]). The relay orders one op per
     /// step grant and refuses any other submit under it, so plain edits made after the step
@@ -1572,10 +1575,11 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn send_update(&mut self, update: &[u8]) -> Result<()> {
         match self.fence.as_mut() {
             None => self.send_with(update, None).map(|_| ()),
-            Some(f) if f.unlocked || (f.stepped && !f.dead) => {
-                // The lock is given back and edits under it are still unanswered, or a step went
-                // under it, which is the one op its grant orders: this one waits, unsent, for the
-                // fence to end (see `Fenced::held_back`).
+            Some(f) if f.unlocked || ((f.stepped || f.scope == STEP_SCOPE) && !f.dead) => {
+                // The lock is given back and edits under it are still unanswered, or this is a
+                // step grant, whose first fenced submit the relay takes as the step's one op: a
+                // keystroke between the grant and the step must not use it up. This one waits,
+                // unsent, for the fence to end (see `Fenced::held_back`).
                 f.held_back.push(update.to_vec());
                 Ok(())
             }
@@ -2250,6 +2254,21 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
                 return;
             }
+            if !f.stepped && !f.owed_back && f.queue.is_empty() && !f.held_back.is_empty() {
+                // No step and nothing refused or unsent under the grant (it timed out, or was
+                // lost, before the run): what waited follows only what the room has, so it goes
+                // free instead of being taken back.
+                let held = std::mem::take(&mut f.held_back);
+                for chunk in self.chunked(held) {
+                    if self.broken {
+                        return;
+                    }
+                    if let Err(e) = self.send_with(&chunk, None) {
+                        log::warn!("collab: an edit held back behind a step grant could not be sent: {e}");
+                    }
+                }
+            }
+            let Some(f) = self.fence.as_mut() else { return };
             if f.owed_back || !f.queue.is_empty() || !f.held_back.is_empty() {
                 // What is taken back is in the replica now and nowhere else. A refused edit is
                 // no longer in flight or queued, so `owed_back` counts it.
@@ -3644,7 +3663,7 @@ mod tests {
         });
         live.pump();
         assert!(live.fence().is_some());
-        live.edit(|d| d.insert_text(1, 5, " world", &Map::new())).unwrap();
+        live.step_edit(|d| Ok(vec![d.insert_text(1, 5, " world", &Map::new())?])).unwrap();
         let sent = hub.submits();
         assert_eq!(sent.len(), 1);
         hub.deliver(refusal(sent[0].0, crate::proto::STEP_TOO_LARGE));
@@ -4051,31 +4070,37 @@ mod tests {
         assert_eq!(sent_submits(&hub).len(), 1);
     }
 
-    /// Plain edits made under the lock before the step go first, and never in the step's submit.
+    /// Plain edits made under a step grant before the step are held back (the relay takes the
+    /// grant's first fenced submit as the step): the step is the one fenced submit, and the
+    /// edits go free, in one submit, once the relay has ordered the step and released the lock.
     #[test]
-    fn a_step_goes_alone_after_the_edits_queued_before_it() {
+    fn plain_edits_under_a_step_grant_wait_for_the_release() {
         let (hub, mut live) = stepping(1 << 20, false);
         live.edit(|d| d.insert_text(1, 5, " a", &Map::new())).unwrap();
         live.edit(|d| d.insert_text(1, 7, " b", &Map::new())).unwrap();
+        assert!(sent_submits(&hub).is_empty(), "an edit under the step grant went out before the step");
         live.step_edit(two_part_step).unwrap();
-        assert_eq!(sent_submits(&hub).len(), 1, "more than one submit in flight under the fence");
-        let mut ordered = Vec::new();
-        for seq in 1..=3 {
-            let sent = sent_submits(&hub);
-            assert_eq!(sent.len(), usize::try_from(seq).unwrap(), "{sent:?}");
-            let (local, params, _) = sent.last().cloned().unwrap();
-            ordered.push(params.clone());
-            hub.deliver(ordered_op(seq, local, params, (seq == 3).then_some(4)));
-            live.pump();
-        }
-        assert_eq!(sent_submits(&hub).len(), 3);
-        // The second submit is the plain edit alone: no step content in it.
-        let before_step = peer_after(&ordered[..2]);
-        assert_eq!(text_of(&before_step), "hello a b");
-        assert_eq!(before_step.extra("sect"), None, "the step went out with the plain edits");
-        let after = peer_after(&ordered);
+        let sent = sent_submits(&hub);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let (local, step, fence) = sent[0].clone();
+        assert_eq!(fence.map(|f| f.token), Some(4));
+        assert_eq!(updates_of(&step).len(), 1);
+        hub.deliver(ordered_op(1, local, step.clone(), Some(4)));
+        live.pump();
+        assert_eq!(sent_submits(&hub).len(), 1, "the edits went out before the release");
+        hub.deliver(ServerMsg::LockReleased { doc: "d".to_owned(), scope: STEP_SCOPE.to_owned(), reason: Some(ReleaseReason::Done), seq: Some(1) });
+        live.pump();
+        // The app gives the lock back on the step answer (craft-live does it at `Ordered`).
+        live.unlock(STEP_SCOPE).unwrap();
+        live.pump();
+        let sent = sent_submits(&hub);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let (_, edits, fence) = sent[1].clone();
+        assert_eq!(fence, None, "the held edits went out fenced");
+        // A peer that applies what the room ordered, in order, ends with the author's document.
+        let after = peer_after(&[step, edits]);
         assert_eq!(text_of(&after), "> hello a b");
-        assert_eq!(updates_of(&ordered[2]).len(), 1);
+        assert_eq!(after.extra("sect").as_deref(), Some("{\"n\":1}"));
     }
 
     /// A free edit waiting to be sent again (refused for now before the grant) does not touch
