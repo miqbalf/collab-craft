@@ -52,6 +52,8 @@ pub(crate) async fn start_with(ping: Option<Duration>, text_cap: usize, grace: D
         rooms: Mutex::new(Default::default()),
         gates: Default::default(),
         room_grace: grace,
+        steps: Default::default(),
+        step_loops: Default::default(),
     });
     let mut builder = crate::sized(SocketIo::builder(), text_cap);
     if let Some(ping) = ping {
