@@ -48,9 +48,11 @@ async fn start_on(valkey: &str, steps: StepConfig) -> Harness {
         room_grace: crate::ROOM_GRACE,
         steps,
         step_loops: Default::default(),
+        io: Default::default(),
     });
     let (layer, io): (_, SocketIo) = crate::sized(SocketIo::builder(), crate::DEFAULT_TEXT_BYTES).with_state(relay.clone()).build_layer();
     io.ns("/", on_connect);
+    let _ = relay.io.set(io.clone());
     let app = axum::Router::new().layer(layer);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -264,6 +266,7 @@ async fn a_step_is_granted_ordered_once_and_released_by_the_relay() {
     assert_eq!(caps["lease_ms"], 10_000);
     assert_eq!(caps["max_bytes"], crate::steps::STEP_MAX_BYTES as u64);
     assert_eq!(caps["multipart"], true);
+    assert_eq!(caps["max_total"], crate::max_staged_bytes(crate::DEFAULT_TEXT_BYTES) as u64, "the commit total is told (review M-6)");
     let granted = a.take().await;
     assert_eq!(granted["lease_ms"], 10_000, "{granted}");
     let token = token_of(&granted);
@@ -844,4 +847,217 @@ async fn a_joiner_during_a_step_is_told_its_token() {
     let locks = d.joined["locks"].as_array().unwrap();
     let step = locks.iter().find(|l| l["scope"] == STEP).expect("the slow step is listed");
     assert_eq!((step["token"].as_u64(), step["lease_ms"].as_u64()), (Some(token_of(&granted)), Some(30_000)));
+}
+
+/// Review I-1: the holder asking for the step again is not granted it again, and its lease is
+/// not extended: it is told it holds it, and the step times out when its first lease ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_holder_asking_again_gets_no_new_lease() {
+    let lease = Duration::from_millis(2_000);
+    let Some(h) = start_with(StepConfig { lease, ..StepConfig::default() }).await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-again").await;
+    let token = token_of(&a.take().await);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    a.ask("layout").await;
+    let denied = a.next("lock_denied").await;
+    assert_eq!(denied["holder"], "alice", "{denied}");
+    let left = h.relay.bus.lock().await.lease_left_ms(&room, STEP).await.expect("still held");
+    assert!(left <= 1_000, "asking again extended the lease: {left} ms left");
+    assert!(a.next_within("lock_granted", Duration::from_millis(200)).await.is_none(), "granted again");
+    assert_eq!(room_step_token(&h, &room).await, Some(token), "the grant was replaced");
+    let released = b.next_within("lock_released", Duration::from_millis(1_800)).await.expect("the step ended with its first lease");
+    assert_eq!((released["reason"].as_str(), released["token"].as_u64()), (Some("timeout"), Some(token)));
+}
+
+/// Review I-2: a commit refused for now (`retry`: the bus did not hand out a sequence number)
+/// keeps its staged parts; the same commit sent again, with no parts, is ordered under the
+/// step's token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_commit_refused_for_now_is_ordered_when_sent_again() {
+    let Some(h) = start().await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "stage-retry").await;
+    let token = token_of(&a.take().await);
+    let mut text = Replica::seeded(1, "hello");
+    let (whole, _) = update(&mut text, 0, "staged then retried");
+    let (one, two) = whole.split_at(whole.len() / 2);
+    a.stage(token, 1, 2, one).await;
+    a.stage(token, 2, 2, two).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.relay.bus.lock().await.fail_next_seq = 1;
+    a.commit(token, 5).await;
+    let refused = a.next("error").await;
+    assert_eq!((refused["code"].as_str(), refused["local"].as_u64()), (Some("retry"), Some(5)), "{refused}");
+    assert!(h.relay.rooms.lock().await.get(&room).unwrap().step().unwrap().has_staged(), "a refusal for now dropped the parts");
+    assert!(b.next_within("op", Duration::from_millis(300)).await.is_none());
+    // Sent again as it was (R1's rule: the same commit, no parts).
+    a.commit(token, 5).await;
+    let op = b.next("op").await;
+    assert_eq!((op["step"].as_u64(), op["local"].as_u64()), (Some(token), Some(5)), "{op}");
+    assert_eq!(craft_collab::update_from_wire(op["params"]["ops"][0].as_str().unwrap()).unwrap(), whole);
+    assert_eq!(b.next("lock_released").await["reason"], "done");
+    assert_eq!(room_step_token(&h, &room).await, None, "the grant and its parts ended with the op");
+}
+
+/// Review I-3: a plain submit sent before a step's parts and commit is ordered before the step,
+/// every time: the step's update may depend on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_submit_sent_before_a_commit_is_ordered_before_it() {
+    let Some(h) = start().await else { return };
+    let (_room, _svc, mut a, mut b) = trio(&h, "submit-order").await;
+    let mut text = Replica::seeded(1, "hello");
+    for round in 0..20u64 {
+        let token = token_of(&a.take().await);
+        let typed = text.insert(0, "t");
+        let (whole, _) = update(&mut text, 0, "step");
+        let parts: Vec<&[u8]> = whole.chunks(whole.len().div_ceil(3)).collect();
+        let of = u32::try_from(parts.len()).unwrap();
+        a.submit(1_000 + round, typed).await;
+        for (n, part) in (1..).zip(&parts) {
+            a.stage(token, n, of, part).await;
+        }
+        a.commit(token, 2_000 + round).await;
+        let first = b.next("op").await;
+        let second = b.next("op").await;
+        assert_eq!(first["local"].as_u64(), Some(1_000 + round), "round {round}: the step overtook the submit before it: {first}");
+        assert_eq!(second["step"].as_u64(), Some(token), "round {round}: {second}");
+        assert!(first["seq"].as_u64() < second["seq"].as_u64());
+        b.next("lock_released").await;
+        a.next("lock_released").await;
+    }
+}
+
+/// Review I-4: steps go in the order their requests were first refused. Alice holds; Bob, then
+/// Carol, are refused; Alice asks again right after her step and must wait her turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn steps_go_to_the_waiters_in_order() {
+    let Some(h) = start().await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-fair").await;
+    let mut c = Wire::connect(&h.url, &room, editor("carol")).await;
+    let mut text = Replica::seeded(1, "hello");
+    let alice = token_of(&a.take().await);
+    b.ask("layout").await;
+    assert_eq!(b.next("lock_denied").await["holder"], "alice");
+    c.ask("layout").await;
+    assert_eq!(c.next("lock_denied").await["holder"], "alice");
+    a.submit_step(alice, text.insert(0, "s"), alice).await;
+    assert_eq!(a.next("lock_released").await["reason"], "done");
+    // Alice at once: Bob waited first.
+    a.ask("layout").await;
+    assert_eq!(a.next("lock_denied").await["holder"], "bob");
+    c.ask("layout").await;
+    assert_eq!(c.next("lock_denied").await["holder"], "bob");
+    let bob = token_of(&b.take().await);
+    b.submit_step(bob, text.insert(0, "s"), bob).await;
+    assert_eq!(b.next("lock_released").await["reason"], "done");
+    // Then Carol, then Alice.
+    a.ask("layout").await;
+    assert_eq!(a.next("lock_denied").await["holder"], "carol");
+    let carol = token_of(&c.take().await);
+    c.submit_step(carol, text.insert(0, "s"), carol).await;
+    assert_eq!(c.next("lock_released").await["reason"], "done");
+    assert!(token_of(&a.take().await) > carol);
+}
+
+/// Review M-9: the lease ends while the holder's socket that took the step has closed and the
+/// holder stays on another connection: the room still hears `timeout`, the holder's other
+/// connection included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_step_s_timeout_is_heard_after_the_link_that_took_it_closed() {
+    let lease = Duration::from_millis(1_500);
+    let Some(h) = start_with(StepConfig { lease, ..StepConfig::default() }).await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-timer-link").await;
+    let mut second = Wire::connect(&h.url, &room, editor("alice")).await;
+    let token = token_of(&a.take().await);
+    a.client.disconnect().await.expect("disconnects");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(room_step_token(&h, &room).await, Some(token), "alice is still in the room and holds the step");
+    for wire in [&mut b, &mut second] {
+        let released = wire.next("lock_released").await;
+        assert_eq!((released["reason"].as_str(), released["token"].as_u64()), (Some("timeout"), Some(token)), "{released}");
+    }
+}
+
+/// Review M-4: a joiner is told what is left of the lease, not only the whole lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_joiner_is_told_what_is_left_of_the_lease() {
+    let Some(h) = start().await else { return };
+    let (room, _svc, mut a, _b) = trio(&h, "step-left").await;
+    a.take().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let c = Wire::connect(&h.url, &room, editor("carol")).await;
+    let step = c.joined["locks"].as_array().unwrap().iter().find(|l| l["scope"] == STEP).cloned().expect("listed");
+    let left = step["lease_left_ms"].as_u64().expect("the lease left is told");
+    assert_eq!(step["lease_ms"], 10_000);
+    assert!(left <= 9_400 && left > 8_000, "{step}");
+}
+
+/// Review M-1: a step op with less than the fence margin left of its lease is refused, so it
+/// is never ordered after the lease lapsed and the step went to somebody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_step_op_at_the_end_of_its_lease_is_refused() {
+    let lease = Duration::from_millis(1_200);
+    let Some(h) = start_with(StepConfig { lease, ..StepConfig::default() }).await else { return };
+    let (_room, _svc, mut a, mut b) = trio(&h, "step-margin").await;
+    let token = token_of(&a.take().await);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let mut text = Replica::seeded(1, "hello");
+    a.submit_step(1, text.insert(0, "late"), token).await;
+    assert_eq!(a.next("error").await["code"], "fenced");
+    assert!(b.next_within("op", Duration::from_millis(500)).await.is_none(), "ordered at the end of its lease");
+}
+
+/// Review M-10: a commit after the step's op was ordered, under the same token, is refused
+/// `stage_grant_ended` and orders nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_commit_after_the_step_s_op_is_refused() {
+    let Some(h) = start().await else { return };
+    let (_room, _svc, mut a, mut b) = trio(&h, "stage-after-op").await;
+    let token = token_of(&a.take().await);
+    let mut text = Replica::seeded(1, "hello");
+    a.submit_step(1, text.insert(0, "x"), token).await;
+    assert!(b.next("op").await["step"].as_u64() == Some(token));
+    a.commit(token, 2).await;
+    let refused = a.next("error").await;
+    assert_eq!((refused["code"].as_str(), refused["local"].as_u64()), (Some("stage_grant_ended"), Some(2)));
+    assert!(b.next_within("op", Duration::from_millis(500)).await.is_none());
+}
+
+/// Review M-10: an older client's staged part or commit is answered with nothing at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn an_older_client_s_part_or_commit_is_not_answered() {
+    let Some(h) = start().await else { return };
+    let room = unique_room("stage-old");
+    let schema = Some("wordcraft/1_x1");
+    let _svc = Wire::connect(&h.url, &room, Who { schema, ..saver() }).await;
+    let mut o = Wire::connect(&h.url, &room, old("olga")).await;
+    o.drain(Duration::from_millis(200)).await;
+    o.stage(1, 1, 1, &[1]).await;
+    o.commit(1, 1).await;
+    let heard = o.drain(Duration::from_millis(700)).await;
+    assert!(heard.is_empty(), "an older client was answered: {heard:?}");
+}
+
+/// Review M-10: a step refresh from a peer that does not hold the step is answered `lock_lost`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_step_refresh_that_does_not_hold_is_told_lock_lost() {
+    let Some(h) = start().await else { return };
+    let (_room, _svc, mut a, mut b) = trio(&h, "step-lost").await;
+    let token = token_of(&a.take().await);
+    b.send("refresh", json!({ "scope": STEP, "token": token })).await;
+    let lost = b.next("lock_lost").await;
+    assert_eq!((lost["scope"].as_str(), lost["token"].as_u64()), (Some(STEP), Some(token)));
+    a.send("unlock", json!({ "scope": STEP, "token": token })).await;
+    a.next("lock_released").await;
+    a.send("refresh", json!({ "scope": STEP, "token": token })).await;
+    assert_eq!(a.next("lock_lost").await["token"].as_u64(), Some(token), "a refresh after the step ended");
 }
