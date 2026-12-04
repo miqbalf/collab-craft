@@ -635,8 +635,12 @@ pub struct Live<H, R: Replica = LiveDoc> {
     /// Submits in [`Live::unconfirmed`] the relay refused for now (a transient failure), to be
     /// sent again at [`Live::retry_at`].
     retrying: std::collections::BTreeSet<u64>,
-    /// When to send [`Live::retrying`] again, on [`now_ms`]. `None` with no clock: next pump.
+    /// When to send [`Live::retrying`] again, on [`Live::retry_clock`]. `None` with no clock:
+    /// next pump.
     retry_at: Option<f64>,
+    /// The host's clock ([`Live::set_clock`]): refusals for now (a submit's, a lock request's)
+    /// wait out their backoff on it. Without one, on [`now_ms`].
+    clock: Option<std::sync::Arc<dyn Fn() -> f64 + Send + Sync>>,
     /// The wait before the next resend, doubling from [`RETRY_FIRST`] to [`RETRY_MOST`].
     retry_wait: Duration,
     /// Lock requests not answered yet, by scope: one refused for now goes again.
@@ -712,6 +716,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             abandoned: 0,
             retrying: std::collections::BTreeSet::new(),
             retry_at: None,
+            clock: None,
             retry_wait: RETRY_FIRST,
             asked_locks: std::collections::BTreeMap::new(),
             awaiting_snapshot: false,
@@ -1233,14 +1238,14 @@ impl<H: Hub, R: Replica> Live<H, R> {
 
     /// Send a lock request, kept until it is answered so that a refusal for now sends it again.
     fn ask_lock(&mut self, scope: &str, msg: ClientMsg) -> Result<()> {
-        self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, first_at: now_ms(), again: None });
+        self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, first_at: self.retry_clock(), again: None });
         self.hub.send(msg)
     }
 
     /// The relay refused the lock request for `scope` for now. Schedules it again and says so,
     /// or says it has been refused for now too often (or was never asked) and is refused.
     fn retry_lock(&mut self, scope: &str, retry_ms: Option<u64>) -> bool {
-        let now = now_ms();
+        let now = self.retry_clock();
         let Some(asked) = self.asked_locks.get_mut(scope) else { return false };
         if asked.tries >= LOCK_RETRIES || self.broken {
             return false;
@@ -1262,7 +1267,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if self.broken || !self.hub.connected() {
             return;
         }
-        let now = now_ms();
+        let now = self.retry_clock();
         let due: Vec<ClientMsg> = self
             .asked_locks
             .values_mut()
@@ -1315,6 +1320,22 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// token and lease, when the relay says).
     pub fn remote_lock(&self, scope: &str) -> Option<&crate::proto::LockState> {
         self.wire.remote_lock(scope)
+    }
+
+    /// The host's clock, in milliseconds on a clock that only moves forward: a refusal for now
+    /// (a submit's, a lock request's) waits out its backoff on it. Without one the link uses
+    /// [`now_ms`]. A host that runs its other timers on a clock of its own (a test's, a worker's)
+    /// gives the same one here, so every wait of the link moves together.
+    pub fn set_clock(&mut self, clock: std::sync::Arc<dyn Fn() -> f64 + Send + Sync>) {
+        self.clock = Some(clock);
+    }
+
+    /// Now on [`Live::set_clock`]'s clock, else on [`now_ms`].
+    fn retry_clock(&self) -> Option<f64> {
+        match &self.clock {
+            Some(clock) => Some(clock()),
+            None => now_ms(),
+        }
     }
 
     /// Give `scope` back. Nothing waits on it: a release cannot be refused.
@@ -1725,7 +1746,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             if local.is_err() {
                 f.retry = true;
                 if self.retry_at.is_none() {
-                    self.retry_at = now_ms().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
+                    self.retry_at = self.retry_clock().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
                     self.retry_wait = (self.retry_wait * 2).min(RETRY_MOST);
                 }
             }
@@ -1776,7 +1797,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 if let Some(f) = self.fence.as_mut().filter(|f| f.inflight.is_some()) {
                     f.retry = true;
                     if self.retry_at.is_none() {
-                        self.retry_at = now_ms().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
+                        self.retry_at = self.retry_clock().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
                         self.retry_wait = (self.retry_wait * 2).min(RETRY_MOST);
                     }
                 }
@@ -1874,7 +1895,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if (self.retrying.is_empty() && !fenced) || self.broken || !self.hub.connected() {
             return;
         }
-        if let (Some(at), Some(now)) = (self.retry_at, now_ms())
+        if let (Some(at), Some(now)) = (self.retry_at, self.retry_clock())
             && now < at
         {
             return;
@@ -2720,7 +2741,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     log::info!("collab: the relay refused an edit made under the lock for now; sending it again in {:?}", self.retry_wait);
                     f.retry = true;
                     if self.retry_at.is_none() {
-                        self.retry_at = now_ms().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
+                        self.retry_at = self.retry_clock().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
                         self.retry_wait = (self.retry_wait * 2).min(RETRY_MOST);
                     }
                 } else if retry {
@@ -2749,7 +2770,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     log::info!("collab: the relay refused an edit for now; sending it again in {:?}", self.retry_wait);
                     self.retrying.insert(local);
                     if self.retry_at.is_none() {
-                        self.retry_at = now_ms().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
+                        self.retry_at = self.retry_clock().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
                         self.retry_wait = (self.retry_wait * 2).min(RETRY_MOST);
                     }
                 } else if self.unconfirmed.contains_key(&local) && !self.broken {

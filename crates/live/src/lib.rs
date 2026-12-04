@@ -1031,10 +1031,20 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         self.service_uid = uid.into();
     }
 
-    /// The clock the caret limit runs on, in milliseconds. Native builds have one; a browser
-    /// host passes the page's.
+    /// The clock the caret limit and the steps run on, in milliseconds. Native builds have one;
+    /// a browser host passes the page's. The link waits out its backoffs (an edit or a lock
+    /// request refused for now) on the same clock.
     pub fn set_clock(&mut self, clock: Box<dyn FnMut() -> f64 + Send>) {
-        self.clock = Some(clock);
+        let shared = Arc::new(Mutex::new(clock));
+        let link = Arc::clone(&shared);
+        self.live.set_clock(Arc::new(move || {
+            let mut now = lock(&link);
+            now()
+        }));
+        self.clock = Some(Box::new(move || {
+            let mut now = lock(&shared);
+            now()
+        }));
     }
 
     /// The link, for reading its state.

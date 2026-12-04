@@ -1338,9 +1338,12 @@ fn the_drain_waits_for_the_own_backlog_before_the_step() {
     }
     assert!(a.le.live().backlog_bytes() > 0, "the free edit was confirmed at once");
     assert_eq!(a.le.holding().map(|h| h.phase), Some(HolderPhase::Draining), "ran on a backlog that does not fit");
+    // The refused edit goes again after its backoff on the windows' clock, well within the
+    // drain's bound: the drain ends once it is confirmed, not at the bound.
     let mut token = None;
     for _ in 0..80 {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        room.clock.advance(10.0);
+        assert!(room.clock.now() < DRAIN_MS, "the drain ran to its bound");
         a.pump();
         b.pump();
         if let Some(LockAnswer::Drained { token: t }) = std::iter::from_fn(|| a.le.step_poll()).find(|x| matches!(x, LockAnswer::Drained { .. })) {
