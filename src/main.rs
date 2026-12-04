@@ -3061,11 +3061,14 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
 
     let conn = socket.id.to_string();
     relay.step_loops.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forget(&conn);
-    // Under the room's gate, as the lease timer and an unlock end a step (review M-2): a step op
-    // being ordered either lands first (and is `done`) or finds the grant ended, and none is
-    // announced after the step was released as `left`. Held until the step is given back.
+    // A peer holding a step leaves under the room's gate, as the lease timer and an unlock end a
+    // step (review M-2): a step op being ordered either lands first (and is `done`) or finds the
+    // grant ended, and none is announced after the step was released as `left`. Held until the
+    // step is given back. Any other leave does not wait on the gate: a grant parked on it finds
+    // the connection gone and gives its lease back.
+    let holds_step = relay.rooms.lock().await.get(&claims.rm).and_then(Room::step).is_some_and(|g| g.holder == claims.pid);
     let gate = relay.gate(&claims.rm);
-    let ordered = gate.lock().await;
+    let ordered = if holds_step { Some(gate.lock().await) } else { None };
     let (dropped, gone, roster, empty, step, (steps_before, steps_after)) = {
         let mut rooms = relay.rooms.lock().await;
         let Some(room) = rooms.get_mut(&claims.rm) else { return };
