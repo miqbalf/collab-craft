@@ -43,6 +43,10 @@ struct State_ {
     audit_posts: Vec<(String, String, Vec<u8>)>,
     /// What the audit route answers next, oldest first (200 when empty).
     audit_answers: std::collections::VecDeque<u16>,
+    /// The room was closed: the grant is gone, so the audit route refuses.
+    closed: bool,
+    /// Audit posts that came after the close (refused with 403).
+    late_posts: usize,
 }
 
 type Shared = Arc<Mutex<State_>>;
@@ -98,6 +102,11 @@ impl FakeNextcloud {
     /// Every step audit batch posted so far: its two signature headers and its body.
     pub fn audit_posts(&self) -> Vec<(String, String, Vec<u8>)> {
         self.lock().audit_posts.clone()
+    }
+
+    /// Audit batches that arrived after the room was closed (the grant gone).
+    pub fn late_audit_posts(&self) -> usize {
+        self.lock().late_posts
     }
 
     /// The statuses the audit route answers with next, oldest first.
@@ -175,7 +184,11 @@ async fn heartbeat(State(st): State<Shared>, headers: HeaderMap, Path(_room): Pa
 
 async fn close(State(st): State<Shared>, headers: HeaderMap, Path(_room): Path<String>) -> Response {
     note_signature(&st, &headers);
-    st.lock().unwrap_or_else(|e| e.into_inner()).closes += 1;
+    {
+        let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
+        s.closes += 1;
+        s.closed = true;
+    }
     reply(StatusCode::OK, &[], Vec::new())
 }
 
@@ -183,6 +196,10 @@ async fn steps(State(st): State<Shared>, headers: HeaderMap, Path(_room): Path<S
     note_signature(&st, &headers);
     let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
     let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
+    if s.closed {
+        s.late_posts += 1;
+        return reply(StatusCode::FORBIDDEN, &[], Vec::new());
+    }
     s.audit_posts.push((h("X-Craft-Worker"), h("X-Craft-Body-Sig"), body.to_vec()));
     let status = s.audit_answers.pop_front().unwrap_or(200);
     reply(StatusCode::from_u16(status).unwrap_or(StatusCode::OK), &[], Vec::new())
@@ -284,6 +301,11 @@ impl Window {
     /// Whether the newest save announced holds every edit of this window.
     pub fn edits_saved(&self) -> bool {
         self.le.edits_saved()
+    }
+
+    /// The window closes: its link drops, as a closed tab.
+    pub fn leave(&self, relay: &MemRelay) {
+        relay.drop_link(self.le.hub());
     }
 
     pub fn type_text(&mut self, text: &str) {

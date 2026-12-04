@@ -37,26 +37,35 @@
 //! * `dropped` counts records the worker had to discard since the last accepted batch because the
 //!   app stayed unreachable and its queue was full (0 normally). Show it as a gap in the trail.
 //! * Every field is untrusted text: escape it. The app resolves `user` to a display name.
+//! * **Best effort.** The trail has no disk spool: records still waiting when the worker is killed
+//!   (not stopped by SIGTERM), or after the retries were given up, are lost. The worker flushes
+//!   what it holds before it closes a room (up to [`FLUSH_MS`]) and on SIGTERM (up to
+//!   [`SHUTDOWN_FLUSH_MS`] for all rooms). Gaps the worker knows of are reported in `dropped`
+//!   (queue overflow, batches the app refused or had no route for); show them in the trail.
 //!
 //! Answers: any 2xx accepts the batch. The worker sends the same batch again (same bytes) after a
-//! network error, 408, 429 or 5xx, so the route must be **idempotent per `(room, seq)`**: a step
-//! seen twice (a retry, or a replay after a worker restart) writes one entry. `404`, `405` and
+//! network error, 408, 429 or 5xx, so the route must be **idempotent per `(room, seq, token)`**: a
+//! step seen twice (a retry, or a replay after a worker restart) writes one entry. Keyed on the
+//! token too, because a relay that lost a room's history may number a new step with a `seq` an
+//! old one had; its grant token differs. `404`, `405` and
 //! `501` mean the app has no such route yet: the batch is dropped and the worker tries again with
 //! the next batch after [`UNSUPPORTED_PAUSE_MS`]. Any other 4xx (including `403`, the grant is
 //! gone) drops the batch.
 //!
-//! Retry: exponential backoff, [`BACKOFF_FIRST_MS`] doubling to [`BACKOFF_MAX_MS`], for as long as
+//! Retry: exponential backoff, [`BACKOFF_FIRST_MS`] doubling to [`BACKOFF_MAX_MS`] (each wait
+//! plus or minus 20 %, so rooms do not retry in step), for as long as
 //! the room lives; the queue holds [`QUEUE_MAX`] records (oldest dropped first, counted in
 //! `dropped`). When the room ends, the rest is sent with a few last tries.
 //!
 //! Nothing secret is logged or sent: the batch holds no ticket, token or document content.
 
 use std::collections::VecDeque;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use craft_collab::{LockEvent, ReleaseReason, STEP_SCOPE, step_kind};
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{PostFail, RoomFiles, say};
 
@@ -80,6 +89,10 @@ pub const UNSUPPORTED_PAUSE_MS: u64 = 600_000;
 const FINAL_TRIES: u32 = 3;
 const FINAL_WAIT_MS: u64 = 1_000;
 const USER_MAX: usize = 128;
+/// A room's audit is flushed this long at most before the room is closed at the app.
+pub const FLUSH_MS: u64 = 10_000;
+/// All rooms' audits are flushed this long at most on SIGTERM.
+pub const SHUTDOWN_FLUSH_MS: u64 = 15_000;
 
 /// One step, as the audit trail records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -99,6 +112,20 @@ pub struct StepRecord {
 pub fn backoff_ms(attempt: u32, first: u64, most: u64) -> u64 {
     let shift = attempt.saturating_sub(1).min(32);
     first.saturating_mul(1u64 << shift).min(most)
+}
+
+/// `ms` changed by a factor from 0.8 to 1.2: `r` (any number) picks where in that range.
+#[must_use]
+pub fn jittered(ms: u64, r: u32) -> u64 {
+    ms.saturating_mul(u64::from(80 + r % 41)) / 100
+}
+
+fn jitter(ms: u64) -> u64 {
+    let mut b = [0u8; 4];
+    if getrandom::fill(&mut b).is_err() {
+        return ms;
+    }
+    jittered(ms, u32::from_le_bytes(b))
 }
 
 /// Timing of the poster; the defaults are the constants above. Tests shorten it.
@@ -140,9 +167,30 @@ pub fn checked_route(route: &str) -> Result<String, String> {
 pub struct StepWatch {
     /// `(token, holder peer id, kind)`, oldest first.
     holders: VecDeque<(u64, String, Option<String>)>,
+    /// The last grant [`seed`](Self::seed) took, so a lock that stays held is taken once.
+    seeded: Option<u64>,
 }
 
 impl StepWatch {
+    /// A step grant the worker did not hear announced (one held when it joined): remember who
+    /// holds it, once per `token`.
+    pub fn seed(&mut self, holder: &str, kind: Option<&str>, token: u64) {
+        if self.seeded == Some(token) || self.holders.iter().any(|(t, ..)| *t == token) {
+            return;
+        }
+        self.seeded = Some(token);
+        self.see(
+            &LockEvent::HeldByOther {
+                scope: STEP_SCOPE.to_owned(),
+                holder: holder.to_owned(),
+                kind: kind.map(str::to_owned),
+                token: Some(token),
+                lease_ms: None,
+            },
+            0,
+        );
+    }
+
     /// Take one lock answer; a record when it is a step's op ordered.
     pub fn see(&mut self, event: &LockEvent, at: i64) -> Option<StepRecord> {
         match event {
@@ -184,7 +232,35 @@ fn uid_of(peer: &str) -> String {
 
 /// Where a room's step records go: a task that batches and posts them.
 pub struct AuditHandle {
-    tx: mpsc::UnboundedSender<StepRecord>,
+    tx: mpsc::UnboundedSender<Msg>,
+}
+
+enum Msg {
+    Record(StepRecord),
+    /// Send everything held now; answer when it is delivered or given up.
+    Flush(oneshot::Sender<()>),
+}
+
+/// Every running poster, for the shutdown flush.
+static POSTERS: Mutex<Vec<mpsc::WeakUnboundedSender<Msg>>> = Mutex::new(Vec::new());
+
+/// Flush every room's audit, waiting at most `deadline` for all of them (SIGTERM).
+pub async fn flush_audits(deadline: Duration) {
+    let senders: Vec<mpsc::UnboundedSender<Msg>> =
+        POSTERS.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(mpsc::WeakUnboundedSender::upgrade).collect();
+    let waits: Vec<oneshot::Receiver<()>> = senders
+        .iter()
+        .filter_map(|tx| {
+            let (done, wait) = oneshot::channel();
+            tx.send(Msg::Flush(done)).ok().map(|()| wait)
+        })
+        .collect();
+    let all = async {
+        for w in waits {
+            let _ = w.await;
+        }
+    };
+    let _ = tokio::time::timeout(deadline, all).await;
 }
 
 impl AuditHandle {
@@ -192,13 +268,27 @@ impl AuditHandle {
     pub fn start(files: RoomFiles, route: String, file_name: String, timing: AuditTiming) -> Option<AuditHandle> {
         let rt = tokio::runtime::Handle::try_current().ok()?;
         let (tx, rx) = mpsc::unbounded_channel();
+        let mut posters = POSTERS.lock().unwrap_or_else(PoisonError::into_inner);
+        posters.retain(|w| w.upgrade().is_some());
+        posters.push(tx.downgrade());
+        drop(posters);
         rt.spawn(run(files, route, file_name, rx, timing));
         Some(AuditHandle { tx })
     }
 
     pub fn record(&self, rec: StepRecord) {
         // The poster ends only after this handle is dropped, so a failed send cannot happen.
-        let _ = self.tx.send(rec);
+        let _ = self.tx.send(Msg::Record(rec));
+    }
+
+    /// Send everything held now and wait, at most `deadline`, for the app to take it (or for the
+    /// poster to give up on it). Call before the room is closed at the app: after that its
+    /// grant is gone and every batch is refused.
+    pub async fn flush(&self, deadline: Duration) {
+        let (done, wait) = oneshot::channel();
+        if self.tx.send(Msg::Flush(done)).is_ok() {
+            let _ = tokio::time::timeout(deadline, wait).await;
+        }
     }
 }
 
@@ -220,9 +310,30 @@ struct Poster {
     queue: VecDeque<StepRecord>,
     dropped: u64,
     closed: bool,
+    /// Flush requests waiting for the queue to be sent.
+    flushes: Vec<oneshot::Sender<()>>,
 }
 
 impl Poster {
+    fn take(&mut self, msg: Msg) {
+        match msg {
+            Msg::Record(rec) => self.push(rec),
+            Msg::Flush(done) => self.flushes.push(done),
+        }
+    }
+
+    /// Whether the queue should go out now, not after the batch window.
+    fn hurry(&self) -> bool {
+        self.closed || !self.flushes.is_empty()
+    }
+
+    /// Everything held is sent (or given up): answer the flush requests.
+    fn answer_flushes(&mut self) {
+        for done in self.flushes.drain(..) {
+            let _ = done.send(());
+        }
+    }
+
     fn push(&mut self, rec: StepRecord) {
         if self.queue.len() >= QUEUE_MAX {
             self.queue.pop_front();
@@ -233,9 +344,9 @@ impl Poster {
 
     /// Wait until `until`, taking records as they come; stop early when the queue holds a batch
     /// and `stop_at_batch`, or the channel closed.
-    async fn collect(&mut self, rx: &mut mpsc::UnboundedReceiver<StepRecord>, until: Instant, stop_at_batch: bool) {
+    async fn collect(&mut self, rx: &mut mpsc::UnboundedReceiver<Msg>, until: Instant, stop_at_batch: bool) {
         loop {
-            if stop_at_batch && self.queue.len() >= BATCH_MAX {
+            if (stop_at_batch && self.queue.len() >= BATCH_MAX) || self.hurry() {
                 return;
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -243,7 +354,7 @@ impl Poster {
                 return;
             }
             match tokio::time::timeout(left, rx.recv()).await {
-                Ok(Some(rec)) => self.push(rec),
+                Ok(Some(msg)) => self.take(msg),
                 Ok(None) => {
                     self.closed = true;
                     return;
@@ -254,21 +365,25 @@ impl Poster {
     }
 }
 
-async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::UnboundedReceiver<StepRecord>, t: AuditTiming) {
+async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::UnboundedReceiver<Msg>, t: AuditTiming) {
     let room = files.room().to_owned();
-    let mut p = Poster { queue: VecDeque::new(), dropped: 0, closed: false };
+    let mut p = Poster { queue: VecDeque::new(), dropped: 0, closed: false, flushes: Vec::new() };
     let mut told_unsupported = false;
     loop {
         if p.queue.is_empty() {
+            p.answer_flushes();
             if p.closed {
                 return;
             }
             match rx.recv().await {
-                Some(rec) => p.push(rec),
+                Some(msg) => p.take(msg),
                 None => return,
             }
+            if p.queue.is_empty() {
+                continue;
+            }
         }
-        if !p.closed && p.queue.len() < BATCH_MAX {
+        if !p.hurry() && p.queue.len() < BATCH_MAX {
             p.collect(&mut rx, Instant::now() + Duration::from_millis(t.batch_wait_ms), true).await;
         }
         let n = p.queue.len().min(BATCH_MAX);
@@ -288,23 +403,31 @@ async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::U
                 Ok(()) => break,
                 Err(PostFail::Drop(why)) => {
                     say(&room, format_args!("step audit: the app refused a batch of {} ({why}); dropped", steps.len()));
+                    p.dropped += steps.len() as u64;
                     break;
                 }
                 Err(PostFail::Unsupported) => {
                     if !std::mem::replace(&mut told_unsupported, true) {
                         say(&room, "step audit: the app has no audit route yet; batches are dropped and tried again later");
                     }
+                    p.dropped += steps.len() as u64;
                     p.collect(&mut rx, Instant::now() + Duration::from_millis(t.unsupported_pause_ms), false).await;
                     break;
                 }
                 Err(PostFail::Retry(why)) => {
                     attempt += 1;
-                    let wait = backoff_ms(attempt, t.backoff_first_ms, t.backoff_max_ms);
-                    if p.closed {
+                    let wait = jitter(backoff_ms(attempt, t.backoff_first_ms, t.backoff_max_ms));
+                    if p.hurry() {
                         final_tries += 1;
                         if final_tries >= FINAL_TRIES {
-                            say(&room, format_args!("step audit: the room ended with {} steps not delivered ({why})", steps.len() + p.queue.len()));
-                            return;
+                            say(&room, format_args!("step audit: {} steps not delivered ({why})", steps.len() + p.queue.len()));
+                            p.dropped += steps.len() as u64;
+                            if p.closed {
+                                p.answer_flushes();
+                                return;
+                            }
+                            p.answer_flushes();
+                            break;
                         }
                         tokio::time::sleep(Duration::from_millis(wait.min(FINAL_WAIT_MS))).await;
                     } else {
@@ -381,6 +504,28 @@ mod tests {
     }
 
     #[test]
+    fn jitter_stays_within_twenty_percent() {
+        for r in 0..1000 {
+            let j = jittered(10_000, r);
+            assert!((8_000..=12_000).contains(&j), "{j}");
+        }
+        assert_eq!(jittered(10_000, 40), 12_000);
+        assert_eq!(jittered(10_000, 0), 8_000);
+        assert_eq!(jittered(0, 7), 0);
+    }
+
+    #[test]
+    fn a_grant_held_at_the_join_is_seeded_once() {
+        let mut w = StepWatch::default();
+        w.seed("carol~9", Some("lists"), 4);
+        let rec = w.see(&LockEvent::StepOrdered { token: 4, seq: 30 }, 1).expect("a record");
+        assert_eq!((rec.user.as_deref(), rec.kind.as_deref()), (Some("carol"), Some("lists")));
+        // The lock is still reported held next turn: it is not taken again after its op.
+        w.seed("carol~9", Some("lists"), 4);
+        assert_eq!(w.see(&LockEvent::StepOrdered { token: 4, seq: 30 }, 2).and_then(|r| r.user), None);
+    }
+
+    #[test]
     fn routes_are_checked() {
         assert_eq!(checked_route("/room/{room}/steps/").as_deref(), Ok("room/{room}/steps"));
         assert_eq!(checked_route("audit/steps").as_deref(), Ok("audit/steps"));
@@ -391,7 +536,7 @@ mod tests {
 
     #[test]
     fn the_poster_queue_is_bounded_and_counts_what_it_drops() {
-        let mut p = Poster { queue: VecDeque::new(), dropped: 0, closed: false };
+        let mut p = Poster { queue: VecDeque::new(), dropped: 0, closed: false, flushes: Vec::new() };
         for i in 0..(QUEUE_MAX as u64 + 5) {
             p.push(StepRecord { seq: i, token: 1, user: None, kind: None, at: 0 });
         }

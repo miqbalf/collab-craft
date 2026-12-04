@@ -14,6 +14,7 @@ use craft_live_worker::{AuditTiming, Flow, Join, Room, Secret, StepSettings, ann
 
 use super::fake::{self, FakeNextcloud, FakeService, Window, files_for};
 use super::{FILE_BYTES, FILE_ETAG, TestClock, clock};
+use craft_live_worker::{blob_waiting_rooms, flush_audits};
 
 // ---- the handshake ---------------------------------------------------------------------------
 
@@ -31,7 +32,7 @@ fn the_cap_is_announced_only_by_a_service_that_saves_steps_while_steps_are_on() 
 }
 
 #[test]
-fn off_also_removes_a_cap_the_service_named_itself() {
+fn a_service_cannot_opt_in_through_caps() {
     struct Names(FakeService);
     impl craft_live_worker::DocumentService for Names {
         type Doc<H: Hub> = fake::FakeDoc<H>;
@@ -48,8 +49,9 @@ fn off_also_removes_a_cap_the_service_named_itself() {
             vec!["other".into(), CAP_STEP.into()]
         }
     }
+    // Steps on, the service names `step` but does not save steps: no cap.
     let s = Names(FakeService::new(false));
-    assert_eq!(announced_caps(&s, &StepSettings::default()), ["other", CAP_STEP]);
+    assert_eq!(announced_caps(&s, &StepSettings::default()), ["other"]);
     assert_eq!(announced_caps(&s, &off()), ["other"]);
 }
 
@@ -156,6 +158,7 @@ struct Rig {
     nc: FakeNextcloud,
     room: Room<Tap, FakeService>,
     alice: Window,
+    relay: MemRelay,
     clock: Arc<TestClock>,
     mark: Rc<Cell<bool>>,
     n: u32,
@@ -177,7 +180,7 @@ impl Rig {
             room.step().await;
             alice.pump();
         }
-        Rig { nc, room, alice, clock, mark, n: 0 }
+        Rig { nc, room, alice, relay, clock, mark, n: 0 }
     }
 
     /// Alice changes the text as a step: the worker sees the grant and the op.
@@ -283,7 +286,9 @@ async fn a_batch_the_app_refuses_for_good_is_dropped_not_retried() {
     assert_eq!(rig.nc.audit_posts().len(), 1, "a 403 is not retried");
     // The next step still goes out.
     rig.step().await;
-    assert_eq!(rig.posts(2).await.len(), 2);
+    let posts = rig.posts(2).await;
+    assert_eq!(posts.len(), 2);
+    assert!(parsed(&posts[1].2)["dropped"].as_u64().unwrap() > 0, "the refused batch shows as a gap");
 }
 
 #[tokio::test]
@@ -298,6 +303,7 @@ async fn an_app_without_the_route_is_paused_then_tried_again_with_new_steps_only
     let seqs = |i: usize| -> Vec<u64> { parsed(&posts[i].2)["steps"].as_array().unwrap().iter().map(|s| s["seq"].as_u64().unwrap()).collect() };
     assert!(seqs(1).iter().all(|s| !seqs(0).contains(s)), "the dropped batch is not repeated");
     assert_eq!(first.len(), 1);
+    assert_eq!(parsed(&posts[1].2)["dropped"].as_u64(), Some(seqs(0).len() as u64), "the gap is reported");
 }
 
 #[tokio::test]
@@ -348,4 +354,75 @@ async fn no_checkpoint_while_a_blob_reference_is_unresolved() {
     }
     assert_eq!(nc.puts().len(), 1);
     assert_eq!(nc.puts()[0].1, b"edited");
+}
+
+// ---- flushing the audit ----------------------------------------------------------------------
+
+/// A window of 60 s: only a flush sends the batch.
+fn slow() -> StepSettings {
+    StepSettings { audit_timing: AuditTiming { batch_wait_ms: 60_000, ..quick() }, ..StepSettings::default() }
+}
+
+#[tokio::test]
+async fn the_audit_is_flushed_before_the_room_is_closed() {
+    let mut rig = Rig::new(&slow()).await;
+    rig.step().await;
+    assert!(rig.nc.audit_posts().is_empty(), "the batch is still waiting in its window");
+    // Everyone leaves; after the grace the worker closes the room (the stub then refuses audit posts).
+    rig.alice.leave(&rig.relay);
+    for _ in 0..40 {
+        rig.clock.0.fetch_add(1_000, Ordering::SeqCst);
+        if rig.room.step().await == Flow::Done {
+            break;
+        }
+    }
+    assert_eq!(rig.nc.closes(), 1, "the room closed");
+    assert!(!rig.nc.audit_posts().is_empty(), "the step was posted before the close");
+    assert_eq!(rig.nc.late_audit_posts(), 0, "nothing came after the grant was gone");
+}
+
+#[tokio::test]
+async fn the_shutdown_flush_sends_every_rooms_batch() {
+    let mut rig = Rig::new(&slow()).await;
+    rig.step().await;
+    assert!(rig.nc.audit_posts().is_empty());
+    flush_audits(Duration::from_secs(5)).await;
+    let posts = rig.nc.audit_posts();
+    assert_eq!(posts.len(), 1, "flushed at once, not after the window");
+    assert_eq!(parsed(&posts[0].2)["steps"][0]["user"], "alice");
+}
+
+#[tokio::test]
+async fn a_room_with_unsaved_edits_and_unresolved_blobs_is_never_closed_at_the_app() {
+    let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, None, None).await;
+    let service = Arc::new(FakeService::with_steps());
+    service.set_unresolved(1);
+    let relay = MemRelay::new();
+    let hub = relay.connect(craft_live_worker::SERVICE_UID, "service", true);
+    let clock = clock();
+    let mut room = Room::open_with(service.clone(), hub, files_for(&nc), clock.clone()).await.expect("room opens");
+    let mut alice = Window::join(&relay, "alice", FILE_BYTES);
+    for _ in 0..8 {
+        room.step().await;
+        alice.pump();
+    }
+    alice.type_text("edited");
+    for _ in 0..4 {
+        clock.0.fetch_add(1_000, Ordering::SeqCst);
+        alice.pump();
+        room.step().await;
+    }
+    alice.leave(&relay);
+    let mut done = false;
+    for _ in 0..200 {
+        clock.0.fetch_add(1_000, Ordering::SeqCst);
+        if room.step().await == Flow::Done {
+            done = true;
+            break;
+        }
+        assert!(blob_waiting_rooms() >= 1, "the room is counted as waiting");
+    }
+    assert!(done, "the worker leaves the room after the give-up");
+    assert_eq!(nc.closes(), 0, "the room was closed at the app with edits unsaved");
+    assert!(nc.puts().is_empty());
 }
