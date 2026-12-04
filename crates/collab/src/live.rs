@@ -4258,6 +4258,86 @@ mod tests {
         let _ = v2;
     }
 
+    /// A writer as client `client` making `n` single-word edits in a row, each at the end.
+    fn edits(client: u32, n: usize) -> (LiveDoc, Vec<Vec<u8>>) {
+        let mut d = LiveDoc::seeded(&[block()]).unwrap();
+        d.set_client(client).unwrap();
+        let mut out = Vec::new();
+        for i in 0..n {
+            let at = text_of(&d).chars().count();
+            out.push(d.insert_text(1, at, &format!(" {client}w{i}"), &Map::new()).unwrap());
+        }
+        (d, out)
+    }
+
+    fn merged(parts: &[&Vec<u8>]) -> Vec<u8> {
+        yrs::merge_updates_v1(parts.iter().map(|p| p.as_slice())).unwrap()
+    }
+
+    /// A receiver given `ops` in order: must end with `want`'s text, nothing held, no resync.
+    fn receiver_ends_as(ops: &[Vec<u8>], want: &str) {
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        for u in ops {
+            b.apply(u).unwrap();
+        }
+        assert!(!b.needs_resync(), "a resync was raised");
+        assert_eq!(text_of(&b), want, "the receiver is behind");
+    }
+
+    /// Review I2: a hole of 20 edits ordered alone while the first was refused for now, then the
+    /// old sender's merge of the first and the 22nd. Each of the 20 waits on the one before.
+    #[test]
+    fn a_hole_of_twenty_edits_is_closed_by_the_receiver() {
+        let (a, u) = edits(1, 22);
+        let mut ops: Vec<Vec<u8>> = u[1..21].to_vec();
+        ops.push(merged(&[&u[0], &u[21]]));
+        receiver_ends_as(&ops, &text_of(&a));
+    }
+
+    /// Review M5: a merge with two holes (U1+U3+U5, with U2 and U4 ordered alone), in two orders.
+    #[test]
+    fn a_merge_with_two_holes_is_closed_by_the_receiver() {
+        let (a, u) = edits(1, 5);
+        let gapped = merged(&[&u[0], &u[2], &u[4]]);
+        receiver_ends_as(&[u[1].clone(), u[3].clone(), gapped.clone()], &text_of(&a));
+        receiver_ends_as(&[gapped, u[3].clone(), u[1].clone()], &text_of(&a));
+    }
+
+    /// Review M5: two writers with holes, interleaved at one receiver.
+    #[test]
+    fn two_writers_with_holes_are_closed_by_the_receiver() {
+        let (_, a) = edits(1, 3);
+        let (_, c) = edits(3, 3);
+        let ops = vec![a[1].clone(), c[1].clone(), merged(&[&c[0], &c[2]]), merged(&[&a[0], &a[2]])];
+        let mut want = LiveDoc::seeded(&[block()]).unwrap();
+        want.set_client(8).unwrap();
+        for u in a.iter().chain(&c) {
+            want.apply(u).unwrap();
+        }
+        receiver_ends_as(&ops, &text_of(&want));
+    }
+
+    /// Review I1: two waiting updates that hold each other back and reuse a clock with different
+    /// content (a buggy or hostile peer). yrs may panic merging them: never through `apply`, and
+    /// the set is dropped with a resync rather than left to stall.
+    #[test]
+    fn waiting_updates_that_reuse_a_clock_never_panic_the_receiver() {
+        let (_, u) = edits(1, 3);
+        let gapped = merged(&[&u[0], &u[2]]);
+        // Another writer under the same client id: its second edit covers the gap's clocks with
+        // other content, and needs a clock the gapped merge holds.
+        let mut q = LiveDoc::seeded(&[block()]).unwrap();
+        q.set_client(1).unwrap();
+        q.insert_text(1, 0, "zz", &Map::new()).unwrap();
+        let clash = q.insert_text(1, 2, "qqqqqqqqqqqq", &Map::new()).unwrap();
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        let first = b.apply(&clash);
+        let second = b.apply(&gapped);
+        assert!(first.is_ok() && second.is_ok() || b.needs_resync() || b.damaged(), "{first:?} {second:?}");
+    }
+
     /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of
     /// what sits in the hole, starts a new chunk; edits that follow on directly still merge.
     #[test]
