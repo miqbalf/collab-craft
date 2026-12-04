@@ -5434,7 +5434,10 @@ mod tests {
 
     /// Review R2-I1, end to end. A inserts B, then H after it; the relay refuses B for now and
     /// orders H alone. C types right after H (C holds B and H here, the premise of the
-    /// construction), and A deletes C's text (D), refused for now too. The retry holds B and D.
+    /// construction), and A deletes C's text (D), refused for now too. An honest C cannot do
+    /// this: no peer holds H before B lands, and B lands only with the resend. So C here is a
+    /// buggy or hostile peer that was handed B and H by hand, and this tests the defence in
+    /// depth, not an honest-peer scenario (hotfix review R3-M3). The retry holds B and D.
     /// By bytes alone D (it deletes only C's clocks) joins B; an old receiver (no `unblock`)
     /// then holds H (waits on B), C's text (waits on H) and the merge (waits on C's text) for
     /// good. By own clock D (made at 8) never joins B (ends at 4), and the old receiver
@@ -5528,5 +5531,109 @@ mod tests {
             vec![u1.clone(), yrs::merge_updates_v1([u3.as_slice(), u4.as_slice()]).unwrap()]
         );
         assert_eq!(live.chunked(vec![u1.clone(), cut.clone()]), vec![u1, cut], "a delete of what sits in the hole");
+    }
+
+    /// Hotfix review R3-M1: a waiting update that writes other text at the clocks a stuck set
+    /// writes, under the same placement but split at other clocks (a buggy or hostile peer that
+    /// reused client 1's clocks). The digest of whole items never compared these; the code units
+    /// at the shared clocks do, so the clash is caught before any merge and a resync is raised.
+    #[test]
+    fn waiting_updates_that_write_other_text_split_differently_are_caught() {
+        let (_, u) = edits(1, 3);
+        let gapped = merged(&[&u[0], &u[2]]);
+        // " 1w0" (0..4) and " 1w1" (4..8) are honest; the other writer types " 1wX " (0..5),
+        // where u0 typed " 1w0" and u1 typed its space, then "zz" (5..7) it never sends, then
+        // "yy" (7..9). Its update has a hole at 5, which u1 writes.
+        let mut h = LiveDoc::seeded(&[block()]).unwrap();
+        h.set_client(1).unwrap();
+        let h0 = h.insert_text(1, 5, " 1wX ", &Map::new()).unwrap();
+        h.insert_text(1, 10, "zz", &Map::new()).unwrap();
+        let h2 = h.insert_text(1, 12, "yy", &Map::new()).unwrap();
+        let other = merged(&[&h0, &h2]);
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        let count = || (crate::replica::MERGE_PANICS.with(std::cell::Cell::get), crate::replica::CLASHES.with(std::cell::Cell::get));
+        let (panics, clashes) = count();
+        for update in [&other, &u[1], &gapped] {
+            let applied = b.apply(update);
+            assert!(applied.is_ok(), "{applied:?}");
+        }
+        assert_eq!(count().0, panics, "yrs was handed updates that write a clock differently");
+        assert_eq!(count().1, clashes + 1, "other text split at other clocks was not caught");
+        assert!(b.needs_resync(), "the set was not dropped with a resync");
+        assert!(!b.damaged());
+    }
+
+    /// Hotfix review R3-M1, the honest side: the same shape with the same text, split at other
+    /// clocks (as yrs squashes an old sender's merge next to an original), is no clash. The set
+    /// merges and lands, and the receiver shows the writer's text.
+    #[test]
+    fn waiting_updates_that_split_the_same_text_differently_still_land() {
+        let (a, u) = edits(1, 3);
+        let gapped = merged(&[&u[0], &u[2]]);
+        // " 1w0 " (0..5) is u0 and u1's space, "1w" (5..7) is never sent, "1 " (7..9) is u1's
+        // last unit and u2's space: the same text and places as the honest edits.
+        let mut h = LiveDoc::seeded(&[block()]).unwrap();
+        h.set_client(1).unwrap();
+        let h0 = h.insert_text(1, 5, " 1w0 ", &Map::new()).unwrap();
+        h.insert_text(1, 10, "1w", &Map::new()).unwrap();
+        let h2 = h.insert_text(1, 12, "1 ", &Map::new()).unwrap();
+        let same = merged(&[&h0, &h2]);
+        let clashes = crate::replica::CLASHES.with(std::cell::Cell::get);
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        for update in [&same, &u[1], &gapped] {
+            b.apply(update).unwrap();
+        }
+        assert_eq!(crate::replica::CLASHES.with(std::cell::Cell::get), clashes, "an honest split was taken for a clash");
+        assert!(!b.needs_resync(), "a resync was raised");
+        assert_eq!(text_of(&b), text_of(&a));
+    }
+
+    /// Hotfix review R3-M2: an update that waits only because it starts past the state vector
+    /// (the plain out-of-order case), or a merge whose hole nobody holds yet, takes the cheap
+    /// path and builds no index. A stuck set still does.
+    #[test]
+    fn a_plain_out_of_order_arrival_builds_no_index() {
+        let (a, u) = edits(1, 4);
+        let builds = || crate::replica::INDEX_BUILDS.with(std::cell::Cell::get);
+        let before = builds();
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        for update in [&u[3], &u[2], &u[1], &u[0]] {
+            b.apply(update).unwrap();
+        }
+        assert_eq!(text_of(&b), text_of(&a));
+        let mut c = LiveDoc::seeded(&[block()]).unwrap();
+        c.set_client(9).unwrap();
+        c.apply(&merged(&[&u[0], &u[2]])).unwrap();
+        assert_eq!(builds(), before, "an index was built for updates that wait as usual");
+        // u1 waits on u0, which only the merge holds, and the merge waits on u1 for its hole:
+        // the two hold each other back, a stuck set, which needs the index.
+        c.apply(&u[1]).unwrap();
+        assert!(builds() > before, "the stuck set was not looked for");
+        c.apply(&u[3]).unwrap();
+        assert!(!c.needs_resync());
+        assert_eq!(text_of(&c), text_of(&a));
+    }
+
+    /// Hotfix review R3-M3: [`Live::own_ats`] over the updates of one command, through the walk
+    /// itself. `[ins1, del, ins2]`: the delete was made where ins2 starts (ins1's end).
+    /// `[del, unreadable, ins]`: the unreadable update has no clock and is skipped, so the delete
+    /// takes the clock of the next update that writes blocks (later, if anything: it only splits
+    /// more).
+    #[test]
+    fn own_ats_gives_each_update_of_a_command_its_own_clock() {
+        let mut live = Live::new(Hub0::default(), "d");
+        live.space = Some(1);
+        let mut d = LiveDoc::seeded(&[block()]).unwrap();
+        d.set_client(1).unwrap();
+        let ins1 = d.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let del = d.delete_text(1, 0, 2).unwrap();
+        let ins2 = d.insert_text(1, 7, " two", &Map::new()).unwrap();
+        assert_eq!(live.own_ats(&[ins1, del.clone(), ins2]), vec![Some(0), Some(4), Some(4)]);
+        let unreadable = vec![0xff, 0xff, 0xff];
+        let ins3 = d.insert_text(1, 0, "ab", &Map::new()).unwrap();
+        assert_eq!(live.own_ats(&[del, unreadable, ins3]), vec![Some(8), None, Some(8)]);
     }
 }

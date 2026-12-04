@@ -150,9 +150,9 @@ pub(crate) struct Placed {
     pub(crate) sub: Option<String>,
     /// An embed whose value is a JSON string.
     pub(crate) string_embed: bool,
-    /// A hash of its content bytes as encoded (0 for a garbage-collected range), to tell two
-    /// items under the same id and length apart.
-    pub(crate) digest: u64,
+    /// Where its content sits in the update's bytes, as encoded (empty for a garbage-collected
+    /// range): [`same_content`] compares two items by it.
+    pub(crate) content: std::ops::Range<usize>,
 }
 
 impl Reader<'_> {
@@ -297,8 +297,7 @@ impl Reader<'_> {
                 let mut peek = Reader { bytes: self.bytes, at: start, items: None, cap: 0, over: false, count_cap: usize::MAX };
                 peek.u32().is_some() && self.bytes[peek.at..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'"')
             };
-            let digest = fnv(&self.bytes[start..self.at]);
-            self.list(Placed { id, len, kind, type_ref, under, sub: keyed, string_embed, digest })?;
+            self.list(Placed { id, len, kind, type_ref, under, sub: keyed, string_embed, content: start..self.at })?;
         }
         Some(len)
     }
@@ -351,9 +350,61 @@ impl Reader<'_> {
     }
 }
 
-/// FNV-1a over `bytes`: cheap, and enough to tell content apart (not a defence on its own).
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
+/// Whether items `p` (of the update `pb`) and `q` (of `qb`), of the same kind and client, write
+/// the same content at the clocks `lo..hi` they share.
+///
+/// Items under the same id and length compare their content bytes as encoded. Items split at
+/// different clocks (an original next to an old sender's merged chunk, which yrs squashed) are
+/// compared clock by clock: a string (kind 4) by its UTF-16 code units, which is how yrs counts
+/// its clocks, and `any` content (kind 8) value by value, one value per clock. Every other kind
+/// is one clock long, so two such items that share a clock have the same id and length; any
+/// other pair does not agree. Neither does content this cannot read again.
+pub(crate) fn same_content(p: &Placed, pb: &[u8], q: &Placed, qb: &[u8], lo: u32, hi: u32) -> bool {
+    if p.id == q.id && p.len == q.len {
+        return pb.get(p.content.clone()).is_some_and(|x| qb.get(q.content.clone()) == Some(x));
+    }
+    if lo >= hi || lo < p.id.1 || lo < q.id.1 {
+        return false;
+    }
+    let (from_p, from_q, n) = ((lo - p.id.1) as usize, (lo - q.id.1) as usize, (hi - lo) as usize);
+    match p.kind {
+        4 => match (string_units(pb, &p.content), string_units(qb, &q.content)) {
+            (Some(x), Some(y)) => x.get(from_p..from_p + n).is_some_and(|x| y.get(from_q..from_q + n) == Some(x)),
+            _ => false,
+        },
+        8 => match (any_values(pb, &p.content), any_values(qb, &q.content)) {
+            (Some(x), Some(y)) => x.get(from_p..from_p + n).is_some_and(|x| y.get(from_q..from_q + n) == Some(x)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A reader over `bytes` from `at`, for content read once already.
+fn reader_at(bytes: &[u8], at: usize) -> Reader<'_> {
+    Reader { bytes, at, items: None, cap: 0, over: false, count_cap: usize::MAX }
+}
+
+/// A string item's content (its byte length, then UTF-8) as UTF-16 code units.
+fn string_units(bytes: &[u8], content: &std::ops::Range<usize>) -> Option<Vec<u16>> {
+    let mut r = reader_at(bytes, content.start);
+    let n = r.u32()?;
+    let start = r.at;
+    r.take(u64::from(n))?;
+    let s = std::str::from_utf8(bytes.get(start..r.at)?).ok()?;
+    (r.at == content.end).then(|| s.encode_utf16().collect())
+}
+
+/// An `any` item's content (a count, then the values) as each value's bytes, one per clock.
+fn any_values<'a>(bytes: &'a [u8], content: &std::ops::Range<usize>) -> Option<Vec<&'a [u8]>> {
+    let mut r = reader_at(bytes, content.start);
+    let mut out = Vec::new();
+    for _ in 0..r.u32()? {
+        let start = r.at;
+        r.any(0)?;
+        out.push(bytes.get(start..r.at)?);
+    }
+    (r.at == content.end).then_some(out)
 }
 
 /// Reads `bytes` (a yrs update, v1) the way yrs 0.28 does, refusing any clock past
@@ -459,7 +510,7 @@ fn read_into(r: &mut Reader<'_>) -> Option<Shape> {
                         under: Under::Beside(None, None),
                         sub: None,
                         string_embed: false,
-                        digest: 0,
+                        content: 0..0,
                     })?;
                     (len, false)
                 }

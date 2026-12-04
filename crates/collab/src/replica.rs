@@ -379,13 +379,24 @@ impl YReplica {
         }
         let sv = self.doc.transact().state_vector();
         let missing = |need: (u64, u32)| sv.get(&ClientID::new(need.0)) <= need.1;
-        // The common case first, with nothing built: what `from` needs is written by no other
-        // waiting update, and it writes no clock range past a gap, so it waits as usual.
+        // The common case first, with nothing built: nothing `from` still needs (its stored
+        // need, and every gap below or between its ranges) is written by another waiting update,
+        // so it waits as usual (an update that waits because it starts past the state vector
+        // has a gap below its first range, and takes this path too). It is pointed at the first
+        // need it lacks, as the walk below would, and looked at again when that lands.
         let first = self.waiting[from].need;
-        let gapped = gaps(&self.waiting[from].held, &sv).next().is_some();
-        if !gapped && (!missing(first) || !self.waiting.iter().enumerate().any(|(i, w)| i != from && holds(&w.held, first))) {
+        let elsewhere = |need: (u64, u32)| missing(need) && self.waiting.iter().enumerate().any(|(i, w)| i != from && holds(&w.held, need));
+        let gapped: Vec<(u64, u32)> = gaps(&self.waiting[from].held, &sv).collect();
+        if !elsewhere(first) && !gapped.iter().any(|g| elsewhere(*g)) {
+            if !missing(first)
+                && let Some(gap) = gapped.first()
+            {
+                self.waiting[from].need = *gap;
+            }
             return Ok(());
         }
+        #[cfg(test)]
+        INDEX_BUILDS.with(|c| c.set(c.get() + usize::from(index.is_none())));
         let built = index.get_or_insert_with(|| index_of(&self.waiting));
         // Follow the needs from `from`. A need not here and written by no waiting update means
         // the set waits on something still to come (the common out-of-order case: no merge).
@@ -889,6 +900,10 @@ thread_local! {
     pub(crate) static CLASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: merges of a stuck set that panicked (and were caught), on this thread.
     pub(crate) static MERGE_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Indexes of what the waiting updates write built by `unblock` on this thread.
+    pub(crate) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Range starts `holder` looked at on this thread.
+    pub(crate) static HOLDER_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Tests: while one is alive, replicas on this thread act as receivers from before
@@ -929,14 +944,31 @@ struct Wait {
 /// Which waiting update writes a clock: per range start (client, clock), every range there
 /// as its end and the waiting update's index. Ranges may nest or repeat (a resend overlaps the
 /// original, a duplicate arrives), so a start keeps them all.
-type Index = BTreeMap<(u64, u32), Vec<(u32, usize)>>;
+type Index = BTreeMap<(u64, u32), Starts>;
+
+/// The ranges of [`Index`] at one start.
+#[derive(Default)]
+struct Starts {
+    /// Each range's end and the waiting update that writes it.
+    ranges: Vec<(u32, usize)>,
+    /// The furthest end of any range of this client starting here or below: once a backward
+    /// scan meets a start that does not reach a clock, no start below it does either.
+    reach: u32,
+}
 
 fn index_of(waiting: &[Wait]) -> Index {
     let mut index: Index = BTreeMap::new();
     for (i, w) in waiting.iter().enumerate() {
         for (client, start, end) in &w.held {
-            index.entry((*client, *start)).or_default().push((*end, i));
+            index.entry((*client, *start)).or_default().ranges.push((*end, i));
         }
+    }
+    let mut reach: Option<(u64, u32)> = None;
+    for ((client, _), at) in &mut index {
+        let here = at.ranges.iter().map(|(end, _)| *end).max().unwrap_or(0);
+        let before = reach.filter(|(c, _)| c == client).map_or(0, |(_, r)| r);
+        at.reach = here.max(before);
+        reach = Some((*client, at.reach));
     }
     index
 }
@@ -952,12 +984,18 @@ enum Holder {
 }
 
 /// The waiting update that writes `need`, one outside the set (`member`) first. Every range
-/// starting at or below the clock is looked at, so a short range never hides a longer one that
-/// covers it.
+/// starting at or below the clock that can still reach it is looked at, so a short range never
+/// hides a longer one that covers it; the scan stops at the first start whose [`Starts::reach`]
+/// ends at or before the clock.
 fn holder(index: &Index, need: (u64, u32), member: &[bool]) -> Holder {
     let mut found = Holder::None;
-    for (_, ranges) in index.range((need.0, 0)..=need).rev() {
-        for (end, i) in ranges {
+    for (_, at) in index.range((need.0, 0)..=need).rev() {
+        #[cfg(test)]
+        HOLDER_STARTS.with(|c| c.set(c.get() + 1));
+        if at.reach <= need.1 {
+            break;
+        }
+        for (end, i) in &at.ranges {
             if need.1 < *end {
                 if !member[*i] {
                     return Holder::Outside(*i);
@@ -995,9 +1033,10 @@ fn gaps<'a>(held: &'a [(u64, u32, u32)], sv: &'a StateVector) -> impl Iterator<I
 /// page, so they are never handed to it. Only members whose [`Held`] ranges overlap are walked.
 ///
 /// Per clock both write, the items must agree on their kind, where they go (parent, origin and
-/// right origin at that clock) and, for items with the same id and length, their content
-/// bytes. A garbage-collected or deleted item agrees with anything: a later state of the same
-/// item.
+/// right origin at that clock) and what they write there ([`crate::walk::same_content`]: the
+/// content bytes of items under the same id and length, and otherwise the code units or values
+/// at the shared clocks, so two items split differently are compared too). A garbage-collected
+/// or deleted item agrees with anything: a later state of the same item.
 fn clash(set: &[usize], waiting: &[Wait]) -> Option<(usize, usize)> {
     let mut ranges: Vec<(u64, u32, u32, usize)> =
         set.iter().flat_map(|m| waiting[*m].held.iter().map(move |(client, start, end)| (*client, *start, *end, *m))).collect();
@@ -1023,20 +1062,21 @@ fn clash(set: &[usize], waiting: &[Wait]) -> Option<(usize, usize)> {
                 slot.insert(items);
             }
         }
-        if !agree(&walked[&a], &walked[&b]) {
+        if !agree(&walked[&a], &waiting[a].update, &walked[&b], &waiting[b].update) {
             return Some((a, b));
         }
     }
     None
 }
 
-/// Whether two updates' items (sorted by id) agree at every clock both write.
-fn agree(xs: &[crate::walk::Placed], ys: &[crate::walk::Placed]) -> bool {
+/// Whether two updates' items (sorted by id) agree at every clock both write. `xb` and `yb`
+/// are the updates' bytes, which the items' content spans point into.
+fn agree(xs: &[crate::walk::Placed], xb: &[u8], ys: &[crate::walk::Placed], yb: &[u8]) -> bool {
     let (mut i, mut j) = (0, 0);
     while i < xs.len() && j < ys.len() {
         let (p, q) = (&xs[i], &ys[j]);
         let (p_end, q_end) = (p.id.1.saturating_add(p.len), q.id.1.saturating_add(q.len));
-        if p.id.0 == q.id.0 && p.id.1 < q_end && q.id.1 < p_end && !same_at(p, q, p.id.1.max(q.id.1)) {
+        if p.id.0 == q.id.0 && p.id.1 < q_end && q.id.1 < p_end && !same_at(p, xb, q, yb, p.id.1.max(q.id.1), p_end.min(q_end)) {
             return false;
         }
         if (p.id.0, p_end) <= (q.id.0, q_end) {
@@ -1048,8 +1088,9 @@ fn agree(xs: &[crate::walk::Placed], ys: &[crate::walk::Placed]) -> bool {
     true
 }
 
-/// Whether items `p` and `q` write the same thing from clock `lo` of their client on.
-fn same_at(p: &crate::walk::Placed, q: &crate::walk::Placed, lo: u32) -> bool {
+/// Whether items `p` (of the update `pb`) and `q` (of `qb`) write the same thing at the clocks
+/// `lo..hi` of their client, which both write.
+fn same_at(p: &crate::walk::Placed, pb: &[u8], q: &crate::walk::Placed, qb: &[u8], lo: u32, hi: u32) -> bool {
     use crate::walk::Under;
     if p.kind <= 1 || q.kind <= 1 {
         return true;
@@ -1065,7 +1106,7 @@ fn same_at(p: &crate::walk::Placed, q: &crate::walk::Placed, lo: u32) -> bool {
             (Under::Beside(Some((x.id.0, lo - 1)), right), None)
         }
     };
-    p.kind == q.kind && p.type_ref == q.type_ref && under_at(p) == under_at(q) && (p.id != q.id || p.len != q.len || p.digest == q.digest)
+    p.kind == q.kind && p.type_ref == q.type_ref && under_at(p) == under_at(q) && crate::walk::same_content(p, pb, q, qb, lo, hi)
 }
 
 /// The clock ranges a waiting update's blocks write: client, start, end (exclusive). A crafted
@@ -2512,5 +2553,32 @@ mod tests {
         assert_eq!(y.apply(&[0xff, 0x01, 0x02]), Err(LiveError::Decode));
         assert!(!y.damaged());
         assert_eq!(y.state(), before);
+    }
+
+    /// Hotfix review R3-M2: `holder` stops scanning at the first start whose ranges, and every
+    /// range below it, end at or before the need; a long range far below still covers it.
+    #[test]
+    fn holder_stops_at_the_first_start_that_cannot_reach_the_need() {
+        let wait = |held: Vec<(u64, u32, u32)>| Wait { update: Vec::new(), need: (0, 0), held, recheck: false };
+        // Fifty one-clock ranges of client 1 at 0, 2, 4, ... 98, and one of client 2.
+        let mut waiting: Vec<Wait> = (0..50).map(|k| wait(vec![(1, 2 * k, 2 * k + 1)])).collect();
+        waiting.push(wait(vec![(2, 0, 500)]));
+        let index = index_of(&waiting);
+        let member = vec![false; waiting.len()];
+        let starts = || HOLDER_STARTS.with(std::cell::Cell::get);
+        let before = starts();
+        assert!(matches!(holder(&index, (1, 99), &member), Holder::None));
+        assert_eq!(starts() - before, 1, "the scan went past a start that cannot reach the need");
+        assert!(matches!(holder(&index, (1, 40), &member), Holder::Outside(20)));
+        // A long range at the bottom keeps every start above it in reach.
+        waiting.push(wait(vec![(1, 0, 200)]));
+        let index = index_of(&waiting);
+        let member = vec![false; waiting.len()];
+        assert!(matches!(holder(&index, (1, 99), &member), Holder::Outside(51)));
+        let mut member = member;
+        member[51] = true;
+        assert!(matches!(holder(&index, (1, 99), &member), Holder::Member));
+        assert!(matches!(holder(&index, (2, 499), &member), Holder::Outside(50)));
+        assert!(matches!(holder(&index, (2, 500), &member), Holder::None));
     }
 }
