@@ -737,6 +737,12 @@ impl Replica for LiveDoc {
     fn redo(&mut self) -> Option<Vec<u8>> {
         LiveDoc::redo(self)
     }
+    fn undo_depth(&self) -> Option<(usize, usize)> {
+        Some(self.y.undo_depth())
+    }
+    fn revision(&self) -> Option<u64> {
+        self.y.revision()
+    }
     fn damaged(&self) -> bool {
         LiveDoc::damaged(self)
     }

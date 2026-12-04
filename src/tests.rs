@@ -2679,12 +2679,15 @@ mod step_fields_compat {
             doc: "d".to_owned(),
             scope: craft_collab::STEP_SCOPE.to_owned(),
             kind: Some("layout".to_owned()),
+            // A slow step says so; this relay reads the request as before.
+            slow: true,
         });
         assert_eq!(event, "lock");
+        assert_eq!(body["slow"], serde_json::json!(true));
         let msg: LockMsg = serde_json::from_value(body).expect("a lock request");
         assert_eq!(msg.scope, "doc/step");
         assert_eq!(msg.kind().as_deref(), Some("layout"));
-        assert!(!msg.slow());
+        assert!(msg.slow());
         // A kind that is not a short code is dropped, never passed on; `slow` counts only as `true`.
         for (kind, slow) in [(json!("Hello world"), json!("yes")), (json!(7), json!(1)), (json!("x".repeat(17)), json!(null))] {
             let msg: LockMsg = serde_json::from_value(json!({"scope": "doc/step", "kind": kind, "slow": slow})).expect("read leniently");

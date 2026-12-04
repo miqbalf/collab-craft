@@ -208,14 +208,20 @@ impl Session {
 
     /// Ask for a scope.
     pub fn request_lock(&self, scope: impl Into<Scope>) -> ClientMsg {
-        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into(), kind: None }
+        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into(), kind: None, slow: false }
     }
 
     /// Ask for a scope, saying what it is for: `kind` is a short code the other editors map to
     /// their own text ([`crate::proto::step_kind`]; a kind it refuses is left out, as the relay
     /// would drop it). For a step, `scope` is [`crate::STEP_SCOPE`].
     pub fn request_lock_for(&self, scope: impl Into<Scope>, kind: &str) -> ClientMsg {
-        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into(), kind: crate::proto::step_kind(kind).map(str::to_owned) }
+        self.request_step_lock(scope, kind, false)
+    }
+
+    /// [`request_lock_for`](Self::request_lock_for), saying whether the step is for a slow
+    /// command: the relay then grants the long lease.
+    pub fn request_step_lock(&self, scope: impl Into<Scope>, kind: &str, slow: bool) -> ClientMsg {
+        ClientMsg::Lock { doc: self.doc.clone(), scope: scope.into(), kind: crate::proto::step_kind(kind).map(str::to_owned), slow }
     }
 
     /// The message reporting that the saved file is covered through `seq`.

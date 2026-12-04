@@ -228,8 +228,16 @@ pub fn emit(msg: &ClientMsg) -> (&'static str, serde_json::Value) {
             Some(fence) => ("submit", serde_json::json!({ "local": local, "command": command, "params": params, "scope": scope, "fence": fence })),
             None => ("submit", serde_json::json!({ "local": local, "command": command, "params": params, "scope": scope })),
         },
-        ClientMsg::Lock { scope, kind: None, .. } => ("lock", serde_json::json!({ "scope": scope })),
-        ClientMsg::Lock { scope, kind: Some(kind), .. } => ("lock", serde_json::json!({ "scope": scope, "kind": kind })),
+        ClientMsg::Lock { scope, kind, slow, .. } => {
+            let mut body = serde_json::json!({ "scope": scope });
+            if let Some(kind) = kind {
+                body["kind"] = serde_json::json!(kind);
+            }
+            if *slow {
+                body["slow"] = serde_json::json!(true);
+            }
+            ("lock", body)
+        }
         ClientMsg::Unlock { scope, token: Some(token), .. } => ("unlock", serde_json::json!({ "scope": scope, "token": token })),
         ClientMsg::Unlock { scope, token: None, .. } => ("unlock", serde_json::json!({ "scope": scope })),
         ClientMsg::Refresh { scope, token, .. } => ("refresh", serde_json::json!({ "scope": scope, "token": token })),

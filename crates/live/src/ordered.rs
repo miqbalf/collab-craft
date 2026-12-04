@@ -154,7 +154,7 @@ impl<P> Ordered<P> {
     /// to the whole room, ours included, so it only matters while a refused request waits.
     pub fn on_lock(&mut self, event: &LockEvent, now_ms: f64) -> Vec<Action> {
         match event {
-            LockEvent::Granted { scope, seq, token } if *scope == self.scope => match self.state {
+            LockEvent::Granted { scope, seq, token, .. } if *scope == self.scope => match self.state {
                 State::Asking | State::Denied { .. } => {
                     self.state = State::Granted { seq: seq.unwrap_or(0), token: *token };
                     Vec::new()
