@@ -323,15 +323,32 @@ async fn a_step_lease_is_not_extended_and_times_out() {
     assert!(b.next_within("op", Duration::from_millis(500)).await.is_none());
 }
 
-/// The long lease, when the request asks for it.
+/// The long lease only when the request says `slow: true`, never chosen by `kind` (one kind
+/// serves slow and quick commands alike): the same kind gets 10 s without the flag, with
+/// `slow: false`, or with a `slow` that is not `true`, and 30 s with it. The grant, the presence
+/// and the bus lease all say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs REVIEW_VALKEY_URL"]
 async fn a_slow_step_gets_the_long_lease() {
     let Some(h) = start().await else { return };
-    let (_room, _svc, mut a, mut b) = trio(&h, "step-slow").await;
-    a.send("lock", json!({ "scope": STEP, "kind": "refs", "slow": true })).await;
-    assert_eq!(a.next("lock_granted").await["lease_ms"], 30_000);
-    assert_eq!(b.next("presence_lock").await["lease_ms"], 30_000);
+    let (room, _svc, mut a, mut b) = trio(&h, "step-slow").await;
+    let asks = [
+        (json!({ "scope": STEP, "kind": "refs" }), 10_000_i64),
+        (json!({ "scope": STEP, "kind": "refs", "slow": true }), 30_000),
+        (json!({ "scope": STEP, "kind": "refs", "slow": false }), 10_000),
+        (json!({ "scope": STEP, "kind": "refs", "slow": "true" }), 10_000),
+        (json!({ "scope": STEP, "kind": "layout", "slow": true }), 30_000),
+    ];
+    for (ask, lease) in asks {
+        a.send("lock", ask.clone()).await;
+        let granted = a.next("lock_granted").await;
+        assert_eq!(granted["lease_ms"], lease, "{ask}");
+        assert_eq!(b.next("presence_lock").await["lease_ms"], lease, "{ask}");
+        let left = h.relay.bus.lock().await.lease_left_ms(&room, STEP).await.expect("held");
+        assert!(left > lease - 2_000 && left <= lease, "{ask}: the bus lease has {left} ms left");
+        a.send("unlock", json!({ "scope": STEP, "token": token_of(&granted) })).await;
+        assert_eq!(b.next("lock_released").await["reason"], "unlocked");
+    }
 }
 
 /// Steps run one after another: a second request is denied while one runs, and granted once
