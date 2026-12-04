@@ -3605,6 +3605,52 @@ mod tests {
         assert!(first.is_ok() && second.is_ok() || b.needs_resync() || b.damaged(), "{first:?} {second:?}");
     }
 
+    /// Review R2-I2: a stuck set looked at again from the right place. An unrelated update
+    /// waits first (client 7's second edit, its first never sent). A's edit U2 was ordered
+    /// alone and U1 and U3 come merged across it (a hole); the merge also needs U0, still to
+    /// come, so the set waits on that. U0 itself waits on P (another writer's text it follows),
+    /// and lands only when P does, applied by the release, not as the incoming update. The set
+    /// must then be looked at from its own members, not from the first waiting update.
+    #[test]
+    fn a_stuck_set_waiting_on_an_outside_need_lands_once_it_does() {
+        let mut p = LiveDoc::seeded(&[block()]).unwrap();
+        p.set_client(5).unwrap();
+        let first = p.insert_text(1, 5, " p", &Map::new()).unwrap();
+        let mut a = LiveDoc::seeded(&[block()]).unwrap();
+        a.set_client(1).unwrap();
+        a.apply(&first).unwrap();
+        let mut u = Vec::new();
+        for i in 0..4 {
+            let at = text_of(&a).chars().count();
+            u.push(a.insert_text(1, at, &format!(" a{i}"), &Map::new()).unwrap());
+        }
+        let (_, x) = edits(7, 2);
+        let gapped = merged(&[&u[1], &u[3]]);
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        for update in [&x[1], &u[2], &gapped, &u[0], &first] {
+            b.apply(update).unwrap();
+        }
+        assert!(!b.needs_resync());
+        assert_eq!(text_of(&b), text_of(&a), "the set stayed stuck after its outside need landed");
+    }
+
+    /// The same, with the outside need arriving as the incoming update while nothing else
+    /// moves, behind an unrelated update that waits.
+    #[test]
+    fn a_stuck_set_behind_an_unrelated_waiting_update_lands() {
+        let (a, u) = edits(1, 4);
+        let (_, x) = edits(7, 2);
+        let gapped = merged(&[&u[1], &u[3]]);
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        for update in [&x[1], &u[2], &gapped, &u[0]] {
+            b.apply(update).unwrap();
+        }
+        assert!(!b.needs_resync());
+        assert_eq!(text_of(&b), text_of(&a));
+    }
+
     /// Review R2-I1, the grouping: by own clock, an edit that only deletes joins a group only
     /// where it was made. Deleting another client's text made after an own edit sent apart (at
     /// 8, past B's end at 4) starts a new chunk, in either order; an offline "delete, then
