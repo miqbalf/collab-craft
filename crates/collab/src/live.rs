@@ -386,8 +386,8 @@ struct Fenced {
     /// answered, and the fence ends then.
     unlocked: bool,
     /// Edits made after [`Live::unlock`] while the fence drains, or from the grant on under the
-    /// step lock (before and after the step: the relay orders the first fenced submit of a
-    /// step grant as its step). Sent free once it ends cleanly; dropped with the run if it is
+    /// step lock (the relay orders the first fenced submit of a step grant as its step): those
+    /// made before the step go into the step's op ([`Live::step_edit`]), those after it wait. Sent free once it ends cleanly; dropped with the run if it is
     /// taken back (they were made on state the room may not have). A step grant that ends with
     /// no step made and nothing of it refused sends them free too: nothing they follow is
     /// missing from the room.
@@ -925,10 +925,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// it returns is merged into **one** update, never chunked, which leaves as one fenced
     /// submit: the relay orders it as the step's one op.
     ///
-    /// Plain edits made under the lock before the step go first, merged among themselves but
-    /// never with the step, so the step's op holds the step and nothing else. The step is one
-    /// run of this replica's clocks (its transactions follow each other), so it never spans a
-    /// hole.
+    /// Plain edits made under the lock before the step (the holder typing during the drain)
+    /// were held back, not sent: the relay takes the grant's first fenced submit as the step.
+    /// They go **into** the step's op, ahead of the step's own updates, so the op is everything
+    /// this replica made since the grant and depends on nothing unsent: a peer applies it whole
+    /// on arrival. They stay their own undo steps (the app counted them when it sent them); only
+    /// what `edit` adds counts as the step's. The step is one run of this replica's clocks, so it
+    /// never spans a hole. A step that makes nothing leaves them held, to go free at the unlock.
     ///
     /// Past the room's [`StepCaps::max_bytes`] (the decoded update), a room that stages
     /// ([`StepCaps::multipart`]) gets it as [`ClientMsg::StagePart`]s and one
@@ -963,6 +966,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
             return Ok(());
         }
         self.edited = true;
+        // The typing held back since the grant goes in the step's op, ahead of it.
+        let mut updates = updates;
+        if let Some(f) = self.fence.as_mut().filter(|f| !f.stepped && !f.held_back.is_empty()) {
+            let mut all = std::mem::take(&mut f.held_back);
+            all.append(&mut updates);
+            updates = all;
+        }
         let step = match updates.as_slice() {
             [one] => one.clone(),
             many => yrs::merge_updates_v1(many.iter().map(Vec::as_slice)).map_err(|e| Error::malformed("client", e.to_string()))?,
@@ -4070,24 +4080,29 @@ mod tests {
         assert_eq!(sent_submits(&hub).len(), 1);
     }
 
-    /// Plain edits made under a step grant before the step are held back (the relay takes the
-    /// grant's first fenced submit as the step): the step is the one fenced submit, and the
-    /// edits go free, in one submit, once the relay has ordered the step and released the lock.
+    /// Plain edits made under a step grant before the step go into the step's one fenced op
+    /// (the relay takes the grant's first fenced submit as the step); edits after the step wait
+    /// for the release and go free.
     #[test]
-    fn plain_edits_under_a_step_grant_wait_for_the_release() {
+    fn drain_edits_go_in_the_step_and_later_ones_wait_for_the_release() {
         let (hub, mut live) = stepping(1 << 20, false);
         live.edit(|d| d.insert_text(1, 5, " a", &Map::new())).unwrap();
         live.edit(|d| d.insert_text(1, 7, " b", &Map::new())).unwrap();
         assert!(sent_submits(&hub).is_empty(), "an edit under the step grant went out before the step");
         live.step_edit(two_part_step).unwrap();
+        live.edit(|d| d.insert_text(1, 11, " c", &Map::new())).unwrap();
         let sent = sent_submits(&hub);
         assert_eq!(sent.len(), 1, "{sent:?}");
         let (local, step, fence) = sent[0].clone();
         assert_eq!(fence.map(|f| f.token), Some(4));
         assert_eq!(updates_of(&step).len(), 1);
+        // The step alone is whole: a peer shows it, drain typing included, with nothing pending.
+        let alone = peer_after(std::slice::from_ref(&step));
+        assert_eq!(text_of(&alone), "> hello a b");
+        assert!(!alone.needs_resync());
         hub.deliver(ordered_op(1, local, step.clone(), Some(4)));
         live.pump();
-        assert_eq!(sent_submits(&hub).len(), 1, "the edits went out before the release");
+        assert_eq!(sent_submits(&hub).len(), 1, "the later edit went out before the release");
         hub.deliver(ServerMsg::LockReleased { doc: "d".to_owned(), scope: STEP_SCOPE.to_owned(), reason: Some(ReleaseReason::Done), seq: Some(1) });
         live.pump();
         // The app gives the lock back on the step answer (craft-live does it at `Ordered`).
@@ -4096,10 +4111,9 @@ mod tests {
         let sent = sent_submits(&hub);
         assert_eq!(sent.len(), 2, "{sent:?}");
         let (_, edits, fence) = sent[1].clone();
-        assert_eq!(fence, None, "the held edits went out fenced");
-        // A peer that applies what the room ordered, in order, ends with the author's document.
+        assert_eq!(fence, None, "the held edit went out fenced");
         let after = peer_after(&[step, edits]);
-        assert_eq!(text_of(&after), "> hello a b");
+        assert_eq!(text_of(&after), "> hello a b c");
         assert_eq!(after.extra("sect").as_deref(), Some("{\"n\":1}"));
     }
 
