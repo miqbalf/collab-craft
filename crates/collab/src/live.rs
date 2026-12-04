@@ -1619,9 +1619,15 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// session has not taken in yet when the resend goes.
     fn resend_fenced(&mut self, stages: bool) {
         let Some(f) = self.fence.as_mut() else { return };
-        let Some((update, kind)) = f.inflight.as_ref().map(|i| (i.update.clone(), i.kind)) else { return };
+        let Some((update, kind, old)) = f.inflight.as_ref().map(|i| (i.update.clone(), i.kind, i.locals.last().copied())) else { return };
         f.retry = false;
         let fence = f.fence();
+        // The new counter is the one awaited from now on (each resend forgets the one before,
+        // so a step sent again on every rejoin leaves one). An order of the old one still counts
+        // ([`InFlight::locals`]).
+        if let Some(old) = old {
+            self.wire.forget(old);
+        }
         if Self::staging_gone(kind, stages) {
             if let Some(f) = self.fence.as_mut() {
                 // Never ordered, and never sent again now: the replica holds what the room does not.
@@ -4240,6 +4246,31 @@ mod tests {
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "{work:?}");
         assert_eq!(staging_msgs(&hub), staged);
         assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+    }
+
+    /// Review L: each resend of a staged step is a new commit with a new counter; the old
+    /// commit's counter stops counting as awaiting confirmation, so repeated rejoins leave one.
+    #[test]
+    fn a_staged_step_sent_again_leaves_one_commit_awaiting_confirmation() {
+        let (hub, mut live) = stepping(16, true);
+        let caps = live.step_caps().cloned();
+        live.step_edit(two_part_step).unwrap();
+        assert_eq!(live.wire.inflight(), 1);
+        for _ in 0..3 {
+            hub.up(false);
+            live.pump();
+            hub.up(true);
+            hub.deliver(joined_with_steps(caps.clone()));
+            live.pump();
+        }
+        let commits = hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Commit { .. })).count();
+        assert_eq!(commits, 4, "the step was not sent again on each rejoin");
+        assert_eq!(live.wire.inflight(), 1, "old commits still count as awaiting confirmation");
+        let (whole, commit) = last_staged(&hub);
+        let params = serde_json::to_value(TextPayload::new(&whole)).unwrap();
+        hub.deliver(ordered_op(1, commit, params, Some(4)));
+        live.pump();
+        assert_eq!(live.wire.inflight(), 0);
     }
 
     fn op_for(seq: u64, local: u64, params: Value) -> ServerMsg {

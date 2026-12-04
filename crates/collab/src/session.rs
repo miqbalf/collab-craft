@@ -277,6 +277,13 @@ impl Session {
         (self.local, ClientMsg::Commit { doc: self.doc.clone(), grant, local: Some(self.local) })
     }
 
+    /// Stop awaiting confirmation of `local`: its submit or commit went again under a new
+    /// counter, which is the one awaited now. An order of the old one that still arrives is
+    /// confirmed all the same ([`Effect::Confirmed`]), so nothing is lost by forgetting it.
+    pub fn forget(&mut self, local: u64) {
+        self.inflight.remove(&local);
+    }
+
     /// Offer a CRDT operation. Always lock-free: `scope` is omitted even if the
     /// caller would have named a region. Use this for [`crate::CRDT_TEXT`] and
     /// other `crdt.*` commands.
