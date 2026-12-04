@@ -1234,7 +1234,7 @@ fn fallback_join(peer: &str, space: u32, seq: u64) -> ServerMsg {
 }
 
 fn submit_refused(local: u64, detail: &str) -> ServerMsg {
-    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: Some(local), code: None, scope: None }
+    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: Some(local), code: None, scope: None, reason: None, retry_ms: None }
 }
 
 fn saved_ack(seq: u64) -> ServerMsg {
@@ -1242,7 +1242,7 @@ fn saved_ack(seq: u64) -> ServerMsg {
 }
 
 fn relay_error(detail: &str) -> ServerMsg {
-    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: None, code: None, scope: None }
+    ServerMsg::Error { doc: "d".to_owned(), detail: detail.to_owned(), local: None, code: None, scope: None, reason: None, retry_ms: None }
 }
 
 /// 1b: a checkpoint needs a ready replica and waits for the join's catch-up, ordered or not,
@@ -1783,10 +1783,20 @@ fn a_refused_connection_is_a_typed_event() {
         local: None,
         code: Some(craft_collab::REFUSED_AUTH.to_owned()),
         scope: None,
+        reason: None,
+        retry_ms: None,
     });
     let work = live.pump();
     assert!(matches!(work.as_slice(), [Work::ConnectionRefused { code, .. }] if code == craft_collab::REFUSED_AUTH), "{work:?}");
-    hub.0.borrow_mut().inbox.push(ServerMsg::Error { doc: String::new(), detail: "busy".to_owned(), local: None, code: None, scope: None });
+    hub.0.borrow_mut().inbox.push(ServerMsg::Error {
+        doc: String::new(),
+        detail: "busy".to_owned(),
+        local: None,
+        code: None,
+        scope: None,
+        reason: None,
+        retry_ms: None,
+    });
     assert!(live.pump().is_empty(), "an ordinary error is not one");
 }
 
@@ -1866,6 +1876,8 @@ fn retry_refused(local: u64) -> ServerMsg {
         local: Some(local),
         code: Some(craft_collab::RETRY.to_owned()),
         scope: None,
+        reason: None,
+        retry_ms: None,
     }
 }
 
@@ -2117,6 +2129,8 @@ fn an_invalid_refusal_is_permanent() {
         local: Some(local),
         code: Some("invalid".to_owned()),
         scope: None,
+        reason: None,
+        retry_ms: None,
     });
     let work = live.pump();
     assert!(work.iter().any(|w| matches!(w, Work::TextIncomplete { .. })), "{work:?}");

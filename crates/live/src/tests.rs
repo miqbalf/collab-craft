@@ -2090,3 +2090,101 @@ fn the_reconnecting_line_says_edits_are_kept() {
     assert_eq!(line, crate::RECONNECTING);
     assert!(!line.contains("paused") && line.contains("kept"), "{line}");
 }
+
+/// A request the relay refuses outright (a step the room cannot take) leaves `Asking` at once
+/// with the code, instead of waiting out `GIVE_UP_MS`; a refusal for another scope, or one
+/// that comes after the grant, changes nothing.
+#[test]
+fn a_request_refused_outright_ends_at_once_with_its_code() {
+    let failed = |scope: &str| LockEvent::Failed { scope: scope.into(), code: Some(craft_collab::STEP_UNAVAILABLE.into()), detail: "no".into() };
+    let mut q = Ordered::<&str>::new(SCOPE);
+    q.request("insert", 0.0).unwrap();
+    assert!(q.on_lock(&failed("other"), 1.0).is_empty());
+    assert_eq!(q.poll(0, 2.0), Polled::Nothing);
+    assert!(q.on_lock(&failed(SCOPE), 3.0).is_empty());
+    assert_eq!(q.poll(0, 4.0), Polled::Refused { item: "insert", code: Some(craft_collab::STEP_UNAVAILABLE.into()) });
+    assert_eq!(q.poll(0, 5.0), Polled::Nothing);
+    // Idle again: the next request goes out.
+    assert_eq!(q.request("next", 6.0), Ok(vec![Action::SendLock]));
+    q.on_lock(&granted(1), 7.0);
+    q.on_lock(&failed(SCOPE), 8.0);
+    assert_eq!(q.poll(1, 9.0), Polled::Run("next"), "a late refusal undid the grant");
+}
+
+/// The step events reach the app through `take_lock_events` in the order the relay sent them:
+/// somebody's step, the room's terms, a refused request, the step's op, its release.
+#[test]
+fn step_events_reach_the_app_in_wire_order() {
+    let relay = MemRelay::new();
+    let mut a = Window::join(&relay, "alice", Access::Edit);
+    settle(&mut [&mut a]);
+    a.le.take_lock_events();
+    let step = craft_collab::STEP_SCOPE;
+    let off = craft_collab::StepCaps { available: false, reason: Some(craft_collab::REASON_OLD_PEER.into()), ..craft_collab::StepCaps::default() };
+    let seq = relay.seq() + 1;
+    for msg in [
+        ServerMsg::PresenceLock {
+            doc: ROOM.into(),
+            scope: step.into(),
+            holder: "bob~1".into(),
+            kind: Some("layout".into()),
+            token: Some(9),
+            lease_ms: Some(10_000),
+        },
+        ServerMsg::RoomCaps { doc: ROOM.into(), step: Some(off.clone()) },
+        ServerMsg::Error {
+            doc: ROOM.into(),
+            detail: "steps are not available".into(),
+            local: None,
+            code: Some(craft_collab::STEP_UNAVAILABLE.into()),
+            scope: Some(step.into()),
+            reason: Some(craft_collab::REASON_OLD_PEER.into()),
+            retry_ms: None,
+        },
+        ServerMsg::Op {
+            doc: ROOM.into(),
+            seq,
+            origin: "bob~1".into(),
+            local: None,
+            command: "noop".into(),
+            params: json!({}),
+            scope: None,
+            step: Some(9),
+        },
+        ServerMsg::LockReleased { doc: ROOM.into(), scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq) },
+    ] {
+        relay.inject(a.le.hub(), msg);
+    }
+    a.pump();
+    let events = a.le.take_lock_events();
+    assert_eq!(
+        events,
+        vec![
+            LockEvent::HeldByOther {
+                scope: step.into(),
+                holder: "bob~1".into(),
+                kind: Some("layout".into()),
+                token: Some(9),
+                lease_ms: Some(10_000)
+            },
+            LockEvent::RoomCaps { step: Some(off) },
+            LockEvent::Failed { scope: step.into(), code: Some(craft_collab::STEP_UNAVAILABLE.into()), detail: "steps are not available".into() },
+            LockEvent::StepOrdered { token: 9, seq },
+            LockEvent::Released { scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq) },
+        ]
+    );
+    // Told once: the same terms again say nothing.
+    relay.inject(
+        a.le.hub(),
+        ServerMsg::RoomCaps {
+            doc: ROOM.into(),
+            step: Some(craft_collab::StepCaps {
+                available: false,
+                reason: Some(craft_collab::REASON_OLD_PEER.into()),
+                ..craft_collab::StepCaps::default()
+            }),
+        },
+    );
+    a.pump();
+    assert!(a.le.take_lock_events().is_empty());
+}

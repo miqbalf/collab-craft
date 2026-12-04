@@ -185,7 +185,15 @@ impl MemRelay {
     /// ticket), with `detail` in its words. The link stays up until [`MemRelay::drop_link`].
     pub fn refuse(&self, hub: &MemHub, code: &str, detail: &str) {
         if let Some(c) = self.0.borrow_mut().conns.get_mut(hub.at) {
-            c.inbox.push_back(ServerMsg::Error { doc: ROOM.into(), detail: detail.into(), local: None, code: Some(code.into()), scope: None });
+            c.inbox.push_back(ServerMsg::Error {
+                doc: ROOM.into(),
+                detail: detail.into(),
+                local: None,
+                code: Some(code.into()),
+                scope: None,
+                reason: None,
+                retry_ms: None,
+            });
         }
     }
 
@@ -382,6 +390,8 @@ impl Relay {
                         local: Some(local),
                         code: None,
                         scope: None,
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }
@@ -393,6 +403,8 @@ impl Relay {
                         local: Some(local),
                         code: Some(craft_collab::RETRY.into()),
                         scope: None,
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }
@@ -406,6 +418,8 @@ impl Relay {
                             local: Some(local),
                             code: Some(craft_collab::FENCED.into()),
                             scope: None,
+                            reason: None,
+                            retry_ms: None,
                         });
                     }
                     return;
@@ -431,6 +445,8 @@ impl Relay {
                         local: None,
                         code: None,
                         scope: None,
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }

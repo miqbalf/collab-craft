@@ -188,6 +188,8 @@ fn a_refused_new_link_is_dropped_and_the_current_one_kept() {
         local: None,
         code: Some(crate::REFUSED_AUTH.into()),
         scope: None,
+        reason: None,
+        retry_ms: None,
     }]);
     assert!(h.poll().is_empty(), "the refusal is not the current link's");
     assert!(second.0.borrow().closed && !h.switching());
@@ -220,6 +222,8 @@ fn the_new_links_errors_are_not_delivered() {
             local: None,
             code: Some(crate::RETRY.into()),
             scope: None,
+            reason: None,
+            retry_ms: None,
         }]);
         assert!(h.poll().is_empty());
     }

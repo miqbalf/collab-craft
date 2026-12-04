@@ -413,10 +413,21 @@ impl Session {
             // A refused lock request, named by its scope: the caller explains it.
             ServerMsg::Error { detail, local: None, code, scope: Some(scope), .. } => vec![Effect::LockFailed { scope, code, detail }],
 
+            // A step code without a scope still refuses a step, never the connection, and the
+            // app has its own text for it: no notice in the relay's words.
+            ServerMsg::Error { detail, local: None, code: Some(code), .. } if crate::proto::is_step_refusal(&code) => {
+                vec![Effect::LockFailed { scope: crate::proto::STEP_SCOPE.to_owned(), code: Some(code), detail }]
+            }
+
             ServerMsg::Error { detail, local, code, .. } => match local {
                 // A transient failure is not news for the user: the edit is sent again.
-                // Nor is a fenced refusal: the caller says what it means for the run.
-                Some(local) if code.as_deref() == Some(crate::proto::RETRY) || code.as_deref() == Some(crate::proto::FENCED) => {
+                // Nor is a fenced refusal: the caller says what it means for the run. Nor is a
+                // step refusal, which the app explains in its own words.
+                Some(local)
+                    if code.as_deref() == Some(crate::proto::RETRY)
+                        || code.as_deref() == Some(crate::proto::FENCED)
+                        || code.as_deref().is_some_and(crate::proto::is_step_refusal) =>
+                {
                     self.inflight.remove(&local);
                     vec![Effect::SubmitRefused { local, detail, code }]
                 }

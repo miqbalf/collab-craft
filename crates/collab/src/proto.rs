@@ -58,6 +58,17 @@ pub const REFUSED_FULL: &str = "full";
 /// file live), or the name was malformed. Reconnecting with the same build cannot help.
 pub const REFUSED_SCHEMA: &str = "schema";
 
+/// The longest replica schema name a relay takes, in bytes.
+pub const MAX_SCHEMA_BYTES: usize = 64;
+
+/// Whether `schema` is a replica schema name a relay takes in a handshake (`"wordcraft/1_x1"`):
+/// 1 to [`MAX_SCHEMA_BYTES`] ASCII letters, digits, `.`, `-`, `_` and `/`. The relay's own check
+/// (`check_schema` in the relay) is the same rule.
+#[must_use]
+pub fn is_schema_name(schema: &str) -> bool {
+    !schema.is_empty() && schema.len() <= MAX_SCHEMA_BYTES && schema.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+}
+
 /// [`ServerMsg::Error`] `code`: a transient relay failure (its bus did not answer). Nothing was
 /// ordered or decided, so the same thing may be sent again after a backoff. On a submit
 /// ([`ServerMsg::Error::local`] set) [`crate::Live`] keeps the edit and resends it; on a
@@ -93,18 +104,81 @@ pub const PART_SCOPE_PREFIX: &str = "part/";
 /// (`caps: ["step"]`). The relay offers steps only in a room that has such a saver.
 pub const CAP_STEP: &str = "step";
 
-/// [`ServerMsg::Error`] `code` on a refused step request: the room cannot take steps now (no
-/// step-capable saver, an editor on an older build, steps switched off). Carries the request's
-/// `scope`. Asking again helps only once [`ServerMsg::RoomCaps`] says steps are available.
+/// The handshake capability an editor names when it takes part in steps (`caps: ["steps"]`): it
+/// pauses for another editor's step, reads every step code below, and listens for `room_caps`.
+///
+/// **Rule for the relay (R2).** A client from before steps reads any error that carries a code
+/// other than [`RETRY`] and no `local` as a refused connection, and stops reconnecting; it also
+/// never pauses for a step. So the relay:
+///
+/// * sends a step code ([`is_step_refusal`]) and [`ServerMsg::RoomCaps`] only to a connection
+///   that named this capability ([`names_steps`]); to any other it sends neither (see
+///   [`step_error_for`]);
+/// * reads an editor in the room that did not name it as an older editor: steps are unavailable
+///   there, with [`StepCaps::reason`] [`REASON_OLD_PEER`].
+pub const CAP_STEPS: &str = "steps";
+
+/// Whether a handshake's `caps` name [`CAP_STEPS`].
+#[must_use]
+pub fn names_steps(caps: &[String]) -> bool {
+    caps.iter().any(|c| c == CAP_STEPS)
+}
+
+/// [`ServerMsg::Error`] `code` on a refused step request: the room cannot take steps now. Carries
+/// the request's `scope` and, when the relay knows it, why in `reason` (the
+/// [`StepCaps::reason`] codes). Asking again helps only once [`ServerMsg::RoomCaps`] says steps
+/// are available.
 pub const STEP_UNAVAILABLE: &str = "step_unavailable";
 
-/// [`ServerMsg::Error`] `code` on a refused step request: this user, or the room, made too many
-/// steps lately. Carries the request's `scope`. A later request may pass.
+/// [`ServerMsg::Error`] `code` from the guard against a broken client looping (step design
+/// section 12: more than about 10 steps a second for 10 s). Not a limit a person can reach by
+/// working: section 12 removed the per-user and per-room step limits. Carries the request's
+/// `scope`, and in `retry_ms` how long the relay pauses this client. The request is not
+/// resent; the app may ask again for a new step after that pause.
 pub const STEP_RATE: &str = "step_rate";
 
 /// [`ServerMsg::Error`] `code` on a refused step submit: the op is larger than a step may be
-/// ([`StepCaps::max_bytes`]). Nothing was ordered.
+/// ([`StepCaps::max_bytes`]). Nothing was ordered. A larger step goes in parts
+/// ([`ClientMsg::StagePart`]) where the room offers them ([`StepCaps::multipart`]).
 pub const STEP_TOO_LARGE: &str = "step_too_large";
+
+/// [`ServerMsg::Error`] `code` on a refused step request: this editor's ticket has no step right
+/// (step design 5.1). Carries the request's `scope`.
+pub const NO_RIGHT: &str = "no_right";
+
+/// [`ServerMsg::Error`] `code` on a refused step request: this member may only read the document.
+/// Carries the request's `scope`.
+pub const READ_ONLY: &str = "read_only";
+
+/// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::Commit`]: a part of `1..=of` never
+/// arrived. Nothing was ordered and the staged parts are dropped.
+pub const STAGE_INCOMPLETE: &str = "stage_incomplete";
+
+/// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`]: `n` is not the next part,
+/// is past `of`, or `of` changed between parts. The staged parts are dropped.
+pub const STAGE_ORDER: &str = "stage_order";
+
+/// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`]: one part, or the parts
+/// together, are larger than the room takes. The staged parts are dropped.
+pub const STAGE_TOO_LARGE: &str = "stage_too_large";
+
+/// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`] or [`ClientMsg::Commit`]:
+/// the grant named is not this peer's current step grant (released, timed out, or another). The
+/// staged parts are dropped, as they are whenever a grant ends uncommitted.
+pub const STAGE_GRANT_ENDED: &str = "stage_grant_ended";
+
+/// [`StepCaps::reason`]: an editor on a build without steps is in the room (it named no
+/// [`CAP_STEPS`]), and would not pause.
+pub const REASON_OLD_PEER: &str = "old_peer";
+
+/// [`StepCaps::reason`]: no step-capable document service ([`CAP_STEP`]) is in the room.
+pub const REASON_NO_SAVER: &str = "no_saver";
+
+/// [`StepCaps::reason`]: steps are switched off (the `exclusive_steps` kill switch).
+pub const REASON_OFF: &str = "off";
+
+/// [`StepCaps::reason`]: this editor has no step right ([`NO_RIGHT`]).
+pub const REASON_NO_RIGHT: &str = "no_right";
 
 /// The ephemeral kind a paused editor sends once all its own edits are ordered:
 /// [`StepReady`] as the payload.
@@ -138,9 +212,35 @@ pub struct StepCaps {
     /// How long a step's lock lasts, in milliseconds. It is not extended.
     #[serde(default)]
     pub lease_ms: u64,
-    /// The largest step op the relay orders, in wire bytes.
+    /// The largest step op the relay orders, in wire bytes; with [`multipart`](Self::multipart),
+    /// also the largest single [`ClientMsg::StagePart`].
     #[serde(default)]
     pub max_bytes: u64,
+    /// Why steps are not available, as a code the app maps to its own text:
+    /// [`REASON_OLD_PEER`], [`REASON_NO_SAVER`], [`REASON_OFF`], [`REASON_NO_RIGHT`], or a later
+    /// relay's code the app shows as a general "not available". Absent when available, and
+    /// from a relay that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub reason: Option<String>,
+    /// The relay stages a step in parts ([`ClientMsg::StagePart`], [`ClientMsg::Commit`],
+    /// step design section 13). A client sends parts only when this is true: a relay without
+    /// staging has no handler for those events and would drop them unanswered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient_flag")]
+    pub multipart: bool,
+}
+
+/// A large value kept out of the document: the app puts this (as JSON) in an `"extras"` value
+/// or a block attribute, and the bytes go to the blob store first (step design section 13). A
+/// reader fetches the blob and checks `sha256` before using it; a saver never checkpoints while
+/// a reference it holds is unresolved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// The blob's SHA-256, lowercase hex: its name in the store and its check.
+    pub sha256: String,
+    /// Its length in bytes.
+    pub len: u64,
+    /// Its media type (`image/png`).
+    pub mime: String,
 }
 
 /// Why the relay released a lock: [`ServerMsg::LockReleased::reason`].
@@ -165,16 +265,43 @@ pub enum ReleaseReason {
 
 /// The payload of a [`STEP_READY_KIND`] ephemeral: a paused editor has every edit of its own
 /// ordered, up to `seq`, for the step under `token`.
+///
+/// A holder counts one only for its own step's token ([`StepReady::for_step`]): ephemerals are
+/// latest-wins per peer and a relay replays them to a joiner, so a stale one can arrive. **Rule
+/// for the relay (R2):** do not retain `step_ready` for replay; a joiner never needs an earlier
+/// step's readiness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReady {
     pub token: u64,
     pub seq: u64,
 }
 
+impl StepReady {
+    /// The payload, when it is a readiness for the step under `token`; `None` for another
+    /// step's (stale) or a payload of another shape.
+    #[must_use]
+    pub fn for_step(payload: &Value, token: u64) -> Option<StepReady> {
+        serde_json::from_value::<StepReady>(payload.clone()).ok().filter(|r| r.token == token)
+    }
+}
+
 /// The payload of a [`STANDBY_KIND`] ephemeral: `on` while this editor's window is hidden.
+/// `token` names the step it answers when it was sent during one; then it counts only for that
+/// step ([`Standby::for_step`]). Sent without, it holds until the editor sends another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Standby {
     pub on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub token: Option<u64>,
+}
+
+impl Standby {
+    /// Whether the editor is on standby for the step under `token`: `None` when the payload
+    /// names another step (stale) or is not a standby.
+    #[must_use]
+    pub fn for_step(payload: &Value, token: u64) -> Option<bool> {
+        serde_json::from_value::<Standby>(payload.clone()).ok().filter(|s| s.token.is_none_or(|t| t == token)).map(|s| s.on)
+    }
 }
 
 /// Read an optional field leniently: a value of the wrong shape reads as absent instead of
@@ -187,6 +314,14 @@ where
 {
     let v = Value::deserialize(d)?;
     Ok(serde_json::from_value(v).ok())
+}
+
+/// [`lenient`] for a flag: anything but `true` reads as false.
+fn lenient_flag<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Value::deserialize(d)? == Value::Bool(true))
 }
 
 /// Who is in a document.
@@ -328,6 +463,31 @@ pub enum ClientMsg {
     /// a second time, and a character typed once appears twice. The client sends
     /// this after a save succeeds, with the sequence it had applied.
     Saved { doc: DocId, seq: u64 },
+    /// Part `n` of `of` of a step too large for one op (step design section 13), sent while this
+    /// peer holds [`STEP_SCOPE`] under `grant`. **`grant` is the fencing token** of that grant
+    /// ([`ServerMsg::LockGranted::token`], the [`Fence::token`] a one-op step carries).
+    ///
+    /// `bytes` is base64 of the `n`-th slice of the step's yrs update (v1); the slices in order
+    /// make the whole update. The relay keeps the parts aside: no peer and no saver sees one.
+    /// Nothing answers a part that is taken; a refused one is answered with an error carrying a
+    /// staging code ([`STAGE_ORDER`], [`STAGE_TOO_LARGE`], [`STAGE_GRANT_ENDED`]). Parts left
+    /// when the grant ends without a [`Commit`](ClientMsg::Commit) are dropped.
+    ///
+    /// Send only when the room offers it ([`StepCaps::multipart`]).
+    StagePart { doc: DocId, grant: u64, n: u32, of: u32, bytes: String },
+    /// Order the staged parts under `grant` (the fencing token) as the step's one op: a
+    /// [`CRDT_TEXT`] op carrying [`ServerMsg::Op::step`] `= grant`, after which the relay
+    /// releases the step as for a one-op step. `local` is echoed in that op, as a submit's is,
+    /// so the sender confirms it rather than applies it twice. Refused with
+    /// [`STAGE_INCOMPLETE`] or [`STAGE_GRANT_ENDED`], nothing ordered.
+    ///
+    /// Send only when the room offers it ([`StepCaps::multipart`]).
+    Commit {
+        doc: DocId,
+        grant: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local: Option<u64>,
+    },
 }
 
 /// Relay to client.
@@ -533,6 +693,13 @@ pub enum ServerMsg {
         /// errors that are not about a lock request.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
         scope: Option<Scope>,
+        /// With [`STEP_UNAVAILABLE`]: why, as a [`StepCaps::reason`] code. Absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        reason: Option<String>,
+        /// With [`STEP_RATE`]: how long, in milliseconds, the relay pauses this client before it
+        /// takes another step request. Absent otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        retry_ms: Option<u64>,
     },
     /// The relay took a [`ClientMsg::Saved`] through `seq`: the join baseline is `seq` now,
     /// so the file this save reflects may be written.
@@ -567,9 +734,11 @@ impl ServerMsg {
 
     /// The code of a refusal of the connection itself, when this is one. [`RETRY`] never is:
     /// the hub reconnects past it as after any drop. Nor is a refusal of one request: one that
-    /// names the refused lock's `scope`, or carries a step code ([`STEP_UNAVAILABLE`],
-    /// [`STEP_RATE`], [`STEP_TOO_LARGE`]), which a relay sends only to a client that asked for
-    /// a step.
+    /// names the refused lock's `scope`, or carries a step code ([`is_step_refusal`]).
+    ///
+    /// A client from before steps does not know either exception, and reads such an error as a
+    /// refused connection. That is safe only because a relay sends step codes to no connection
+    /// that did not name [`CAP_STEPS`] (see there).
     pub fn refuses_connection(&self) -> Option<&str> {
         match self {
             ServerMsg::Error { code: Some(code), local: None, scope: None, .. } if code != RETRY && !is_step_refusal(code) => Some(code),
@@ -577,8 +746,7 @@ impl ServerMsg {
         }
     }
 
-    /// The step refusal code of an error, when it is one: [`STEP_UNAVAILABLE`], [`STEP_RATE`]
-    /// or [`STEP_TOO_LARGE`].
+    /// The step refusal code of an error, when it is one ([`is_step_refusal`]).
     pub fn step_refusal(&self) -> Option<&str> {
         match self {
             ServerMsg::Error { code: Some(code), .. } if is_step_refusal(code) => Some(code),
@@ -592,8 +760,55 @@ impl ServerMsg {
     }
 }
 
-/// Whether `code` refuses a step request or a step submit, never the connection.
+/// Whether `code` refuses a step request, a step submit or a staged step, never the connection.
+///
+/// Every one of these is final for the request it answers: the client never resends it, and the
+/// library raises no notice of its own for it (the relay's `detail` is English and for logs); the
+/// app shows its own text for the code. [`STEP_RATE`] included: a new step may be asked for after
+/// its `retry_ms`, the refused one is not sent again.
 #[must_use]
 pub fn is_step_refusal(code: &str) -> bool {
-    matches!(code, STEP_UNAVAILABLE | STEP_RATE | STEP_TOO_LARGE)
+    matches!(
+        code,
+        STEP_UNAVAILABLE | STEP_RATE | STEP_TOO_LARGE | NO_RIGHT | READ_ONLY | STAGE_INCOMPLETE | STAGE_ORDER | STAGE_TOO_LARGE | STAGE_GRANT_ENDED
+    )
+}
+
+/// The error a relay sends `peer_caps` (the capabilities its handshake named) for a refused
+/// step request, step submit or staged step: the step `code` with `scope`, `reason` and
+/// `retry_ms`, to a connection that named [`CAP_STEPS`]; `None` to any other, which never asked
+/// for a step and would read the code as a refused connection (see [`CAP_STEPS`]). For R2.
+#[must_use]
+pub fn step_error_for(peer_caps: &[String], refusal: StepError) -> Option<ServerMsg> {
+    names_steps(peer_caps).then_some(ServerMsg::Error {
+        doc: refusal.doc,
+        detail: refusal.detail,
+        local: refusal.local,
+        code: Some(refusal.code),
+        scope: refusal.scope,
+        reason: refusal.reason,
+        retry_ms: refusal.retry_ms,
+    })
+}
+
+/// A step refusal, before [`step_error_for`] decides whether a peer may receive it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepError {
+    pub doc: DocId,
+    /// For logs; the app shows its own text for `code`.
+    pub detail: String,
+    /// One of the codes [`is_step_refusal`] accepts.
+    pub code: String,
+    pub local: Option<u64>,
+    pub scope: Option<Scope>,
+    pub reason: Option<String>,
+    pub retry_ms: Option<u64>,
+}
+
+/// The [`ServerMsg::RoomCaps`] a relay sends `peer_caps`: `Some` only to a connection that named
+/// [`CAP_STEPS`]. An older client never listens for the event, so this keeps the rule in one
+/// place rather than saving bytes. For R2.
+#[must_use]
+pub fn room_caps_for(peer_caps: &[String], doc: &str, step: Option<StepCaps>) -> Option<ServerMsg> {
+    names_steps(peer_caps).then_some(ServerMsg::RoomCaps { doc: doc.to_owned(), step })
 }

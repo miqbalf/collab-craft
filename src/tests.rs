@@ -2684,4 +2684,42 @@ mod step_fields_compat {
         let msg: ScopeMsg = serde_json::from_value(body).expect("a lock request");
         assert_eq!(msg.scope, "doc/step");
     }
+
+    /// A step-aware editor names `steps` beside the saver's `step`; the relay reads both.
+    #[test]
+    fn a_handshake_naming_the_steps_capability_is_read_as_before() {
+        let mut auth = json!({"token": "t", "proto": PROTO, "schema": "wordcraft/2_x1"});
+        craft_collab::add_caps(&mut auth, &[craft_collab::CAP_STEPS.to_owned()]);
+        assert_eq!(auth["caps"], json!(["steps"]));
+        let h: Handshake = serde_json::from_value(auth).expect("a handshake");
+        assert!(check_proto(&h).is_ok() && check_schema(&h).is_ok());
+    }
+
+    /// WordCraft's two schema generations never share a room, whichever came first, and a build
+    /// variant (`_x1`, `_x2`) is a different schema too. (A join naming no schema still enters a
+    /// pinned room: refusing it in `wordcraft/2` rooms is R2's.)
+    #[test]
+    fn wordcraft_1_and_2_refuse_each_other() {
+        use crate::room::{Refusal, Room};
+        for (first, other) in [("wordcraft/2_x1", "wordcraft/1_x1"), ("wordcraft/1_x1", "wordcraft/2_x1"), ("wordcraft/2_x1", "wordcraft/2_x2")] {
+            let mut r = Room::default();
+            r.pin_schema(Some(first));
+            assert!(matches!(r.check_schema(Some(other)), Err(Refusal::Schema { .. })), "{other} entered a {first} room");
+            assert!(r.check_schema(Some(first)).is_ok());
+        }
+    }
+
+    /// The client's schema rule (`craft_collab::is_schema_name`, used by the worker before it
+    /// connects) is the relay's.
+    #[test]
+    fn the_client_schema_rule_is_the_relays() {
+        let long = "x".repeat(craft_collab::MAX_SCHEMA_BYTES + 1);
+        let edge = "x".repeat(craft_collab::MAX_SCHEMA_BYTES);
+        for name in ["wordcraft/2_x1", "gridcraft/1", "a.b-c", "", "grid craft/1", "gridcraft/1\n", long.as_str(), edge.as_str(), "gr\u{e4}d/1"] {
+            let relay =
+                check_schema(&serde_json::from_value::<Handshake>(json!({"token": "t", "proto": PROTO, "schema": name})).expect("a handshake"))
+                    .is_ok();
+            assert_eq!(craft_collab::is_schema_name(name), relay, "{name:?}");
+        }
+    }
 }

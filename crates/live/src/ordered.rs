@@ -48,6 +48,14 @@ pub enum Polled<P> {
     LockLost {
         scope: String,
     },
+    /// The relay refused the request outright ([`LockEvent::Failed`]: a step the room cannot
+    /// take now, no step right). Nobody holds the scope and asking again does not help, so the
+    /// queue is idle again at once rather than after [`GIVE_UP_MS`]. `code` is the relay's code
+    /// (see `craft_collab::is_step_refusal`), for the app's own text.
+    Refused {
+        item: P,
+        code: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -66,6 +74,8 @@ enum State {
     /// dead fence (until then every edit is held back and taken back). `lost` is whether the
     /// run lost its lock, `told` whether [`Polled::LockLost`] went out; `token` the grant's.
     Running { held: bool, lost: bool, told: bool, token: Option<u64> },
+    /// The request was refused outright: [`Polled::Refused`] on the next poll.
+    Refused { code: Option<String> },
 }
 
 /// One ordered edit at a time under one relay scope.
@@ -118,7 +128,7 @@ impl<P> Ordered<P> {
                 // A grant nobody waits for any more (we gave up while the request was out):
                 // give it straight back, or the room stays locked.
                 State::Idle => vec![Action::SendUnlock],
-                State::Granted { .. } | State::Running { .. } => Vec::new(),
+                State::Granted { .. } | State::Running { .. } | State::Refused { .. } => Vec::new(),
             },
             LockEvent::Denied { scope, holder } if *scope == self.scope => {
                 if matches!(self.state, State::Asking) && std::mem::take(&mut self.released_early) {
@@ -154,6 +164,13 @@ impl<P> Ordered<P> {
                 }
                 _ => Vec::new(),
             },
+            // Refused outright: nothing to wait for. Only a request still waiting hears it.
+            LockEvent::Failed { scope, code, .. } if *scope == self.scope => {
+                if matches!(self.state, State::Asking | State::Denied { .. }) {
+                    self.state = State::Refused { code: code.clone() };
+                }
+                Vec::new()
+            }
             LockEvent::Released { scope, .. } if *scope == self.scope => {
                 match self.state {
                     State::Denied { .. } => {
@@ -191,6 +208,14 @@ impl<P> Ordered<P> {
             State::Running { held, lost: true, told: false, token } => {
                 self.state = State::Running { held: *held, lost: true, told: true, token: *token };
                 Polled::LockLost { scope: self.scope.clone() }
+            }
+            State::Refused { code } => {
+                let code = code.clone();
+                self.state = State::Idle;
+                match self.item.take() {
+                    Some(item) => Polled::Refused { item, code },
+                    None => Polled::Nothing,
+                }
             }
             State::Asking | State::Denied { .. } if now_ms - self.since > GIVE_UP_MS => {
                 let holder = match &self.state {
@@ -267,7 +292,8 @@ impl<P> Ordered<P> {
     /// going without the lock, and [`poll`](Self::poll) reports [`Polled::LockLost`] once.
     pub fn rejoined(&mut self, now_ms: f64) -> Vec<Action> {
         match self.state {
-            State::Idle | State::Running { token: Some(_), .. } => Vec::new(),
+            // A refusal is told on the next poll, whatever the link does.
+            State::Idle | State::Running { token: Some(_), .. } | State::Refused { .. } => Vec::new(),
             State::Running { told, token: None, .. } => {
                 self.state = State::Running { held: false, lost: true, told, token: None };
                 Vec::new()

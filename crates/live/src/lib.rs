@@ -336,6 +336,9 @@ struct Seen {
     /// are `Live`'s own word (it announces a grant when its fence starts) and join this list as
     /// `Live` reports them.
     lock_events: Vec<LockEvent>,
+    /// The step terms the relay gave last (a join's, then each `room_caps`): a change joins
+    /// [`Seen::lock_events`] as [`LockEvent::RoomCaps`], in order with the lock answers.
+    step_caps: Option<craft_collab::StepCaps>,
     /// Fenced grants a join dropped from [`Seen::lock_events`] before the app took them: their
     /// fences are given back, since the app, never told, would not.
     dropped_grants: Vec<(String, u64)>,
@@ -369,12 +372,24 @@ impl Seen {
         }
     }
 
+    /// The room's step terms as a join or `room_caps` gave them: told when they changed.
+    fn room_caps(&mut self, step: Option<craft_collab::StepCaps>) {
+        if step != self.step_caps {
+            self.step_caps.clone_from(&step);
+            self.lock_events.push(LockEvent::RoomCaps { step });
+        }
+    }
+
     fn saw(&mut self, m: &ServerMsg) {
         // A submit refused for now is sent again under a new counter (`Live` keeps the update
         // and counts it once), so its old counter leaves `pending` here: kept, it would make a
         // later rejoin with nothing to resend read as owing a resend for good.
+        // A step refusal of a submit is final, never resent: the run under the step is taken
+        // back (`Live` handles it like a fenced refusal), so it leaves `pending` too.
         if let ServerMsg::Error { local: Some(local), detail, code, .. } = m
-            && (code.as_deref() == Some(craft_collab::RETRY) || !craft_collab::refusal_is_permanent(detail))
+            && (code.as_deref() == Some(craft_collab::RETRY)
+                || code.as_deref().is_some_and(craft_collab::is_step_refusal)
+                || !craft_collab::refusal_is_permanent(detail))
         {
             self.pending.remove(local);
         }
@@ -391,6 +406,26 @@ impl Seen {
                 self.lock_events.push(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None });
             }
             ServerMsg::LockDenied { scope, holder, .. } => self.lock_events.push(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
+            // A request refused outright (a step the room cannot take now), named by its scope.
+            ServerMsg::Error { local: None, scope: Some(scope), code, detail, .. } => {
+                self.lock_events.push(LockEvent::Failed { scope: scope.clone(), code: code.clone(), detail: detail.clone() });
+            }
+            // A step code without a scope, or on the step's own submit: still the step's.
+            ServerMsg::Error { code: Some(code), detail, .. } if craft_collab::is_step_refusal(code) => {
+                self.lock_events.push(LockEvent::Failed {
+                    scope: craft_collab::STEP_SCOPE.to_owned(),
+                    code: Some(code.clone()),
+                    detail: detail.clone(),
+                });
+            }
+            // A step's op, in order with the release that follows it.
+            ServerMsg::Op { seq, step: Some(token), .. } => {
+                if self.replay_until.is_some_and(|until| *seq >= until) {
+                    self.replay_until = None;
+                }
+                self.lock_events.push(LockEvent::StepOrdered { token: *token, seq: *seq });
+            }
+            ServerMsg::RoomCaps { step, .. } => self.room_caps(step.clone()),
             ServerMsg::LockReleased { scope, reason, seq, .. } => {
                 self.lock_events.push(LockEvent::Released { scope: scope.clone(), reason: *reason, seq: *seq });
             }
@@ -404,14 +439,15 @@ impl Seen {
                     lease_ms: *lease_ms,
                 });
             }
-            ServerMsg::Joined { peer, seq, space, replay_until, fallback, .. } => {
+            ServerMsg::Joined { peer, seq, space, replay_until, fallback, step, .. } => {
                 // The relay released this peer's locks with the old link and told nobody here:
                 // every lock answer heard before this join is stale. A lost grant is not an
                 // answer of the link (the run it ended was taken back), so it stays. A fenced
                 // grant never taken leaves a fence nobody would end: noted, to give it back.
                 let dropped = &mut self.dropped_grants;
                 self.lock_events.retain(|e| match e {
-                    LockEvent::Lost { .. } => true,
+                    // Not answers of the old link: a lost grant, and the room's step terms.
+                    LockEvent::Lost { .. } | LockEvent::RoomCaps { .. } => true,
                     LockEvent::Granted { scope, token: Some(token), .. } => {
                         dropped.push((scope.clone(), *token));
                         false
@@ -427,6 +463,7 @@ impl Seen {
                 }
                 self.me = Some(peer.clone());
                 self.joins += 1;
+                self.room_caps(step.clone());
                 self.space = Some(*space);
                 // An older relay does not mark its replay; there nothing can be waited for.
                 self.replay_until = replay_until.filter(|until| until > seq);
@@ -1048,7 +1085,9 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             // `Live` announces it when its fence starts, after an older fence of the scope has
             // settled, and leaves out one that a rejoin in the same poll made stale.
             Work::Lock(event @ (LockEvent::Lost { .. } | LockEvent::Granted { token: Some(_), .. })) => lock(&self.seen).lock_events.push(event),
-            // Other lock answers are read off the wire in `Seen`, in order with the joins.
+            // Other lock answers are read off the wire in `Seen`, in order with the joins: a
+            // refusal (`Failed`, also a step refusal of the step's own submit) and a step's op
+            // (`StepOrdered`) included, so `Live`'s copies of them are not taken twice.
             Work::Lock(_) => {}
             // Local edits only this replica holds are about to be dropped: the app saves them.
             Work::Unmerged { state, edits } => {
@@ -1063,7 +1102,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 log::warn!("live: the room lost its history");
                 self.history_lost = true;
             }
-            // Whether the room takes steps: read through `Live::step_caps` when needed.
+            // Read off the wire in `Seen` as `LockEvent::RoomCaps`, in order with the lock answers.
             Work::RoomCaps { .. } => {}
             // The relay refused the ticket or the protocol and closed the link, and the hub has
             // stopped reconnecting until the host gives it a new ticket (`Hub::set_token`

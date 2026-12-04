@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::hub::Hub;
-use crate::proto::{CRDT_TEXT, ClientMsg, FENCED, Fence, PeerId, RETRY, ReleaseReason, Scope, ServerMsg, StepCaps};
+use crate::proto::{CRDT_TEXT, ClientMsg, FENCED, Fence, PeerId, RETRY, ReleaseReason, STEP_SCOPE, Scope, ServerMsg, StepCaps, is_step_refusal};
 use crate::replica::Replica;
 use crate::session::{Effect, Session};
 use crate::ydoc::{BlockChange, LiveDoc, LiveError};
@@ -122,6 +122,11 @@ pub enum LockEvent {
     /// did not order are taken out of the replica ([`Work::Reset`]) as soon as the relay has
     /// answered every edit made under it, usually in the same pump.
     Lost { scope: Scope, token: u64 },
+    /// The room's step terms changed ([`Work::RoomCaps`] says the same from [`Live`]). Never
+    /// raised by [`Live`] itself: for a consumer that reads lock answers off the wire in one
+    /// stream (craft-live's `take_lock_events`), so a step that became unavailable is told in
+    /// order with the refusals that follow.
+    RoomCaps { step: Option<StepCaps> },
 }
 
 /// Document updates are already merged here. [`Work::Doc`] says what changed, in the replica
@@ -345,6 +350,9 @@ struct Fenced {
     held_back: Vec<Vec<u8>>,
     /// [`LockEvent::Lost`] went out for this fence.
     told: bool,
+    /// The relay refused the run with a step code ([`LockEvent::Failed`] went out): the app
+    /// explains the take-back in its own words, so no notice in the library's.
+    refused: bool,
     /// How long the relay's lease lasts unrefreshed.
     lease_ms: u64,
     /// When the lease was last granted or refreshed, on the clock [`Live::refresh_lease`] is given.
@@ -389,6 +397,7 @@ impl Fenced {
             unlocked: false,
             held_back: Vec::new(),
             told: false,
+            refused: false,
             lease_ms,
             refreshed_at: None,
             next: None,
@@ -991,7 +1000,15 @@ impl<H: Hub, R: Replica> Live<H, R> {
 
     /// [`lock`](Self::lock), saying what the lock is for: `kind` is a short code the other
     /// editors see ([`crate::proto::step_kind`]). A step asks for [`crate::STEP_SCOPE`].
+    ///
+    /// A step is refused here, with nothing sent, unless the room said it takes steps now
+    /// ([`step_caps`](Self::step_caps) `available`): a relay without steps would grant
+    /// [`STEP_SCOPE`] as a plain lock, with no lease end and no release on the op, and the other
+    /// editors would pause on it.
     pub fn lock_for(&mut self, scope: &str, kind: &str) -> Result<()> {
+        if scope == STEP_SCOPE && !self.step_caps().is_some_and(|c| c.available) {
+            return Err(Error::Refused("this room does not take steps now".to_owned()));
+        }
         let msg = self.wire.request_lock_for(scope, kind);
         self.hub.send(msg)
     }
@@ -1933,7 +1950,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// app re-reads it ([`Work::Reset`]). The base and log stay valid for a later take-back.
     fn take_back(&mut self, work: &mut Vec<Work<R::Change>>) {
         let Some(f) = self.fence.as_ref() else { return };
-        let scope = f.scope.clone();
+        let (scope, refused) = (f.scope.clone(), f.refused);
         let Some(base) = f.base.as_ref() else {
             self.lose_checkpoint(work, "the replica broke");
             self.break_replica("an edit made under a lost lock was refused and could not be taken back");
@@ -1959,7 +1976,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 self.doc = Some(doc);
                 // A snapshot taken of the replica before this is not the room's.
                 self.lose_checkpoint(work, "an ordered run was taken back");
-                self.notices.push(format!("another editor took {scope} before your change was shared; it was taken back"));
+                if !refused {
+                    self.notices.push(format!("another editor took {scope} before your change was shared; it was taken back"));
+                }
                 work.push(Work::Reset);
             }
             Err(e) => {
@@ -2130,6 +2149,25 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 log::info!("collab: {detail}");
                 self.notices.push(detail);
             }
+            Effect::SubmitRefused { local, code: Some(code), detail }
+                if is_step_refusal(&code) && self.fence.as_ref().is_some_and(|f| f.sent.contains(&local)) =>
+            {
+                // A step's op refused for good (too large, no right): never ordered, never sent
+                // again. The run is taken back as for a fenced refusal, and the app hears the
+                // code (its own text, never the relay's English) instead of a lost lock.
+                let Some(f) = self.fence.as_mut() else { return };
+                if f.inflight.as_ref().and_then(|i| i.locals.last()) == Some(&local) {
+                    f.inflight = None;
+                    f.retry = false;
+                    f.owed_back = true;
+                }
+                f.told = true;
+                f.refused = true;
+                let (scope, token) = (f.scope.clone(), f.token);
+                log::info!("collab: the relay refused the step made under {scope} (grant {token}) with {code}; taking it back");
+                work.push(Work::Lock(LockEvent::Failed { scope: scope.clone(), code: Some(code), detail }));
+                self.lose_fence(&scope, token, work);
+            }
             Effect::SubmitRefused { local, code, .. }
                 if code.as_deref() == Some(FENCED) && self.fence.as_ref().is_some_and(|f| f.sent.contains(&local)) =>
             {
@@ -2149,7 +2187,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Effect::SubmitRefused { local, code, detail }
                 if self.fence.as_ref().and_then(|f| f.inflight.as_ref()).and_then(|i| i.locals.last()) == Some(&local) && !self.broken =>
             {
-                let retry = code.as_deref() == Some(RETRY) || !(refusal_is_permanent(&detail) || matches!(code.as_deref(), Some(INVALID)));
+                let retry = code.as_deref() == Some(RETRY)
+                    || !(refusal_is_permanent(&detail) || matches!(code.as_deref(), Some(INVALID)) || code.as_deref().is_some_and(is_step_refusal));
                 let Some(f) = self.fence.as_mut() else { return };
                 if retry && !f.dead {
                     log::info!("collab: the relay refused an edit made under the lock for now; sending it again in {:?}", self.retry_wait);
@@ -2171,7 +2210,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Effect::SubmitRefused { local, detail, code } => {
                 // The relay refused one of this client's submits by its counter. It is the
                 // checkpoint's own only while that has not been ordered.
-                let retry = code.as_deref() == Some(RETRY) || !(refusal_is_permanent(&detail) || matches!(code.as_deref(), Some(INVALID | FENCED)));
+                let retry = code.as_deref() == Some(RETRY)
+                    || !(refusal_is_permanent(&detail)
+                        || matches!(code.as_deref(), Some(INVALID | FENCED))
+                        || code.as_deref().is_some_and(is_step_refusal));
                 if self.checkpoint.as_ref().is_some_and(|p| p.local == local && p.ordered.is_none()) {
                     self.refuse_checkpoint(work, &detail);
                 } else if self.unconfirmed.contains_key(&local) && !self.broken && retry {
@@ -2427,6 +2469,8 @@ mod tests {
             local: Some(local),
             code: Some(FENCED.to_owned()),
             scope: None,
+            reason: None,
+            retry_ms: None,
         });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)));
@@ -3046,6 +3090,8 @@ mod tests {
             local: Some(local),
             code: Some(FENCED.to_owned()),
             scope: None,
+            reason: None,
+            retry_ms: None,
         });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "{work:?}");
@@ -3139,5 +3185,124 @@ mod tests {
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the text ops did not restart the replica: {work:?}");
         assert_eq!(STATE_APPLIES.with(std::cell::Cell::get), 2, "the checkpoint kept since the join was replayed under the op cap");
         assert_eq!(live.doc().map(Note::read).as_deref(), Some("hi there"));
+    }
+
+    fn refusal(local: u64, code: &str) -> ServerMsg {
+        ServerMsg::Error {
+            doc: "d".to_owned(),
+            detail: "refused".to_owned(),
+            local: Some(local),
+            code: Some(code.to_owned()),
+            scope: None,
+            reason: None,
+            retry_ms: None,
+        }
+    }
+
+    /// Regression guard (DeckCraft D0 probe): a submit the relay refuses with `retry` is sent
+    /// again, the same update, once its backoff has passed on the real clock, and counts as
+    /// confirmed once the relay orders the resend. Nothing is dropped.
+    #[test]
+    fn a_submit_refused_with_retry_is_sent_again_and_ordered() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        live.edit(|d| d.insert_text(1, 5, "!", &Map::new())).unwrap();
+        let first = hub.submits();
+        assert_eq!(first.len(), 1);
+        hub.deliver(refusal(first[0].0, RETRY));
+        live.pump();
+        assert_eq!(hub.submits().len(), 1, "sent again before the backoff");
+        assert_eq!(live.unconfirmed_edits(), 1, "the refused edit was dropped");
+        let mut resent = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(25));
+            live.pump();
+            if let Some(s) = hub.submits().get(1).cloned() {
+                resent = Some(s);
+                break;
+            }
+        }
+        let (local, params) = resent.expect("the refused edit was never sent again");
+        assert_eq!(params, first[0].1, "the resend is not the same update");
+        hub.deliver(ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq: 1,
+            origin: "p1".to_owned(),
+            local: Some(local),
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step: None,
+        });
+        live.pump();
+        assert_eq!(live.unconfirmed_edits(), 0, "the ordered resend was not confirmed");
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// A step's op refused with `step_too_large` is final: never sent again, taken back out of
+    /// the replica, and told as the step's failure with its code, with no notice in the relay's
+    /// words and no lost lock.
+    #[test]
+    fn a_step_refused_as_too_large_is_taken_back_and_not_resent() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        assert!(live.fence().is_some());
+        live.edit(|d| d.insert_text(1, 5, " world", &Map::new())).unwrap();
+        let sent = hub.submits();
+        assert_eq!(sent.len(), 1);
+        hub.deliver(refusal(sent[0].0, crate::proto::STEP_TOO_LARGE));
+        let mut work = live.pump();
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(25));
+            work.extend(live.pump());
+        }
+        assert_eq!(hub.submits().len(), 1, "a step refused as too large was sent again");
+        assert!(
+            work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { scope, code: Some(c), .. }) if scope == STEP_SCOPE && c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
+        assert_eq!(live.doc().and_then(|d| d.block(1)).map(|b| b.text).as_deref(), Some("hello"));
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// No step lock is asked for in a room that did not say it takes steps: an older relay would
+    /// grant it as a plain lock with no lease end.
+    #[test]
+    fn a_step_is_asked_for_only_where_the_room_takes_steps() {
+        let hub = Hub0::default();
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.0.borrow_mut().1.push(joined(1));
+        live.pump();
+        assert!(live.lock_for(STEP_SCOPE, "layout").is_err());
+        assert!(hub.0.borrow().0.is_empty(), "{:?}", hub.0.borrow().0);
+        // Another scope is a plain lock with a kind, as before.
+        live.lock_for("part/7", "note").unwrap();
+        assert_eq!(hub.0.borrow_mut().0.drain(..).count(), 1);
+        for (caps, ok) in [(StepCaps { available: false, ..StepCaps::default() }, false), (StepCaps { available: true, ..StepCaps::default() }, true)]
+        {
+            hub.0.borrow_mut().1.push(ServerMsg::RoomCaps { doc: "d".to_owned(), step: Some(caps) });
+            live.pump();
+            assert_eq!(live.lock_for(STEP_SCOPE, "layout").is_ok(), ok);
+            assert_eq!(hub.0.borrow_mut().0.drain(..).count(), usize::from(ok));
+        }
     }
 }

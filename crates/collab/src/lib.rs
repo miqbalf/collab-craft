@@ -81,9 +81,11 @@ pub use live::{
     refusal_is_permanent, update_from_wire, update_to_wire,
 };
 pub use proto::{
-    CAP_STEP, CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, PART_SCOPE_PREFIX, PROTO, PeerAccess, PeerId, Presence, REFUSED_AUTH,
-    REFUSED_FULL, REFUSED_PROTO, REFUSED_SCHEMA, RETRY, ReleaseReason, STANDBY_KIND, STEP_KIND_MAX, STEP_RATE, STEP_READY_KIND, STEP_SCOPE,
-    STEP_TOO_LARGE, STEP_UNAVAILABLE, Scope, ServerMsg, Standby, StepCaps, StepReady, is_crdt_command, is_step_refusal, step_kind,
+    BlobRef, CAP_STEP, CAP_STEPS, CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, MAX_SCHEMA_BYTES, NO_RIGHT, PART_SCOPE_PREFIX,
+    PROTO, PeerAccess, PeerId, Presence, READ_ONLY, REASON_NO_RIGHT, REASON_NO_SAVER, REASON_OFF, REASON_OLD_PEER, REFUSED_AUTH, REFUSED_FULL,
+    REFUSED_PROTO, REFUSED_SCHEMA, RETRY, ReleaseReason, STAGE_GRANT_ENDED, STAGE_INCOMPLETE, STAGE_ORDER, STAGE_TOO_LARGE, STANDBY_KIND,
+    STEP_KIND_MAX, STEP_RATE, STEP_READY_KIND, STEP_SCOPE, STEP_TOO_LARGE, STEP_UNAVAILABLE, Scope, ServerMsg, Standby, StepCaps, StepError,
+    StepReady, is_crdt_command, is_schema_name, is_step_refusal, names_steps, room_caps_for, step_error_for, step_kind,
 };
 pub use replica::{MAX_OP_BLOCKS, MAX_STATE_BLOCKS, Replica, YReplica, update_blocks, update_exceeds_blocks, update_is_sound};
 pub use session::{Effect, Session};

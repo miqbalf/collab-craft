@@ -420,7 +420,15 @@ fn presence_updates_the_roster() {
 #[test]
 fn an_error_is_advisory_and_does_not_disturb_ordering() {
     let mut s = session();
-    let out = s.handle(ServerMsg::Error { doc: DOC.to_owned(), detail: "scope busy".to_owned(), local: None, code: None, scope: None });
+    let out = s.handle(ServerMsg::Error {
+        doc: DOC.to_owned(),
+        detail: "scope busy".to_owned(),
+        local: None,
+        code: None,
+        scope: None,
+        reason: None,
+        retry_ms: None,
+    });
     assert_eq!(out, vec![Effect::Notice { detail: "scope busy".to_owned() }]);
     assert_eq!(s.applied(), 0);
     assert_eq!(s.handle(op(1, "bob", None, "A1")).len(), 1, "ordering continues after a notice");
@@ -463,7 +471,7 @@ fn server_messages_round_trip() {
         ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned(), kind: None, token: None, lease_ms: None },
         ServerMsg::Presence { doc: DOC.to_owned(), roster: Vec::new() },
         ServerMsg::Snapshot { doc: DOC.to_owned(), seq: 9, document: json!({}) },
-        ServerMsg::Error { doc: DOC.to_owned(), detail: "x".to_owned(), local: None, code: None, scope: None },
+        ServerMsg::Error { doc: DOC.to_owned(), detail: "x".to_owned(), local: None, code: None, scope: None, reason: None, retry_ms: None },
     ];
     for m in msgs {
         let text = serde_json::to_string(&m).expect("encodes");
@@ -567,10 +575,13 @@ fn every_event_name_carries_exactly_one_server_message() {
         ServerMsg::TextOps { doc: DOC.to_owned(), scope: "/body/0".to_owned(), ops: json!([]), complete: true, snap: false, more: false },
         ServerMsg::Frame { doc: DOC.to_owned(), origin: "bob".to_owned(), payload: "c2lnbmVk".to_owned() },
         ServerMsg::Ephemeral { doc: DOC.to_owned(), origin: "bob".to_owned(), kind: "camera".to_owned(), payload: json!({"eye": [0, 0, 1]}) },
-        ServerMsg::Error { doc: DOC.to_owned(), detail: "refused".to_owned(), local: Some(3), code: None, scope: None },
+        ServerMsg::Error { doc: DOC.to_owned(), detail: "refused".to_owned(), local: Some(3), code: None, scope: None, reason: None, retry_ms: None },
         ServerMsg::SavedAck { doc: DOC.to_owned(), seq: 4 },
         ServerMsg::SavedRefused { doc: DOC.to_owned(), seq: 4, reason: "no checkpoint follows".to_owned() },
-        ServerMsg::RoomCaps { doc: DOC.to_owned(), step: Some(crate::StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20 }) },
+        ServerMsg::RoomCaps {
+            doc: DOC.to_owned(),
+            step: Some(crate::StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20, ..crate::StepCaps::default() }),
+        },
     ];
     let mut seen = Vec::new();
     for msg in msgs {
@@ -679,6 +690,8 @@ fn a_lost_lock_and_a_fenced_refusal_reach_the_caller_alone() {
         local: Some(4),
         code: Some(crate::FENCED.to_owned()),
         scope: None,
+        reason: None,
+        retry_ms: None,
     };
     assert!(refused.refuses_connection().is_none(), "a fenced refusal read as a refused connection");
     assert_eq!(

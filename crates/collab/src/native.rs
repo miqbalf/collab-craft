@@ -483,6 +483,8 @@ impl Link {
                     local: Some(local),
                     code: None,
                     scope: None,
+                    reason: None,
+                    retry_ms: None,
                 });
             }
             other => {

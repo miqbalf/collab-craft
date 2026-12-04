@@ -5,8 +5,9 @@
 //! 1. A message in the old format (from a relay or client without steps) still decodes, and the
 //!    new fields read as absent.
 //! 2. A message in the new format decodes in an old decoder: the new fields are skipped. The old
-//!    decoder is `old::ServerMsg` below, the shapes of `main` at 7d26fcd copied field for field
-//!    (serde ignores unknown fields unless told otherwise, and none of these says otherwise).
+//!    decoder is 7d26fcd's own: `corpus_7d26fcd.json` holds what it read from each new-format
+//!    message, captured by running 7d26fcd on them (with every relay-to-client message as
+//!    7d26fcd encodes it, and the client events its relay handles).
 //! 3. A message that has none of the new fields set encodes exactly as before, so an old peer
 //!    receives the same bytes it always did.
 //!
@@ -20,81 +21,44 @@ use crate::live::{LockEvent, Work};
 use crate::proto::{ClientMsg, LockState, ReleaseReason, ServerMsg, StepCaps};
 use crate::{Effect, emit, receive};
 
-/// The relay-to-client shapes of `main` at 7d26fcd, for the messages steps extend.
-mod old {
-    #![allow(dead_code)]
-    use serde::Deserialize;
-    use serde_json::Value;
+/// The corpus captured from 7d26fcd (see its `captured_from`).
+fn corpus() -> serde_json::Value {
+    serde_json::from_str(include_str!("corpus_7d26fcd.json")).expect("the corpus")
+}
 
-    #[derive(Debug, Deserialize)]
-    pub struct LockState {
-        pub scope: String,
-        pub holder: String,
+/// `msg` with every field steps added unset: what an old decoder can know of it.
+fn without_new_fields(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::Joined { doc, peer, seq, space, roster, locks, replay_until, fallback, text_cap, heartbeat, history_lost, .. } => {
+            ServerMsg::Joined {
+                doc,
+                peer,
+                seq,
+                space,
+                roster,
+                locks: locks.into_iter().map(|l| LockState::new(l.scope, l.holder)).collect(),
+                replay_until,
+                fallback,
+                text_cap,
+                heartbeat,
+                history_lost,
+                step: None,
+            }
+        }
+        ServerMsg::Op { step: _, doc, seq, origin, local, command, params, scope } => {
+            ServerMsg::Op { doc, seq, origin, local, command, params, scope, step: None }
+        }
+        ServerMsg::LockReleased { doc, scope, .. } => ServerMsg::LockReleased { doc, scope, reason: None, seq: None },
+        ServerMsg::PresenceLock { doc, scope, holder, .. } => ServerMsg::PresenceLock { doc, scope, holder, kind: None, token: None, lease_ms: None },
+        ServerMsg::Error { doc, detail, local, code, .. } => ServerMsg::Error { doc, detail, local, code, scope: None, reason: None, retry_ms: None },
+        other => other,
     }
+}
 
-    #[derive(Debug, Deserialize)]
-    #[serde(tag = "t", rename_all = "snake_case")]
-    pub enum ServerMsg {
-        Joined {
-            doc: String,
-            peer: String,
-            seq: u64,
-            #[serde(default)]
-            space: u32,
-            roster: Vec<Value>,
-            locks: Vec<LockState>,
-            #[serde(default)]
-            replay_until: Option<u64>,
-            #[serde(default)]
-            fallback: bool,
-            #[serde(default)]
-            text_cap: Option<u64>,
-            #[serde(default)]
-            heartbeat: bool,
-            #[serde(default)]
-            history_lost: bool,
-        },
-        Op {
-            doc: String,
-            seq: u64,
-            origin: String,
-            #[serde(default)]
-            local: Option<u64>,
-            command: String,
-            params: Value,
-            #[serde(default)]
-            scope: Option<String>,
-        },
-        LockReleased {
-            doc: String,
-            scope: String,
-        },
-        PresenceLock {
-            doc: String,
-            scope: String,
-            holder: String,
-        },
-        Error {
-            doc: String,
-            detail: String,
-            #[serde(default)]
-            local: Option<u64>,
-            #[serde(default)]
-            code: Option<String>,
-        },
-    }
-
-    /// The old client's message, for the relay's side of a lock (`ScopeMsg`).
-    #[derive(Debug, Deserialize)]
-    #[serde(tag = "t", rename_all = "snake_case")]
-    pub enum ClientMsg {
-        Lock { doc: String, scope: String },
-    }
-
-    /// What the old client did with an error: `ServerMsg::refuses_connection` of 7d26fcd.
-    pub fn refuses_connection(code: Option<&str>, local: Option<u64>) -> bool {
-        matches!((code, local), (Some(code), None) if code != "retry")
-    }
+fn split(msg: &ServerMsg) -> serde_json::Value {
+    let mut v = serde_json::to_value(msg).unwrap();
+    let event = v.as_object_mut().unwrap().remove("t").unwrap();
+    json!({ "event": event, "body": v })
 }
 
 /// Every new-format message an older client can be sent, with every new field set.
@@ -135,24 +99,56 @@ fn old_format_messages_decode_with_the_new_fields_absent() {
     assert!(matches!(error, ServerMsg::Error { scope: None, code: None, .. }), "{error:?}");
 }
 
-/// Promise 2: an older client reads every new-format message, skipping the new fields.
+/// Promise 1, against 7d26fcd's own encoding of every relay-to-client message (every field
+/// set): each decodes here, and encodes back byte for byte.
 #[test]
-fn an_old_decoder_skips_the_new_fields() {
-    for (event, mut value) in new_format() {
-        value.as_object_mut().expect("an object").insert("t".to_owned(), json!(event));
-        let read: Result<old::ServerMsg, _> = serde_json::from_value(value.clone());
-        assert!(read.is_ok(), "an old client cannot read {event}: {:?} ({value})", read.err());
+fn every_message_as_7d26fcd_encodes_it_reads_and_encodes_as_before() {
+    let corpus = corpus();
+    let old = corpus["old_wire"].as_array().expect("old_wire");
+    assert!(old.len() >= 15, "the corpus lost messages");
+    for entry in old {
+        let event = entry["event"].as_str().unwrap();
+        let msg = receive(event, entry["body"].clone()).unwrap_or_else(|| panic!("{event} as 7d26fcd sends it is unreadable"));
+        assert_eq!(split(&msg), *entry, "{event} encodes differently now");
     }
-    // And the relay of 7d26fcd reads a lock request that names a kind.
-    let lock = serde_json::to_value(ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("layout".to_owned()) }).unwrap();
-    assert!(serde_json::from_value::<old::ClientMsg>(lock).is_ok());
+}
+
+/// Promise 2: 7d26fcd read every new-format message (a `room_caps` excepted: an old client never
+/// listens for that event), and what it read is exactly the message without the new fields.
+#[test]
+fn the_7d26fcd_decoder_reads_every_new_format_message() {
+    let corpus = corpus();
+    for entry in corpus["read_by_old"].as_array().expect("read_by_old") {
+        let sent = &entry["sent"];
+        let event = sent["event"].as_str().unwrap();
+        let ours = receive(event, sent["body"].clone()).unwrap_or_else(|| panic!("{event}: this build cannot read its own format"));
+        // The sample is this build's own encoding: it reads back to the same JSON.
+        assert_eq!(split(&ours), *sent, "{event}: the sample is not this build's encoding");
+        if event == "room_caps" {
+            assert!(entry["read"].is_null(), "7d26fcd knew room_caps");
+            assert!(!corpus["old_wire"].as_array().unwrap().iter().any(|e| e["event"] == "room_caps"));
+            continue;
+        }
+        assert!(!entry["read"].is_null(), "7d26fcd could not read {event}: {}", entry["error"]);
+        assert_eq!(entry["read"], split(&without_new_fields(ours)), "{event}: 7d26fcd read something else");
+    }
+    // And the relay of 7d26fcd reads a lock request that names a kind (`src/tests.rs`,
+    // `step_fields_compat`); it has no handler for the staging events, so a client sends them
+    // only where the room offers them.
+    let events: Vec<&str> = corpus["relay_events"].as_array().unwrap().iter().filter_map(|e| e.as_str()).collect();
+    assert!(events.contains(&"lock") && events.contains(&"submit"), "{events:?}");
+    let part = ClientMsg::StagePart { doc: DOC.to_owned(), grant: 9, n: 1, of: 2, bytes: "AAE=".to_owned() };
+    let commit = ClientMsg::Commit { doc: DOC.to_owned(), grant: 9, local: Some(3) };
+    for msg in [part, commit] {
+        assert!(!events.contains(&emit(&msg).0), "the 7d26fcd relay handles {}", emit(&msg).0);
+    }
 }
 
 /// Promise 1 again, for this crate's own decoder: the new format reads back with every field.
 #[test]
 fn new_format_messages_decode_with_every_field() {
     let msgs: Vec<ServerMsg> = new_format().into_iter().map(|(e, v)| receive(e, v).unwrap_or_else(|| panic!("{e} unreadable"))).collect();
-    let caps = StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 * 1024 * 1024 };
+    let caps = StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 * 1024 * 1024, ..StepCaps::default() };
     assert!(
         matches!(&msgs[0], ServerMsg::Joined { step: Some(c), locks, .. } if *c == caps && locks[0].kind.as_deref() == Some("layout") && locks[0].token == Some(9) && locks[0].lease_ms == Some(10_000))
     );
@@ -163,7 +159,10 @@ fn new_format_messages_decode_with_every_field() {
         matches!(&msgs[4], ServerMsg::Error { scope: Some(s), code: Some(c), local: None, .. } if s == "doc/step" && c == crate::STEP_UNAVAILABLE)
     );
     let caps_msg = receive("room_caps", json!({ "doc": DOC, "step": { "available": false } })).expect("room_caps");
-    assert_eq!(caps_msg, ServerMsg::RoomCaps { doc: DOC.to_owned(), step: Some(StepCaps { available: false, lease_ms: 0, max_bytes: 0 }) });
+    assert_eq!(
+        caps_msg,
+        ServerMsg::RoomCaps { doc: DOC.to_owned(), step: Some(StepCaps { available: false, lease_ms: 0, max_bytes: 0, ..StepCaps::default() }) }
+    );
     for msg in msgs {
         let text = serde_json::to_string(&msg).unwrap();
         assert_eq!(crate::decode(&text).unwrap(), msg, "{text}");
@@ -206,7 +205,16 @@ fn unset_new_fields_leave_the_wire_as_it_was() {
             json!({ "t": "presence_lock", "doc": DOC, "scope": "B2", "holder": "bob" }),
         ),
         (
-            serde_json::to_value(ServerMsg::Error { doc: d(), detail: "x".to_owned(), local: None, code: None, scope: None }).unwrap(),
+            serde_json::to_value(ServerMsg::Error {
+                doc: d(),
+                detail: "x".to_owned(),
+                local: None,
+                code: None,
+                scope: None,
+                reason: None,
+                retry_ms: None,
+            })
+            .unwrap(),
             json!({ "t": "error", "doc": DOC, "detail": "x" }),
         ),
         (serde_json::to_value(LockState::new("B2", "bob")).unwrap(), json!({ "scope": "B2", "holder": "bob" })),
@@ -248,25 +256,58 @@ fn a_new_field_of_the_wrong_shape_never_costs_the_message() {
 }
 
 /// A step refusal is about one request. Read as a refusal of the connection it would stop the
-/// hub reconnecting for good. The old client's reading is why a relay must send step codes only
-/// to a client that asked for a step (only a client with this build ever does).
+/// hub reconnecting for good.
 #[test]
 fn a_step_refusal_never_reads_as_a_refused_connection() {
-    for code in [crate::STEP_UNAVAILABLE, crate::STEP_RATE, crate::STEP_TOO_LARGE] {
+    let all = [
+        crate::STEP_UNAVAILABLE,
+        crate::STEP_RATE,
+        crate::STEP_TOO_LARGE,
+        crate::NO_RIGHT,
+        crate::READ_ONLY,
+        crate::STAGE_INCOMPLETE,
+        crate::STAGE_ORDER,
+        crate::STAGE_TOO_LARGE,
+        crate::STAGE_GRANT_ENDED,
+    ];
+    for code in all {
+        assert!(crate::is_step_refusal(code), "{code}");
         for scope in [None, Some("doc/step".to_owned())] {
-            let e = ServerMsg::Error { doc: DOC.to_owned(), detail: "no".to_owned(), local: None, code: Some(code.to_owned()), scope };
+            let e = ServerMsg::Error {
+                doc: DOC.to_owned(),
+                detail: "no".to_owned(),
+                local: None,
+                code: Some(code.to_owned()),
+                scope,
+                reason: None,
+                retry_ms: None,
+            };
             assert_eq!(e.refuses_connection(), None, "{e:?}");
             assert_eq!(e.step_refusal(), Some(code));
         }
-        assert!(old::refuses_connection(Some(code), None), "the old reading changed; the relay rule in the report is stale");
     }
     // Any scoped error is about that request.
-    let scoped =
-        ServerMsg::Error { doc: DOC.to_owned(), detail: "x".to_owned(), local: None, code: Some("later".to_owned()), scope: Some("s".to_owned()) };
+    let scoped = ServerMsg::Error {
+        doc: DOC.to_owned(),
+        detail: "x".to_owned(),
+        local: None,
+        code: Some("later".to_owned()),
+        scope: Some("s".to_owned()),
+        reason: None,
+        retry_ms: None,
+    };
     assert_eq!(scoped.refuses_connection(), None);
     // The connection refusals are unchanged.
     for code in [crate::REFUSED_AUTH, crate::REFUSED_PROTO, crate::REFUSED_FULL, crate::REFUSED_SCHEMA, "a later one"] {
-        let e = ServerMsg::Error { doc: DOC.to_owned(), detail: "no".to_owned(), local: None, code: Some(code.to_owned()), scope: None };
+        let e = ServerMsg::Error {
+            doc: DOC.to_owned(),
+            detail: "no".to_owned(),
+            local: None,
+            code: Some(code.to_owned()),
+            scope: None,
+            reason: None,
+            retry_ms: None,
+        };
         assert_eq!(e.refuses_connection(), Some(code));
         assert_eq!(e.step_refusal(), None);
     }
@@ -294,7 +335,7 @@ fn a_step_kind_is_a_short_code_or_nothing() {
 #[test]
 fn the_ephemeral_payloads_are_small_and_fixed() {
     assert_eq!(serde_json::to_value(crate::StepReady { token: 9, seq: 41 }).unwrap(), json!({ "token": 9, "seq": 41 }));
-    assert_eq!(serde_json::to_value(crate::Standby { on: true }).unwrap(), json!({ "on": true }));
+    assert_eq!(serde_json::to_value(crate::Standby { on: true, token: Some(9) }).unwrap(), json!({ "on": true, "token": 9 }));
     assert_eq!((crate::STEP_READY_KIND, crate::STANDBY_KIND, crate::CAP_STEP), ("step_ready", "standby", "step"));
     assert!(crate::STEP_SCOPE.len() <= 64 && crate::PART_SCOPE_PREFIX == "part/");
 }
@@ -377,7 +418,7 @@ fn a_refused_step_request_reaches_the_caller_without_a_notice() {
 
 #[test]
 fn room_caps_are_kept_and_raised_only_when_they_change() {
-    let caps = StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20 };
+    let caps = StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20, ..StepCaps::default() };
     let mut s = crate::Session::new(DOC);
     // A relay without steps: nothing to say, nothing raised.
     assert!(!s.handle(joined(0)).iter().any(|e| matches!(e, Effect::RoomCaps { .. })));
@@ -455,7 +496,7 @@ fn live_marks_a_step_after_its_changes() {
 fn live_reports_room_caps_and_a_refused_step() {
     let hub = Hub0::default();
     let mut live: crate::Live<Hub0> = crate::Live::new(hub.clone(), DOC);
-    let caps = StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20 };
+    let caps = StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20, ..StepCaps::default() };
     hub.0
         .borrow_mut()
         .1
@@ -476,4 +517,100 @@ fn live_reports_room_caps_and_a_refused_step() {
     );
     assert!(!work.iter().any(|w| matches!(w, Work::ConnectionRefused { .. })));
     assert!(live.notices.is_empty(), "a refused step is the caller's to explain: {:?}", live.notices);
+}
+
+/// 7d26fcd reads a step code with no `local` as a refused connection, scope or not (it does not
+/// know `scope`). So a relay sends step codes only to a connection that named [`crate::CAP_STEPS`]:
+/// `step_error_for` and `room_caps_for` give an old client nothing at all.
+#[test]
+fn an_old_client_never_receives_a_step_code_or_room_caps() {
+    let corpus = corpus();
+    let refused: Vec<(&str, bool)> = corpus["read_by_old"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["sent"]["event"] == "error")
+        .map(|e| (e["sent"]["body"]["code"].as_str().unwrap(), e["refuses_connection"].is_string()))
+        .collect();
+    assert!(refused.iter().any(|(_, r)| *r), "7d26fcd no longer reads a step code as a refused connection: {refused:?}");
+    let refusal = || crate::StepError {
+        doc: DOC.to_owned(),
+        detail: "steps are not available".to_owned(),
+        code: crate::STEP_UNAVAILABLE.to_owned(),
+        scope: Some("doc/step".to_owned()),
+        reason: Some(crate::REASON_OLD_PEER.to_owned()),
+        ..crate::StepError::default()
+    };
+    let caps = StepCaps { available: true, ..StepCaps::default() };
+    for old_client in [vec![], vec!["step".to_owned()], vec!["Steps".to_owned(), "other".to_owned()]] {
+        assert!(!crate::names_steps(&old_client));
+        assert_eq!(crate::step_error_for(&old_client, refusal()), None, "{old_client:?} was sent a step code");
+        assert_eq!(crate::room_caps_for(&old_client, DOC, Some(caps.clone())), None, "{old_client:?} was sent room_caps");
+    }
+    let new_client = vec!["other".to_owned(), crate::CAP_STEPS.to_owned()];
+    let sent = crate::step_error_for(&new_client, refusal()).expect("a step-aware client hears the code");
+    assert!(matches!(&sent, ServerMsg::Error { code: Some(c), reason: Some(r), .. } if c == "step_unavailable" && r == "old_peer"));
+    assert_eq!(sent.refuses_connection(), None);
+    assert_eq!(crate::room_caps_for(&new_client, DOC, None), Some(ServerMsg::RoomCaps { doc: DOC.to_owned(), step: None }));
+    assert_eq!(crate::CAP_STEPS, "steps");
+}
+
+/// Section 13: a step in parts. Both messages encode as their events, read back, and a field of
+/// the wrong shape refuses the message (the relay reads them; a client never receives them).
+#[test]
+fn staged_parts_and_their_commit_go_out_as_their_own_events() {
+    let part = ClientMsg::StagePart { doc: DOC.to_owned(), grant: 9, n: 2, of: 3, bytes: "AAE=".to_owned() };
+    assert_eq!(emit(&part), ("stage_part", json!({ "grant": 9, "n": 2, "of": 3, "bytes": "AAE=" })));
+    let commit = ClientMsg::Commit { doc: DOC.to_owned(), grant: 9, local: Some(4) };
+    assert_eq!(emit(&commit), ("commit", json!({ "grant": 9, "local": 4 })));
+    assert_eq!(emit(&ClientMsg::Commit { doc: DOC.to_owned(), grant: 9, local: None }), ("commit", json!({ "grant": 9 })));
+    for msg in [part, commit] {
+        let text = serde_json::to_string(&msg).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMsg>(&text).unwrap(), msg, "{text}");
+    }
+    assert!(serde_json::from_value::<ClientMsg>(json!({ "t": "stage_part", "doc": DOC, "grant": "9", "n": 1, "of": 1, "bytes": "" })).is_err());
+}
+
+/// The room's terms for steps: why they are unavailable, and whether it stages parts. Both
+/// lenient, and absent when unset (the encoding of the first R1 commit).
+#[test]
+fn step_caps_carry_a_reason_and_staging_leniently() {
+    let caps = receive("room_caps", json!({ "doc": DOC, "step": { "available": false, "reason": "no_saver", "multipart": true } })).unwrap();
+    assert!(matches!(&caps, ServerMsg::RoomCaps { step: Some(c), .. } if c.reason.as_deref() == Some(crate::REASON_NO_SAVER) && c.multipart));
+    let odd = receive("room_caps", json!({ "doc": DOC, "step": { "available": true, "reason": 7, "multipart": "yes" } })).unwrap();
+    assert_eq!(odd, ServerMsg::RoomCaps { doc: DOC.to_owned(), step: Some(StepCaps { available: true, ..StepCaps::default() }) });
+    assert_eq!(serde_json::to_value(StepCaps::default()).unwrap(), json!({ "available": false, "lease_ms": 0, "max_bytes": 0 }));
+    for (reason, code) in
+        [(crate::REASON_OLD_PEER, "old_peer"), (crate::REASON_NO_SAVER, "no_saver"), (crate::REASON_OFF, "off"), (crate::REASON_NO_RIGHT, "no_right")]
+    {
+        assert_eq!(reason, code);
+    }
+    let rate = receive("error", json!({ "doc": DOC, "detail": "slow down", "code": "step_rate", "scope": "doc/step", "retry_ms": 3000 })).unwrap();
+    assert!(matches!(rate, ServerMsg::Error { retry_ms: Some(3000), reason: None, .. }));
+    let bad = receive("error", json!({ "doc": DOC, "detail": "x", "code": "step_unavailable", "reason": ["x"], "retry_ms": -4 })).unwrap();
+    assert!(matches!(bad, ServerMsg::Error { retry_ms: None, reason: None, .. }));
+}
+
+#[test]
+fn a_blob_reference_is_its_hash_length_and_type() {
+    let blob = crate::BlobRef { sha256: "ab".repeat(32), len: 1234, mime: "image/png".to_owned() };
+    let v = serde_json::to_value(&blob).unwrap();
+    assert_eq!(v, json!({ "sha256": "ab".repeat(32), "len": 1234, "mime": "image/png" }));
+    assert_eq!(serde_json::from_value::<crate::BlobRef>(v).unwrap(), blob);
+}
+
+/// A paused editor's `step_ready` and `standby` name the step they answer, so one for an earlier
+/// step (a late joiner can be sent a stale one) is not taken for the current step's.
+#[test]
+fn step_ready_and_standby_count_only_for_their_own_step() {
+    let ready = json!({ "token": 9, "seq": 41 });
+    assert_eq!(crate::StepReady::for_step(&ready, 9), Some(crate::StepReady { token: 9, seq: 41 }));
+    assert_eq!(crate::StepReady::for_step(&ready, 10), None, "a stale step_ready counted");
+    assert_eq!(crate::StepReady::for_step(&json!({ "seq": 41 }), 9), None);
+    assert_eq!(crate::Standby::for_step(&json!({ "on": true, "token": 9 }), 9), Some(true));
+    assert_eq!(crate::Standby::for_step(&json!({ "on": true, "token": 8 }), 9), None, "a stale standby counted");
+    // A standby sent outside any step holds for every step until it changes.
+    assert_eq!(crate::Standby::for_step(&json!({ "on": true }), 9), Some(true));
+    assert_eq!(crate::Standby::for_step(&json!({ "on": "yes" }), 9), None);
+    assert_eq!(serde_json::to_value(crate::Standby { on: true, token: None }).unwrap(), json!({ "on": true }));
 }

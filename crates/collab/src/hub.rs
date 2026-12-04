@@ -187,7 +187,9 @@ pub fn encode(msg: &ClientMsg) -> Result<String> {
     serde_json::to_string(msg).map_err(|e| crate::error::Error::malformed("client", e.to_string()))
 }
 
-/// Name `caps` in a handshake's auth (`"caps": ["step"]`), when there are any. Left out
+/// Name `caps` in a handshake's auth (`"caps": ["steps"]`, [`crate::proto::CAP_STEPS`], for an
+/// editor that takes part in steps; `["step"]`, [`crate::proto::CAP_STEP`], for a saver), when
+/// there are any. Left out
 /// otherwise, so a handshake without capabilities is byte for byte what it was before the field.
 /// A relay without the field ignores it (its handshake reader skips unknown fields).
 pub fn add_caps(auth: &mut serde_json::Value, caps: &[String]) {
@@ -235,6 +237,9 @@ pub fn emit(msg: &ClientMsg) -> (&'static str, serde_json::Value) {
         ClientMsg::Frame { payload, .. } => ("frame", serde_json::json!({ "payload": payload })),
         ClientMsg::Ephemeral { kind, payload, .. } => ("ephemeral", serde_json::json!({ "kind": kind, "payload": payload })),
         ClientMsg::Saved { seq, .. } => ("saved", serde_json::json!({ "seq": seq })),
+        ClientMsg::StagePart { grant, n, of, bytes, .. } => ("stage_part", serde_json::json!({ "grant": grant, "n": n, "of": of, "bytes": bytes })),
+        ClientMsg::Commit { grant, local: Some(local), .. } => ("commit", serde_json::json!({ "grant": grant, "local": local })),
+        ClientMsg::Commit { grant, local: None, .. } => ("commit", serde_json::json!({ "grant": grant })),
     }
 }
 
