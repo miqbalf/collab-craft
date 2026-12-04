@@ -209,6 +209,25 @@ fn an_untracked_write_is_not_undone() {
     assert_eq!(a.extra("k").as_deref(), Some("1"));
 }
 
+/// A step's whole edit, made untracked as the module documentation says, leaves no undo step:
+/// a plain undo afterwards takes back the user's own typing before the step, never half of the
+/// step (its body edit without its extras write).
+#[test]
+fn a_step_made_untracked_leaves_no_half_to_undo() {
+    let mut a = replica(1);
+    a.insert_text(1, 5, "!", &Map::new()).unwrap();
+    a.untracked(|d| {
+        d.insert_text(1, 0, "> ", &Map::new())?;
+        d.set_extras(&[("sect", Some("{}"))])
+    })
+    .unwrap();
+    assert_eq!(text(&a, 1).as_deref(), Some("> hello!"));
+    a.undo().unwrap();
+    assert_eq!(text(&a, 1).as_deref(), Some("> hello"), "the undo took back part of the step");
+    assert_eq!(a.extra("sect").as_deref(), Some("{}"));
+    assert!(a.undo().is_none(), "the step left an undo step");
+}
+
 /// A client change rebuilds the replica: the entries come along, and the undo history starts
 /// again, as it does for text.
 #[test]

@@ -16,6 +16,14 @@
 //!   shares under an exclusive step. Seeding never writes it, so a seeded replica is exactly
 //!   what it was before the root existed. See [`LiveDoc::set_extras`].
 //!
+//! # Steps and undo
+//!
+//! `"extras"` is outside the undo manager, but `"body"` and `"blocks"` are in it. So an app makes
+//! a step's whole edit (its body and block changes as well as its extras writes) inside
+//! [`LiveDoc::untracked`]: a plain [`LiveDoc::undo`] then never takes back half a step (the
+//! body half, outside the step's lock, leaving the extras half). Undoing a step is a new step
+//! (step design section 14).
+//!
 //! Removing a block takes its id out of `"body"` only. Its `"blocks"` entry stays, as a
 //! tombstone, so typing that raced the removal still lands somewhere. [`LiveDoc::apply`] then
 //! reports [`BlockChange::Text`] for an id that is not in [`LiveDoc::order`], and the app can show
@@ -626,7 +634,10 @@ impl LiveDoc {
     /// Each write is a key and a JSON text (`Some`), or `None` to remove the key. The whole call
     /// is one transaction, so it is one update, and a peer sees all of it or none of it. It is
     /// never an undo step: `"extras"` is outside the undo manager (see the module
-    /// documentation), so [`undo`](Self::undo) and [`redo`](Self::redo) never write it. Writes are made in key order whatever order they come in; a key named twice
+    /// documentation), so [`undo`](Self::undo) and [`redo`](Self::redo) never write it. Under a
+    /// step, make this call and the step's body edits together in [`untracked`](Self::untracked),
+    /// so undo cannot take back the body half alone (module documentation, "Steps and undo").
+    /// Writes are made in key order whatever order they come in; a key named twice
     /// takes its last value; a write that changes nothing (the value it already has, or removing
     /// a key that is not there) is left out, so it leaves nothing in the document's history.
     ///
