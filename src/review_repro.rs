@@ -284,6 +284,7 @@ mod e2e {
             room_grace: Duration::from_millis(50),
             steps: Default::default(),
             step_loops: Default::default(),
+            io: Default::default(),
         });
         let (layer, io) = crate::sized(SocketIo::builder(), crate::room::TEXT_BYTES).with_state(relay.clone()).build_layer();
         io.ns("/", on_connect);

@@ -140,6 +140,7 @@ mod e2e {
             room_grace: crate::ROOM_GRACE,
             steps: Default::default(),
             step_loops: Default::default(),
+            io: Default::default(),
         });
         let (layer, io) = crate::sized(SocketIo::builder(), text_cap).req_path(format!("{base}/socket.io")).with_state(relay.clone()).build_layer();
         io.ns("/", on_connect);

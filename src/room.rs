@@ -444,15 +444,17 @@ pub struct Room {
     /// The replica schema the first join that named one named (`"wordcraft/1"`), kept while the
     /// room lives. See [`Room::check_schema`].
     schema: Option<String>,
-    /// peer id -> its part in exclusive steps ([`crate::steps::StepMember`]), from its newest
-    /// connection's handshake. Gone with the peer.
-    step_members: HashMap<String, crate::steps::StepMember>,
+    /// connection -> its peer id and its part in exclusive steps ([`crate::steps::StepMember`]),
+    /// from that connection's handshake. Kept per connection, so an older connection of the
+    /// same peer is judged too; gone with the connection.
+    step_members: HashMap<String, (String, crate::steps::StepMember)>,
     /// The step grant this room holds, if any: who, under which token, and what it staged.
     /// The bus is the authority on the lease; this is what only this relay knows about it.
     step: Option<crate::steps::StepGrant>,
-    /// peer id -> when its first step request in a row was refused (another step ran), so a
-    /// grant can log how long it waited.
-    step_waits: HashMap<String, std::time::Instant>,
+    /// peer id -> when its first step request in a row was refused (another step ran), and when
+    /// it last asked or last saw a step end. The queue of design 12.2: the step goes to the
+    /// waiter refused first ([`Room::step_queue_ahead`]), and a grant logs how long it waited.
+    step_waits: HashMap<String, (std::time::Instant, std::time::Instant)>,
 }
 
 /// The ephemeral kind that records a save: `{seq, etag}`.
@@ -727,6 +729,7 @@ impl Room {
         if !conns.remove(conn) {
             return None;
         }
+        self.step_members.remove(conn);
         if !conns.is_empty() {
             return Some(Left { dropped: Vec::new(), gone: false });
         }
@@ -744,7 +747,7 @@ impl Room {
     /// Remove a peer and everything it held. Returns the scopes it held.
     fn release(&mut self, peer_id: &str) -> Vec<String> {
         self.peers.retain(|p| p.peer != peer_id);
-        self.step_members.remove(peer_id);
+        self.step_members.retain(|_, (peer, _)| peer != peer_id);
         self.step_waits.remove(peer_id);
         // Their camera and selection go with them. A marker left behind would show somebody
         // looking at a part they are no longer in.
@@ -961,21 +964,33 @@ impl Room {
         }
     }
 
-    /// Record a member's part in steps, from its connection's handshake.
-    pub fn set_step_member(&mut self, peer_id: &str, member: crate::steps::StepMember) {
-        self.step_members.insert(peer_id.to_owned(), member);
+    /// Record the part in steps of connection `conn` of `peer_id`, from its handshake.
+    pub fn set_step_member(&mut self, peer_id: &str, conn: &str, member: crate::steps::StepMember) {
+        self.step_members.insert(conn.to_owned(), (peer_id.to_owned(), member));
     }
 
     /// Why this room takes no steps now, or `None` when it does (see
-    /// [`crate::steps::room_reason`]).
+    /// [`crate::steps::room_reason`]). Every connection of every member counts, so a peer is
+    /// judged by its oldest build; a member that named no schema in a strict room counts as an
+    /// older editor.
     pub fn step_reason(&self, on: bool) -> Option<&'static str> {
-        let none = crate::steps::StepMember::default();
-        crate::steps::room_reason(on, self.peers.iter().map(|p| (p.may_edit, self.step_members.get(&p.peer).unwrap_or(&none))))
+        let strict = self.schema.as_deref().is_some_and(crate::steps::is_strict_schema);
+        let judged = |m: &crate::steps::StepMember| if strict && !m.schema { crate::steps::StepMember { steps: false, ..*m } } else { *m };
+        let mut members: Vec<(bool, crate::steps::StepMember)> = Vec::new();
+        for p in &self.peers {
+            let before = members.len();
+            members.extend(self.step_members.values().filter(|(peer, _)| *peer == p.peer).map(|(_, m)| (p.may_edit, judged(m))));
+            if members.len() == before {
+                members.push((p.may_edit, judged(&crate::steps::StepMember::default())));
+            }
+        }
+        crate::steps::room_reason(on, members.iter().map(|(may_edit, m)| (*may_edit, m)))
     }
 
     /// Editors in the room other than `peer` (who a step by `peer` pauses).
     pub fn other_editors(&self, peer: &str) -> usize {
-        self.peers.iter().filter(|p| p.may_edit && p.peer != peer && !self.step_members.get(&p.peer).is_some_and(|m| m.service)).count()
+        let service = |p: &str| self.step_members.values().any(|(who, m)| who == p && m.service);
+        self.peers.iter().filter(|p| p.may_edit && p.peer != peer && !service(&p.peer)).count()
     }
 
     /// The step grant this room holds.
@@ -1006,18 +1021,37 @@ impl Room {
         if self.locks.get(craft_collab::proto::STEP_SCOPE).is_some_and(|h| *h == grant.holder) {
             self.locks.remove(craft_collab::proto::STEP_SCOPE);
         }
+        // Every waiter has its full time again to ask, now that the step is free.
+        let now = std::time::Instant::now();
+        for (_, last) in self.step_waits.values_mut() {
+            *last = now;
+        }
         Some(grant)
     }
 
-    /// A step request from `peer` was refused because another step runs: remember when its
-    /// wait began (the first refusal in a row).
-    pub fn note_step_wait(&mut self, peer: &str) {
-        self.step_waits.entry(peer.to_owned()).or_insert_with(std::time::Instant::now);
+    /// A step request from `peer` was refused because another step runs or another waiter is
+    /// ahead: remember when its wait began (the first refusal in a row) and that it asked now.
+    pub fn note_step_wait(&mut self, peer: &str, now: std::time::Instant) {
+        self.step_waits.entry(peer.to_owned()).or_insert((now, now)).1 = now;
+    }
+
+    /// The waiter a step request from `peer` must let go first (design 12.2, in order): the one
+    /// refused earliest, when that is not `peer`. A waiter that has not asked for
+    /// [`crate::steps::STEP_WAIT_EXPIRY`] since its last refusal or the last release lost its
+    /// place, and is forgotten here.
+    pub fn step_queue_ahead(&mut self, peer: &str, now: std::time::Instant) -> Option<String> {
+        self.step_waits.retain(|_, (_, last)| now.saturating_duration_since(*last) <= crate::steps::STEP_WAIT_EXPIRY);
+        let mine = self.step_waits.get(peer).map(|(first, _)| *first);
+        self.step_waits
+            .iter()
+            .filter(|(who, (first, _))| who.as_str() != peer && mine.is_none_or(|mine| *first < mine))
+            .min_by_key(|(_, (first, _))| *first)
+            .map(|(who, _)| who.clone())
     }
 
     /// How long `peer` has waited for a step grant, and forget it.
     pub fn take_step_wait(&mut self, peer: &str) -> std::time::Duration {
-        self.step_waits.remove(peer).map_or(std::time::Duration::ZERO, |t| t.elapsed())
+        self.step_waits.remove(peer).map_or(std::time::Duration::ZERO, |(first, _)| first.elapsed())
     }
 
     /// Mark the op ordered at `seq` as the step under `token`, in the history a joiner replays.
@@ -1430,10 +1464,10 @@ mod tests {
         let mut r = Room::default();
         let saver = Peer { uid: "craft_office".to_owned(), ..peer("svc") };
         r.join_as(peer("alice"), "a").unwrap();
-        r.set_step_member("alice", StepMember { steps: true, ..StepMember::default() });
+        r.set_step_member("alice", "a", StepMember { steps: true, schema: true, ..StepMember::default() });
         assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_NO_SAVER));
         r.join_as(saver, "s").unwrap();
-        r.set_step_member("svc", StepMember { saver: true, service: true, steps: false });
+        r.set_step_member("svc", "s", StepMember { saver: true, service: true, steps: false, schema: true });
         assert_eq!(r.step_reason(true), None);
         assert_eq!(r.step_reason(false), Some(craft_collab::proto::REASON_OFF));
         r.join_as(peer("old"), "o").unwrap();
@@ -1443,6 +1477,57 @@ mod tests {
         assert_eq!(r.step_reason(true), None);
         r.leave_as("svc", "s").unwrap();
         assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_NO_SAVER));
+    }
+
+    /// Review M-5: every connection of a member is judged, not only its newest; and once the
+    /// room is pinned to a strict family, an editor that named no schema (it joined before the
+    /// pin) counts as an older editor.
+    #[test]
+    fn every_connection_counts_and_a_schemaless_editor_is_old_in_a_strict_room() {
+        use crate::steps::StepMember;
+        let able = StepMember { steps: true, schema: true, ..StepMember::default() };
+        let mut r = Room::default();
+        r.join_as(Peer { uid: "craft_office".to_owned(), ..peer("svc") }, "s").unwrap();
+        r.set_step_member("svc", "s", StepMember { saver: true, service: true, steps: false, schema: true });
+        r.join_as(peer("alice"), "a1").unwrap();
+        r.set_step_member("alice", "a1", StepMember { steps: false, ..able });
+        r.join_as(peer("alice"), "a2").unwrap();
+        r.set_step_member("alice", "a2", able);
+        assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_OLD_PEER), "alice's older connection did not name steps");
+        r.leave_as("alice", "a1").unwrap();
+        assert_eq!(r.step_reason(true), None);
+
+        r.join_as(peer("bob"), "b").unwrap();
+        r.set_step_member("bob", "b", StepMember { schema: false, ..able });
+        assert_eq!(r.step_reason(true), None, "the room is not pinned yet");
+        r.pin_schema(Some("wordcraft/2_x1"));
+        assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_OLD_PEER), "bob named no schema in a strict room");
+        r.leave_as("bob", "b").unwrap();
+        assert_eq!(r.step_reason(true), None);
+    }
+
+    /// Review I-4: the step goes to the waiter refused first; a waiter that stops asking loses
+    /// its place after the expiry, and a release gives every waiter its time again.
+    #[test]
+    fn step_waiters_are_served_in_the_order_they_were_refused() {
+        use std::time::{Duration, Instant};
+        let mut r = Room::default();
+        let t0 = Instant::now();
+        assert_eq!(r.step_queue_ahead("alice", t0), None, "nobody waits");
+        r.note_step_wait("bob", t0);
+        r.note_step_wait("carol", t0 + Duration::from_millis(10));
+        assert_eq!(r.step_queue_ahead("alice", t0).as_deref(), Some("bob"), "alice is not waiting: bob is ahead");
+        assert_eq!(r.step_queue_ahead("carol", t0).as_deref(), Some("bob"));
+        assert_eq!(r.step_queue_ahead("bob", t0), None, "bob is first");
+        // Asking again keeps the first place.
+        r.note_step_wait("bob", t0 + Duration::from_secs(5));
+        assert_eq!(r.step_queue_ahead("carol", t0 + Duration::from_secs(5)).as_deref(), Some("bob"));
+        let waited = r.take_step_wait("bob");
+        assert!(waited < Duration::from_secs(60));
+        assert_eq!(r.step_queue_ahead("alice", t0 + Duration::from_secs(5)).as_deref(), Some("carol"));
+        // Carol has not asked for longer than the expiry: her place is gone.
+        let late = t0 + Duration::from_millis(10) + crate::steps::STEP_WAIT_EXPIRY + Duration::from_millis(1);
+        assert_eq!(r.step_queue_ahead("alice", late), None);
     }
 
     /// A step grant: begun, its op stamped in the history, ended only by its own holder and

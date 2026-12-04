@@ -48,6 +48,23 @@ pub const LOOP_MAX: usize = 100;
 pub const LOOP_WINDOW: Duration = Duration::from_secs(10);
 pub const LOOP_PAUSE: Duration = Duration::from_secs(5);
 
+/// A refused part or commit is logged (`step_refused`) the first time on a connection, then once
+/// in this many: part streams are not under the looping guard, and a client looping on bad parts
+/// must not flood the log.
+pub const REFUSAL_LOG_EVERY: u64 = 100;
+
+/// How long a refused step request keeps its place in the room's queue without asking again
+/// (design 12.2: others queue, in order). Every release starts the count again, so a waiter
+/// behind a long step keeps its place while it waits for the release.
+pub const STEP_WAIT_EXPIRY: Duration = Duration::from_secs(10);
+
+/// What a step op whose lease is about to lapse needs left of it to be ordered: the lesser of
+/// one second and a quarter of its lease. An op checked with less could be ordered after the
+/// lease lapsed on the bus and somebody else was granted the step.
+pub fn fence_margin(lease: Duration) -> Duration {
+    (lease / 4).min(Duration::from_secs(1))
+}
+
 /// The replica schema families whose rooms refuse a join that names no schema (design 2.5):
 /// `wordcraft/2` and later. A pinned room of such a family holds `extras`, which a client from
 /// before steps would neither keep nor save.
@@ -135,6 +152,9 @@ pub struct StepMember {
     /// The member is the document service, with or without `step`. A service is never an
     /// "older editor": it does not edit what a step pauses.
     pub service: bool,
+    /// The member named a replica schema. One that named none in a room pinned to a strict
+    /// family (it joined before the room was pinned) counts as an older editor (design 2.5).
+    pub schema: bool,
 }
 
 /// Why a room takes no steps now, or `None` when it does: [`REASON_OFF`] when switched off,
@@ -162,7 +182,10 @@ pub fn room_reason<'a>(on: bool, members: impl IntoIterator<Item = (bool, &'a St
 /// The step terms one member is told: the room's, unless it may not step itself
 /// ([`REASON_NO_RIGHT`]). The room's own reason wins over the member's: switched off is
 /// switched off for everybody.
-pub fn caps_for(config: &StepConfig, room: Option<&'static str>, may_step: bool) -> StepCaps {
+///
+/// `max_total` is the most a staged step's parts may add up to (what one op can carry), told
+/// with `multipart` so a client refuses a larger step before it stages any of it.
+pub fn caps_for(config: &StepConfig, room: Option<&'static str>, may_step: bool, max_total: u64) -> StepCaps {
     let reason = match room {
         Some(REASON_OFF) => Some(REASON_OFF),
         _ if !may_step => Some(REASON_NO_RIGHT),
@@ -174,6 +197,7 @@ pub fn caps_for(config: &StepConfig, room: Option<&'static str>, may_step: bool)
         max_bytes: config.max_bytes as u64,
         reason: reason.map(str::to_owned),
         multipart: config.on,
+        max_total: config.on.then_some(max_total),
     }
 }
 
@@ -315,20 +339,32 @@ impl StepGrant {
         Ok(())
     }
 
-    /// Take every staged part, in order, as one update, for the commit from `conn`. Whatever
-    /// happens, nothing stays staged.
-    pub fn take_staged(&mut self, conn: &str) -> Result<Vec<u8>, StageError> {
-        match self.staging.take() {
+    /// Every staged part, in order, as one update, for the commit from `conn`. The parts stay
+    /// staged until the op is ordered (the grant then ends with them) or refused for good
+    /// ([`StepGrant::drop_staging`]): a commit refused for now (`retry`) is sent again as it was,
+    /// with no parts. A commit before every part arrived drops them.
+    pub fn staged_update(&mut self, conn: &str) -> Result<Vec<u8>, StageError> {
+        match &self.staging {
             Some(s) if s.conn == conn && s.parts.len() as u32 == s.of => Ok(s.parts.concat()),
-            _ => Err(StageError::Incomplete),
+            _ => {
+                self.staging = None;
+                Err(StageError::Incomplete)
+            }
         }
+    }
+
+    /// Drop whatever is staged (its commit was refused for good).
+    pub fn drop_staging(&mut self) {
+        self.staging = None;
     }
 }
 
-/// The looping-client guard (design 12.2), per connection.
+/// The looping-client guard (design 12.2), per connection, and the count of each connection's
+/// refused parts and commits (for [`LoopGuard::log_refusal`]).
 #[derive(Default)]
 pub struct LoopGuard {
     seen: HashMap<String, (VecDeque<Instant>, Option<Instant>)>,
+    refusals: HashMap<String, u64>,
 }
 
 impl LoopGuard {
@@ -356,9 +392,18 @@ impl LoopGuard {
         Ok(())
     }
 
+    /// Count a refused part or commit of connection `conn`; whether to log it: the first, then
+    /// one in [`REFUSAL_LOG_EVERY`].
+    pub fn log_refusal(&mut self, conn: &str) -> bool {
+        let n = self.refusals.entry(conn.to_owned()).or_default();
+        *n += 1;
+        (*n - 1).is_multiple_of(REFUSAL_LOG_EVERY)
+    }
+
     /// Forget a connection (it closed).
     pub fn forget(&mut self, conn: &str) {
         self.seen.remove(conn);
+        self.refusals.remove(conn);
     }
 }
 
@@ -463,7 +508,7 @@ mod tests {
     }
 
     fn member(steps: bool, saver: bool, service: bool) -> StepMember {
-        StepMember { steps, saver, service }
+        StepMember { steps, saver, service, schema: true }
     }
 
     /// `Room::step_available` for each cause (design 7.2).
@@ -481,15 +526,17 @@ mod tests {
         assert_eq!(room_reason(true, [(true, &editor), (true, &saver), (false, &old)]), None, "an old reader pauses nothing");
         assert_eq!(room_reason(true, [(true, &old), (true, &editor)]), Some(REASON_NO_SAVER), "no saver is said first");
         let config = StepConfig::default();
-        let open = caps_for(&config, None, true);
+        let open = caps_for(&config, None, true, 9_000);
         assert!(open.available && open.reason.is_none() && open.multipart);
+        assert_eq!(open.max_total, Some(9_000), "the commit total is told with multipart");
+        assert_eq!(caps_for(&StepConfig::from_env_value("off"), None, true, 9_000).max_total, None);
         assert_eq!(open.lease_ms, 10_000);
         assert_eq!(open.max_bytes, STEP_MAX_BYTES as u64);
-        assert_eq!(caps_for(&config, None, false).reason.as_deref(), Some(REASON_NO_RIGHT));
-        assert_eq!(caps_for(&config, Some(REASON_OLD_PEER), false).reason.as_deref(), Some(REASON_NO_RIGHT));
-        assert_eq!(caps_for(&config, Some(REASON_OFF), false).reason.as_deref(), Some(REASON_OFF));
-        assert_eq!(caps_for(&config, Some(REASON_NO_SAVER), true).reason.as_deref(), Some(REASON_NO_SAVER));
-        assert!(!caps_for(&config, Some(REASON_NO_SAVER), true).available);
+        assert_eq!(caps_for(&config, None, false, 1).reason.as_deref(), Some(REASON_NO_RIGHT));
+        assert_eq!(caps_for(&config, Some(REASON_OLD_PEER), false, 1).reason.as_deref(), Some(REASON_NO_RIGHT));
+        assert_eq!(caps_for(&config, Some(REASON_OFF), false, 1).reason.as_deref(), Some(REASON_OFF));
+        assert_eq!(caps_for(&config, Some(REASON_NO_SAVER), true, 1).reason.as_deref(), Some(REASON_NO_SAVER));
+        assert!(!caps_for(&config, Some(REASON_NO_SAVER), true, 1).available);
     }
 
     fn grant() -> StepGrant {
@@ -501,15 +548,17 @@ mod tests {
         let mut g = grant();
         g.stage("s1", 1, 3, vec![1, 2], 4, 100).unwrap();
         g.stage("s1", 2, 3, vec![3], 4, 100).unwrap();
-        assert_eq!(g.take_staged("s1"), Err(StageError::Incomplete), "a commit before the last part");
+        assert_eq!(g.staged_update("s1"), Err(StageError::Incomplete), "a commit before the last part");
         assert!(!g.has_staged(), "an incomplete commit drops the parts");
         g.stage("s1", 1, 3, vec![1, 2], 4, 100).unwrap();
         g.stage("s1", 2, 3, vec![3], 4, 100).unwrap();
         g.stage("s1", 3, 3, vec![4, 5, 6], 4, 100).unwrap();
         assert_eq!(g.staged_bytes(), 6);
-        assert_eq!(g.take_staged("s1"), Ok(vec![1, 2, 3, 4, 5, 6]));
-        assert!(!g.has_staged());
-        assert_eq!(g.take_staged("s1"), Err(StageError::Incomplete), "nothing is left after a commit");
+        assert_eq!(g.staged_update("s1"), Ok(vec![1, 2, 3, 4, 5, 6]));
+        assert!(g.has_staged(), "the parts stay until the op is ordered or refused for good");
+        assert_eq!(g.staged_update("s1"), Ok(vec![1, 2, 3, 4, 5, 6]), "a commit sent again after a retry");
+        g.drop_staging();
+        assert_eq!(g.staged_update("s1"), Err(StageError::Incomplete), "nothing is left once dropped");
     }
 
     #[test]
@@ -540,14 +589,31 @@ mod tests {
         g.stage("s1", 1, 2, vec![1], 4, 100).unwrap();
         g.stage("s1", 1, 2, vec![9], 4, 100).unwrap();
         g.stage("s1", 2, 2, vec![8], 4, 100).unwrap();
-        assert_eq!(g.take_staged("s1"), Ok(vec![9, 8]), "part 1 started the parts again");
+        assert_eq!(g.staged_update("s1"), Ok(vec![9, 8]), "part 1 started the parts again");
         g.stage("s1", 1, 2, vec![1], 4, 100).unwrap();
         assert!(!g.drop_staging_of("s2"), "another connection's link closing");
         assert!(g.has_staged());
         assert!(g.drop_staging_of("s1"));
         assert!(!g.has_staged());
         g.stage("s1", 1, 1, vec![1], 4, 100).unwrap();
-        assert_eq!(g.take_staged("s2"), Err(StageError::Incomplete), "a commit from another connection");
+        assert_eq!(g.staged_update("s2"), Err(StageError::Incomplete), "a commit from another connection");
+    }
+
+    #[test]
+    fn refused_parts_are_logged_first_then_one_in_a_hundred() {
+        let mut guard = LoopGuard::default();
+        let logged: Vec<u32> = (1..=250).filter(|_| guard.log_refusal("s1")).collect();
+        assert_eq!(logged, vec![1, 101, 201], "the 1st, 101st and 201st of 250");
+        assert!(guard.log_refusal("s2"), "another connection's first");
+        guard.forget("s1");
+        assert!(guard.log_refusal("s1"), "counted again once the connection is forgotten");
+    }
+
+    #[test]
+    fn the_fence_margin_is_a_second_or_a_quarter_of_a_short_lease() {
+        assert_eq!(fence_margin(STEP_LEASE), Duration::from_secs(1));
+        assert_eq!(fence_margin(STEP_SLOW_LEASE), Duration::from_secs(1));
+        assert_eq!(fence_margin(Duration::from_millis(1_200)), Duration::from_millis(300));
     }
 
     #[test]
