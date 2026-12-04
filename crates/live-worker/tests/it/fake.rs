@@ -2,7 +2,7 @@
 //! is one line of text, built from the bytes it is opened with.
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -39,6 +39,10 @@ struct State_ {
     closes: usize,
     base_requests: usize,
     signed: bool,
+    /// Every step audit batch posted: (X-Craft-Worker, X-Craft-Body-Sig, body).
+    audit_posts: Vec<(String, String, Vec<u8>)>,
+    /// What the audit route answers next, oldest first (200 when empty).
+    audit_answers: std::collections::VecDeque<u16>,
 }
 
 type Shared = Arc<Mutex<State_>>;
@@ -64,6 +68,7 @@ impl FakeNextcloud {
             .route(&format!("{PREFIX}/base/{{room}}"), get(get_base))
             .route(&format!("{PREFIX}/room/{{room}}/heartbeat"), post(heartbeat))
             .route(&format!("{PREFIX}/room/{{room}}/close"), post(close))
+            .route(&format!("{PREFIX}/room/{{room}}/steps"), post(steps))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -88,6 +93,16 @@ impl FakeNextcloud {
 
     pub fn base_requests(&self) -> usize {
         self.lock().base_requests
+    }
+
+    /// Every step audit batch posted so far: its two signature headers and its body.
+    pub fn audit_posts(&self) -> Vec<(String, String, Vec<u8>)> {
+        self.lock().audit_posts.clone()
+    }
+
+    /// The statuses the audit route answers with next, oldest first.
+    pub fn script_audit(&self, answers: &[u16]) {
+        self.lock().audit_answers = answers.iter().copied().collect();
     }
 
     /// Whether every call carried a worker signature.
@@ -162,6 +177,15 @@ async fn close(State(st): State<Shared>, headers: HeaderMap, Path(_room): Path<S
     note_signature(&st, &headers);
     st.lock().unwrap_or_else(|e| e.into_inner()).closes += 1;
     reply(StatusCode::OK, &[], Vec::new())
+}
+
+async fn steps(State(st): State<Shared>, headers: HeaderMap, Path(_room): Path<String>, body: Bytes) -> Response {
+    note_signature(&st, &headers);
+    let h = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+    let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
+    s.audit_posts.push((h("X-Craft-Worker"), h("X-Craft-Body-Sig"), body.to_vec()));
+    let status = s.audit_answers.pop_front().unwrap_or(200);
+    reply(StatusCode::from_u16(status).unwrap_or(StatusCode::OK), &[], Vec::new())
 }
 
 // ---- a document of one line ------------------------------------------------------------------
@@ -284,11 +308,32 @@ pub struct FakeService {
     opened: Mutex<Option<Vec<u8>>>,
     /// Whether the document's saves hold everything (a test turns it off: a part held back).
     complete: Arc<AtomicBool>,
+    /// Whether it saves steps (`DocumentService::saves_steps`).
+    pub steps: bool,
+    /// Blob references its document reports unresolved.
+    unresolved: Arc<AtomicUsize>,
 }
 
 impl FakeService {
     pub fn new(pinned: bool) -> FakeService {
-        FakeService { pinned, schema: SCHEMA.to_owned(), opened: Mutex::new(None), complete: Arc::new(AtomicBool::new(true)) }
+        FakeService {
+            pinned,
+            schema: SCHEMA.to_owned(),
+            opened: Mutex::new(None),
+            complete: Arc::new(AtomicBool::new(true)),
+            steps: false,
+            unresolved: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// A service that saves steps.
+    pub fn with_steps() -> FakeService {
+        FakeService { steps: true, ..FakeService::new(false) }
+    }
+
+    /// From now on the document reports `n` blob references unresolved.
+    pub fn set_unresolved(&self, n: usize) {
+        self.unresolved.store(n, Ordering::SeqCst);
     }
 
     /// From now on the document's saves hold everything (`true`) or leave a part out (`false`).
@@ -306,6 +351,7 @@ pub struct FakeDoc<H: Hub> {
     engine: Engine,
     le: LiveEditing<H, Lines>,
     complete: Arc<AtomicBool>,
+    unresolved: Arc<AtomicUsize>,
 }
 
 impl<H: Hub> LiveDocument<H> for FakeDoc<H> {
@@ -335,6 +381,9 @@ impl<H: Hub> LiveDocument<H> for FakeDoc<H> {
     fn last_save_complete(&self) -> bool {
         self.complete.load(Ordering::SeqCst)
     }
+    fn unresolved_blobs(&self) -> usize {
+        self.unresolved.load(Ordering::SeqCst)
+    }
 }
 
 impl DocumentService for FakeService {
@@ -345,12 +394,15 @@ impl DocumentService for FakeService {
     fn open<H: Hub>(&self, hub: H, _room: &str, _file_name: &str, bytes: &[u8]) -> Result<FakeDoc<H>, String> {
         *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
         let le = LiveEditing::start(hub, RELAY_ROOM, seed(bytes).as_slice(), Access::Edit).map_err(|e| e.to_string())?;
-        Ok(FakeDoc { engine: Engine { doc: lines(bytes) }, le, complete: self.complete.clone() })
+        Ok(FakeDoc { engine: Engine { doc: lines(bytes) }, le, complete: self.complete.clone(), unresolved: self.unresolved.clone() })
     }
     fn pinned_base(&self) -> bool {
         self.pinned
     }
     fn schema(&self) -> &str {
         &self.schema
+    }
+    fn saves_steps(&self) -> bool {
+        self.steps
     }
 }
