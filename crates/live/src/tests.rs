@@ -371,7 +371,7 @@ fn a_late_catch_up_is_told_then_given_up() {
 const SCOPE: &str = "grid/struct";
 
 fn granted(seq: u64) -> LockEvent {
-    LockEvent::Granted { scope: SCOPE.into(), seq: Some(seq), token: None }
+    LockEvent::Granted { scope: SCOPE.into(), seq: Some(seq), token: None, lease_ms: None }
 }
 
 fn denied(holder: &str) -> LockEvent {
@@ -398,7 +398,7 @@ fn a_free_lock_runs_after_the_grant_seq_is_applied() {
 fn a_grant_without_seq_runs_at_once() {
     let mut q = Ordered::<u8>::new(SCOPE);
     q.request(1, 0.0).unwrap();
-    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: None, token: None }, 1.0);
+    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: None, token: None, lease_ms: None }, 1.0);
     assert_eq!(q.poll(0, 2.0), Polled::Run(1));
 }
 
@@ -426,7 +426,7 @@ fn held_by_other_updates_the_holder_and_other_scopes_are_ignored() {
     assert_eq!(q.waiting_for(), Some("carol~3"));
     let other = "grid/other".to_owned();
     assert!(q.on_lock(&LockEvent::Released { scope: other.clone(), reason: None, seq: None }, 3.0).is_empty());
-    assert!(q.on_lock(&LockEvent::Granted { scope: other, seq: Some(1), token: None }, 3.0).is_empty());
+    assert!(q.on_lock(&LockEvent::Granted { scope: other, seq: Some(1), token: None, lease_ms: None }, 3.0).is_empty());
     assert_eq!(q.waiting_for(), Some("carol~3"));
     assert_eq!(q.poll(99, 4.0), Polled::Nothing);
 }
@@ -530,7 +530,10 @@ fn mem_relay_serialises_two_holders() {
     let a_peer = peer_of(&relay, &a);
     lock_both(&mut a, &mut b);
     let (_, token) = relay.holder(SCOPE).expect("A holds it");
-    assert_eq!(a.le.take_lock_events(), vec![LockEvent::Granted { scope: SCOPE.into(), seq: Some(relay.seq()), token: Some(token) }]);
+    assert_eq!(
+        a.le.take_lock_events(),
+        vec![LockEvent::Granted { scope: SCOPE.into(), seq: Some(relay.seq()), token: Some(token), lease_ms: Some(crate::testing::LEASE_MS) }]
+    );
     assert!(b.le.take_lock_events().contains(&LockEvent::HeldByOther {
         scope: SCOPE.into(),
         holder: a_peer.clone(),
@@ -928,7 +931,7 @@ fn taking_lock_events_empties_them() {
 // Fencing: edits made under a fenced grant are ordered only while the grant is current.
 
 fn fenced(seq: u64, token: u64) -> LockEvent {
-    LockEvent::Granted { scope: SCOPE.into(), seq: Some(seq), token: Some(token) }
+    LockEvent::Granted { scope: SCOPE.into(), seq: Some(seq), token: Some(token), lease_ms: None }
 }
 
 fn lost(token: u64) -> LockEvent {
@@ -2166,7 +2169,7 @@ fn a_run_whose_own_op_is_refused_ends_as_refused() {
     };
     let mut q = Ordered::<&str>::new(SCOPE);
     q.request("insert", 0.0).unwrap();
-    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: Some(1), token: Some(7) }, 1.0);
+    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: Some(1), token: Some(7), lease_ms: None }, 1.0);
     assert_eq!(q.poll(1, 2.0), Polled::Run("insert"));
     q.on_lock(&refused(Some(6)), 3.0);
     q.on_lock(&refused(None), 3.0);
@@ -2180,7 +2183,7 @@ fn a_run_whose_own_op_is_refused_ends_as_refused() {
     assert_eq!(q.finish(true), vec![Action::SendUnlock], "the dead fence is never ended");
     // The next run that is lost is told as lost, not as this refusal.
     q.request("next", 8.0).unwrap();
-    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: Some(2), token: Some(8) }, 9.0);
+    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: Some(2), token: Some(8), lease_ms: None }, 9.0);
     assert_eq!(q.poll(2, 10.0), Polled::Run("next"));
     q.on_lock(&LockEvent::Lost { scope: SCOPE.into(), token: 8 }, 11.0);
     assert_eq!(q.poll(2, 12.0), Polled::LockLost { scope: SCOPE.into() });

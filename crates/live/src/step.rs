@@ -76,9 +76,10 @@ pub const WATCHDOG_EXTRA_MS: f64 = 2_000.0;
 /// After the lease, how long a sent step waits for the room's answer before the replica is
 /// marked for a resync from the room (step design section 15, merge condition).
 pub const ORDER_SLACK_MS: f64 = 2_000.0;
-/// The step lease when the relay does not say (step design 2.5).
+/// The step lease when neither the grant nor the room's terms say (step design 2.5).
 pub const STEP_LEASE_MS: u64 = 10_000;
-/// The lease of a step on the slow list.
+/// The lease a relay grants a step on the slow list (the holder times its step by the grant's
+/// own lease, never by this).
 pub const STEP_SLOW_LEASE_MS: u64 = 30_000;
 
 /// Why this editor's own step did not happen, as the transport sees it. An app adds its own
@@ -196,6 +197,32 @@ pub enum LockAnswer {
     Ordered { token: u64 },
     /// The step did not happen (or, after a send, was taken back: the replica is the room's).
     Failed(StepFailure),
+}
+
+/// How a step's edits enter this window's undo history
+/// ([`crate::LiveEditing::step_flush`], [`crate::LiveEditing::step_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepUndo {
+    /// A new edit: one undo step (of the replica steps it added; its untracked edits add
+    /// none), and the redo history is dropped.
+    Edit,
+    /// The step undoes the newest undo step (Undo run as a step): that step moves to redo.
+    Undo,
+    /// The step redoes the newest redo step: it moves back to undo.
+    Redo,
+    /// Outside the undo history: nothing changes in it.
+    Untracked,
+}
+
+/// What became of a step the window sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepSent {
+    /// Sent as the step's one op (or its outcome is the room's to settle). `undo_steps` is how
+    /// many replica undo steps it added to the history it went into ([`StepUndo`]): to undo for
+    /// an edit or a redo, to redo for an undo; `0` when untracked.
+    Sent { undo_steps: usize },
+    /// The command changed nothing: the lock went back at once.
+    Unchanged,
 }
 
 /// Why the relay released a step's lock ([`craft_collab::ReleaseReason`]).
@@ -322,16 +349,16 @@ pub(crate) struct Ctx<'a> {
     /// `(peer id, display, may edit)` of everyone in the room.
     pub roster: Vec<(&'a str, &'a str, bool)>,
     pub caps: Option<&'a StepCaps>,
+    /// The join's catch-up is over ([`craft_collab::Live::catching_up`] false).
+    pub caught_up: bool,
 }
 
 impl Ctx<'_> {
     fn display(&self, peer: &str) -> String {
         self.roster.iter().find(|(p, _, _)| *p == peer).map_or_else(|| crate::uid_of(peer).to_owned(), |(_, d, _)| (*d).to_owned())
     }
-    fn lease(&self, slow: bool) -> u64 {
-        if slow {
-            return STEP_SLOW_LEASE_MS;
-        }
+    /// The room's step lease, for a grant or a lock that did not name one.
+    fn lease(&self) -> u64 {
         self.caps.map(|c| c.lease_ms).filter(|l| *l > 0).unwrap_or(STEP_LEASE_MS)
     }
 }
@@ -339,8 +366,8 @@ impl Ctx<'_> {
 /// What the link carries out for the machine.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Out {
-    /// `lock_for(STEP_SCOPE, kind)`.
-    Lock { kind: String },
+    /// `lock_step(kind, slow)`.
+    Lock { kind: String, slow: bool },
     /// `unlock(STEP_SCOPE)`.
     Unlock,
     /// The `step_ready` ephemeral.
@@ -370,8 +397,9 @@ enum Own {
     Draining { token: u64, peers: Vec<String> },
     /// Drained: the app runs and sends.
     Running { token: u64 },
-    /// Sent; `since` counts the slack from (the send, or the rejoin after it).
-    Sent { token: u64, since: f64 },
+    /// Sent at `since`. After a rejoin `since` is the end of the join's catch-up (`None`
+    /// until then), and the resend gets a whole lease for its answer.
+    Sent { token: u64, since: Option<f64>, rejoined: bool },
 }
 
 /// The pause this window is in.
@@ -380,6 +408,8 @@ struct Paused {
     pause: Pause,
     since: f64,
     ready_sent: bool,
+    /// Released `done` at this sequence before the op was applied: resume once it is.
+    until: Option<u64>,
 }
 
 /// The step machine of one window: holder and peer side.
@@ -390,8 +420,9 @@ pub(crate) struct Steps {
     kind: String,
     slow: bool,
     open: bool,
-    /// The current grant's token and when it came.
+    /// The current grant's token, its lease as the relay granted it, and when it came.
     token: Option<u64>,
+    lease_ms: Option<u64>,
     granted_at: f64,
     /// A release of the held grant came with `timeout`.
     timed_out: bool,
@@ -420,6 +451,7 @@ impl Steps {
             slow: false,
             open: false,
             token: None,
+            lease_ms: None,
             granted_at: 0.0,
             timed_out: false,
             denied_by: None,
@@ -516,7 +548,7 @@ impl Steps {
         let Own::Running { token } = self.own else { return };
         match outcome {
             Ok(true) | Err(SendError::Unknown(_)) => {
-                self.own = Own::Sent { token, since: now };
+                self.own = Own::Sent { token, since: Some(now), rejoined: false };
                 self.events.push(StepEvent::Sent { at_ms: now });
             }
             Ok(false) => {
@@ -651,8 +683,9 @@ impl Steps {
     fn on_lock(&mut self, event: &LockEvent, ctx: &Ctx<'_>) {
         let now = ctx.now;
         match event {
-            LockEvent::Granted { token: Some(token), .. } if self.open && self.token.is_none() => {
+            LockEvent::Granted { token: Some(token), lease_ms, .. } if self.open && self.token.is_none() => {
                 self.token = Some(*token);
+                self.lease_ms = *lease_ms;
                 self.granted_at = now;
                 self.timed_out = false;
                 self.answers.push_back(LockAnswer::Granted { token: *token });
@@ -672,7 +705,7 @@ impl Steps {
                     self.answers.push_back(LockAnswer::Busy { holder: name.clone() });
                     self.events.push(StepEvent::Denied { at_ms: now, holder: name });
                 }
-                let lease = lease_ms.unwrap_or_else(|| ctx.lease(false));
+                let lease = lease_ms.unwrap_or_else(|| ctx.lease());
                 self.pause(holder, ctx.display(holder), token.unwrap_or(0), kind.clone().unwrap_or_default(), lease, ctx);
             }
             LockEvent::StepOrdered { token, .. } => {
@@ -688,9 +721,13 @@ impl Steps {
                     self.resume(Resume::Landed, now);
                 }
             }
-            LockEvent::Released { reason, .. } => {
-                if self.paused.is_some() {
-                    self.resume(Resume::Released(Release::of(*reason)), now);
+            LockEvent::Released { reason, seq, .. } => {
+                match (reason, seq, self.paused.as_mut()) {
+                    // Done, but the op is not in this replica yet (a catch-up, a gap): the
+                    // pause lasts until it is, bounded by the watchdog.
+                    (Some(ReleaseReason::Done), Some(seq), Some(p)) if ctx.applied < *seq => p.until = Some(*seq),
+                    (_, _, Some(_)) => self.resume(Resume::Released(Release::of(*reason)), now),
+                    _ => {}
                 }
                 if self.token.is_some() && *reason == Some(ReleaseReason::Timeout) {
                     self.timed_out = true;
@@ -714,7 +751,7 @@ impl Steps {
             self.resume(Resume::LinkDropped, now);
         }
         if let Some(lock) = step_lock {
-            let lease = lock.lease_ms.unwrap_or_else(|| ctx.lease(false));
+            let lease = lock.lease_ms.unwrap_or_else(|| ctx.lease());
             self.pause(&lock.holder, ctx.display(&lock.holder), lock.token.unwrap_or(0), lock.kind.unwrap_or_default(), lease, ctx);
         }
         // Holder.
@@ -729,7 +766,8 @@ impl Steps {
                 self.fail(StepFailure::LinkLost, now);
                 self.finish();
             }
-            Own::Sent { token, .. } => self.own = Own::Sent { token, since: now },
+            // The resend settles it; its answer is timed from the end of the catch-up.
+            Own::Sent { token, .. } => self.own = Own::Sent { token, since: None, rejoined: true },
             Own::Waiting => {
                 // A grant not run under yet is asked for again by `Ordered`.
                 self.token = None;
@@ -815,15 +853,31 @@ impl Steps {
             return;
         }
         let now = ctx.now;
-        let lease = ctx.lease(self.slow) as f64;
+        let lease = self.lease_ms.unwrap_or_else(|| ctx.lease()) as f64;
+        if let Own::Sent { since, .. } = &mut self.own
+            && since.is_none()
+            && ctx.caught_up
+            && ctx.connected
+        {
+            *since = Some(now);
+        }
         match self.own {
             Own::Waiting | Own::Draining { .. } | Own::Running { .. } if self.timed_out || now - self.granted_at >= lease => {
                 self.fail(StepFailure::Timeout, now);
                 self.finish();
             }
-            Own::Sent { since, .. } if now - self.granted_at >= lease + ORDER_SLACK_MS && now - since >= ORDER_SLACK_MS && ctx.connected => {
-                // Sent, and no answer by the lease plus the slack on a link that stayed up: the
-                // room's word on it is lost. The replica may hold an op the room does not (or
+            Own::Sent { since: Some(since), rejoined, .. }
+                if ctx.connected
+                    && if rejoined {
+                        now - since >= lease + ORDER_SLACK_MS
+                    } else {
+                        now - self.granted_at >= lease + ORDER_SLACK_MS && now - since >= ORDER_SLACK_MS
+                    } =>
+            {
+                // Sent, and no answer by the lease plus the slack on a link that stayed up (or,
+                // after a rejoin, a whole lease past its catch-up for the resend's answer): the
+                // room's word on it is lost. R1 has no resync from the room's state on a healthy
+                // link (its resync is a reopen), so the replica is given up. The replica may hold an op the room does not (or
                 // miss one it does), so it is given up for a resync from the room, never
                 // released silently (step design 15).
                 log::warn!("live: a step's op got no answer by its lease; giving the replica up for a resync from the room");
@@ -839,6 +893,11 @@ impl Steps {
         let now = ctx.now;
         if self.paused.is_some() && !ctx.connected {
             self.resume(Resume::LinkDropped, now);
+        }
+        if let Some(p) = &self.paused
+            && p.until.is_some_and(|seq| ctx.applied >= seq)
+        {
+            self.resume(Resume::Released(Release::Done), now);
         }
         if let Some(p) = &self.paused
             && now - p.since >= p.pause.lease_ms as f64 + WATCHDOG_EXTRA_MS
@@ -880,7 +939,7 @@ impl Steps {
         }
         let pause = Pause { token, holder_id: holder_id.to_owned(), holder, kind, lease_ms };
         self.events.push(StepEvent::Paused { at_ms: ctx.now, pause: pause.clone() });
-        self.paused = Some(Paused { pause, since: ctx.now, ready_sent: false });
+        self.paused = Some(Paused { pause, since: ctx.now, ready_sent: false, until: None });
     }
 
     fn resume(&mut self, why: Resume, now: f64) {
@@ -894,7 +953,7 @@ impl Steps {
     fn act(&mut self, actions: Vec<Action>) {
         for a in actions {
             self.out.push(match a {
-                Action::SendLock => Out::Lock { kind: self.kind.clone() },
+                Action::SendLock => Out::Lock { kind: self.kind.clone(), slow: self.slow },
                 Action::SendUnlock => Out::Unlock,
             });
         }
@@ -919,6 +978,7 @@ impl Steps {
         self.own = Own::Waiting;
         self.open = false;
         self.token = None;
+        self.lease_ms = None;
         self.timed_out = false;
     }
 }

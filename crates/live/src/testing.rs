@@ -21,7 +21,7 @@
 //!   (`no_saver`, `old_peer`; `off` after [`MemRelay::steps_off`]). Step codes and `room_caps`
 //!   go only to connections that named `steps`.
 //! - **The grant.** One holder at a time, a fencing token per grant, a lease of
-//!   [`STEP_LEASE_MS`] that is never extended (a refresh is ignored); `presence_lock` and
+//!   [`STEP_LEASE_MS`] ([`STEP_SLOW_LEASE_MS`] when the request said `slow`) that is never extended (a refresh is ignored); `presence_lock` and
 //!   `Joined.locks` carry the kind, the token and the lease. A request is refused with
 //!   `step_read_only` (a read ticket), `step_unavailable` (with the reason) or a code set with
 //!   [`MemRelay::refuse_next_step_request`].
@@ -51,6 +51,9 @@ pub const LEASE_MS: u64 = 60_000;
 
 /// The lease of a step grant in a [`MemRelay::with_steps`] relay.
 pub const STEP_LEASE_MS: u64 = 10_000;
+
+/// The lease of a slow step's grant (the lock request said `slow`).
+pub const STEP_SLOW_LEASE_MS: u64 = 30_000;
 
 /// The largest step op a [`MemRelay::with_steps`] relay orders by default (step design 12).
 pub const STEP_MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -97,6 +100,7 @@ struct StepRules {
     used: HashSet<u64>,
     /// The kind and lease of the step grant held now.
     kind: Option<String>,
+    lease_ms: u64,
     /// Parts staged under the grant held now: `(holder, token, of, parts)`.
     staged: Option<(usize, u64, u32, Vec<Vec<u8>>)>,
     /// Parts staged so far, and parts discarded uncommitted.
@@ -504,6 +508,7 @@ impl Relay {
         self.granted.insert(at, space);
         let roster = self.roster();
         let step_kind = self.steps.as_ref().and_then(|st| st.kind.clone());
+        let step_lease = self.steps.as_ref().map_or(STEP_LEASE_MS, |st| st.lease_ms);
         let stepping = self.steps.is_some();
         let locks: Vec<LockState> = self
             .locks
@@ -514,7 +519,7 @@ impl Relay {
                 if stepping && scope == STEP_SCOPE {
                     state.kind.clone_from(&step_kind);
                     state.token = Some(*token);
-                    state.lease_ms = Some(STEP_LEASE_MS);
+                    state.lease_ms = Some(step_lease);
                 }
                 Some(state)
             })
@@ -694,7 +699,8 @@ impl Relay {
     }
 
     /// A step request from `at` (relay with steps): refused, denied or granted.
-    fn lock_step(&mut self, at: usize, kind: Option<String>) {
+    fn lock_step(&mut self, at: usize, kind: Option<String>, slow: bool) {
+        let lease = if slow { STEP_SLOW_LEASE_MS } else { STEP_LEASE_MS };
         let scope = STEP_SCOPE.to_owned();
         let Some((names_steps, may_edit, me)) = self.conns.get(at).map(|c| (craft_collab::names_steps(&c.caps), c.may_edit, c.pid.clone())) else {
             return;
@@ -745,15 +751,16 @@ impl Relay {
         };
         if let Some(st) = self.steps.as_mut() {
             st.kind.clone_from(&kind);
+            st.lease_ms = lease;
         }
         self.broadcast(
-            &ServerMsg::PresenceLock { doc: ROOM.into(), scope: scope.clone(), holder: me, kind, token: Some(token), lease_ms: Some(STEP_LEASE_MS) },
+            &ServerMsg::PresenceLock { doc: ROOM.into(), scope: scope.clone(), holder: me, kind, token: Some(token), lease_ms: Some(lease) },
             Some(at),
         );
         self.locks.push((scope.clone(), at, token));
         let seq = self.seq;
         if let Some(c) = self.conns.get_mut(at) {
-            c.inbox.push_back(ServerMsg::LockGranted { doc: ROOM.into(), scope, seq: Some(seq), token: Some(token), lease_ms: Some(STEP_LEASE_MS) });
+            c.inbox.push_back(ServerMsg::LockGranted { doc: ROOM.into(), scope, seq: Some(seq), token: Some(token), lease_ms: Some(lease) });
         }
     }
 
@@ -945,7 +952,7 @@ impl Relay {
                 }
                 self.broadcast(&ServerMsg::Ephemeral { doc: ROOM.into(), origin, kind, payload }, Some(at));
             }
-            ClientMsg::Lock { scope, kind, .. } if self.steps.is_some() && scope == STEP_SCOPE => self.lock_step(at, kind),
+            ClientMsg::Lock { scope, kind, slow, .. } if self.steps.is_some() && scope == STEP_SCOPE => self.lock_step(at, kind, slow),
             ClientMsg::Lock { scope, .. } => {
                 if !conn.may_edit {
                     conn.inbox.push_back(ServerMsg::Error {

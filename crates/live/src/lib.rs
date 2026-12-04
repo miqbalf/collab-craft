@@ -103,7 +103,7 @@ pub mod step;
 
 pub use step::{
     DRAIN_MS, HolderPhase, Holding, LockAnswer, ORDER_SLACK_MS, Pause, Release, Resume, STEP_LEASE_MS, STEP_SLOW_LEASE_MS, SendError, StepEvent,
-    StepFailure, WATCHDOG_EXTRA_MS,
+    StepFailure, StepSent, StepUndo, WATCHDOG_EXTRA_MS,
 };
 
 /// An in-memory relay for host tests; feature `test-util`, never in a release build.
@@ -431,7 +431,7 @@ impl Seen {
             // A fenced grant is announced by `Live` once its fence starts (a newer grant waits
             // for the old fence to settle), so the app never runs under a fence not yet started.
             ServerMsg::LockGranted { scope, seq, token: None, .. } => {
-                self.push_lock(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None });
+                self.push_lock(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None, lease_ms: None });
             }
             ServerMsg::LockDenied { scope, holder, .. } => self.push_lock(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
             // A request refused outright (a step the room cannot take now), named by its scope.
@@ -1631,13 +1631,14 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
     /// the step's one fenced op. Call it right after running the command on
     /// [`LockAnswer::Drained`]; flush what was typed before the command with
     /// [`flush`](Self::flush) first. Edits reported after an Undo or Redo in the same batch stay
-    /// for the next [`flush`](Self::flush).
+    /// for the next [`flush`](Self::flush). `undo` says how the step enters the undo history.
     ///
-    /// `Ok(())`: sent, or nothing changed (then the lock went back at once, and
-    /// [`StepEvent::Done`] says `changed: false`). [`SendError`] says what became of it
-    /// otherwise; the engine's edits are put back where nothing was made. A failure is also told
-    /// once as [`StepEvent::Failed`], and never again by [`step_poll`](Self::step_poll).
-    pub fn step_flush(&mut self, app: &mut impl LiveApp<K>) -> Result<(), SendError> {
+    /// [`StepSent::Sent`] with the undo steps it added, or [`StepSent::Unchanged`] (the lock
+    /// went back at once, and [`StepEvent::Done`] says `changed: false`). [`SendError`] says
+    /// what became of it otherwise; the engine's edits are put back where nothing was made. A
+    /// failure is told once as [`StepEvent::Failed`] and by this result, never again by
+    /// [`step_poll`](Self::step_poll), and never as an English notice: the app words it.
+    pub fn step_flush(&mut self, app: &mut impl LiveApp<K>, undo: StepUndo) -> Result<StepSent, SendError> {
         let mut group = Vec::new();
         {
             let mut shared = lock(&self.shared);
@@ -1652,19 +1653,21 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             rest.append(&mut shared.queue);
             shared.queue = rest;
         }
-        self.send_step(app, group, true, |replica, app, edits| app.local(replica, edits))
+        self.send_step(app, group, true, undo, |replica, app, edits| app.local(replica, edits))
     }
 
     /// [`step_flush`](Self::step_flush) for a step made on the replica directly: `edit` makes
-    /// the whole step (every transaction it likes, made untracked by the app if undo must not
-    /// split it) and returns its updates, which leave as the one fenced op. The engine is
-    /// resynced from the replica afterwards.
+    /// the whole step (every transaction it likes; what it makes untracked adds no undo step)
+    /// and returns its updates, which leave as the one fenced op. The engine is resynced from
+    /// the replica afterwards. An Undo or Redo run as a step undoes or redoes on the replica
+    /// here, with `undo` [`StepUndo::Undo`] or [`StepUndo::Redo`].
     pub fn step_with(
         &mut self,
         app: &mut impl LiveApp<K>,
+        undo: StepUndo,
         edit: impl FnOnce(&mut K::Replica) -> Result<Vec<Vec<u8>>, LiveError>,
-    ) -> Result<(), SendError> {
-        self.send_step(app, Vec::new(), false, |replica, _, _| edit(replica).map_err(|e| LocalError::Failed(e.to_string())))
+    ) -> Result<StepSent, SendError> {
+        self.send_step(app, Vec::new(), false, undo, |replica, _, _| edit(replica).map_err(|e| LocalError::Failed(e.to_string())))
     }
 
     /// Give the step back: before it ran (the request is dropped; a grant that still comes is
@@ -1730,11 +1733,13 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         self.live.step_caps().is_some_and(|c| c.multipart)
     }
 
-    /// The steps' clock: the host's, or the pumps at 60 a second.
+    /// The steps' clock: the host's ([`set_clock`](Self::set_clock)), else the real one (the
+    /// page's `Date.now()` on the web, `Instant` natively). Only a wasm build without the page,
+    /// which has no clock at all, counts pumps at 60 a second.
     fn step_now(&mut self) -> f64 {
         match self.clock.as_mut() {
             Some(clock) => clock(),
-            None => f64::from(self.step_frames) * 1000.0 / 60.0,
+            None => craft_collab::now_ms().unwrap_or_else(|| f64::from(self.step_frames) * 1000.0 / 60.0),
         }
     }
 
@@ -1755,6 +1760,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             service_uid: &self.service_uid,
             roster: roster.iter().map(|(p, d, e)| (p.as_str(), d.as_str(), *e)).collect(),
             caps: self.live.step_caps(),
+            caught_up: !self.live.catching_up(),
         };
         f(&mut self.steps, &ctx)
     }
@@ -1780,7 +1786,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             }
             for out in outs {
                 match out {
-                    step::Out::Lock { kind } => match self.live.lock_for(craft_collab::STEP_SCOPE, &kind) {
+                    step::Out::Lock { kind, slow } => match self.live.lock_step(&kind, slow) {
                         Ok(()) => {}
                         Err(craft_collab::Error::Refused(why)) => {
                             log::info!("live: a step was not asked for: {why}");
@@ -1822,8 +1828,9 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         app: &mut A,
         group: Vec<K::Edit>,
         via_local: bool,
+        undo: StepUndo,
         make: impl FnOnce(&mut K::Replica, &mut A, &[K::Edit]) -> Result<Vec<Vec<u8>>, LocalError>,
-    ) -> Result<(), SendError> {
+    ) -> Result<StepSent, SendError> {
         let now = self.step_now();
         if self.steps.sendable().is_none() {
             // Not drained (never granted, already sent, given back): nothing of it may go out.
@@ -1833,11 +1840,11 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             return Err(SendError::NotSent(StepFailure::LockLost));
         }
         self.steps.ran(now);
-        let outcome = self.send_step_now(app, group, via_local, make);
+        let outcome = self.send_step_now(app, group, via_local, undo, make);
         let now = self.step_now();
-        self.steps.sent(outcome, now);
+        self.steps.sent(outcome.map(|sent| sent != StepSent::Unchanged), now);
         self.step_outs();
-        outcome.map(|_| ())
+        outcome
     }
 
     fn send_step_now<A: LiveApp<K>>(
@@ -1845,8 +1852,9 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         app: &mut A,
         group: Vec<K::Edit>,
         via_local: bool,
+        undo: StepUndo,
         make: impl FnOnce(&mut K::Replica, &mut A, &[K::Edit]) -> Result<Vec<Vec<u8>>, LocalError>,
-    ) -> Result<bool, SendError> {
+    ) -> Result<StepSent, SendError> {
         if !self.live.connected() {
             if !group.is_empty() {
                 self.put_back(app, group);
@@ -1855,14 +1863,19 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         }
         let before = self.live.unconfirmed_edits();
         let mut made: Option<Result<usize, LocalError>> = None;
-        let sent = self.live.step_edit(|replica| match make(replica, app, &group) {
-            Ok(updates) => {
-                made = Some(Ok(updates.len()));
-                Ok(updates)
-            }
-            Err(e) => {
-                made = Some(Err(e));
-                Ok(Vec::new())
+        let mut depths = None;
+        let sent = self.live.step_edit(|replica| {
+            let before = replica.undo_depth();
+            match make(replica, app, &group) {
+                Ok(updates) => {
+                    made = Some(Ok(updates.len()));
+                    depths = before.zip(replica.undo_depth());
+                    Ok(updates)
+                }
+                Err(e) => {
+                    made = Some(Err(e));
+                    Ok(Vec::new())
+                }
             }
         });
         let count = match made {
@@ -1878,24 +1891,24 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 };
                 return Err(SendError::NotSent(why));
             }
+            // The app words these (step design 14): no notice from here.
             Some(Err(LocalError::Refused(why))) => {
+                log::info!("live: the app refused a step: {why}");
                 if !group.is_empty() {
                     self.put_back(app, group);
                 }
-                self.notices.push(why);
                 return Err(SendError::NotSent(StepFailure::NotShared));
             }
             Some(Err(LocalError::Failed(e))) => {
                 log::warn!("live: the shared document refused a step: {e}");
                 self.resync(app);
-                self.notices.push(PARTIAL.to_owned());
                 return Err(SendError::NotSent(StepFailure::NotShared));
             }
-            Some(Ok(0)) => return Ok(false),
+            Some(Ok(0)) => return Ok(StepSent::Unchanged),
             Some(Ok(count)) => count,
         };
         let outcome = match sent {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(()),
             // Refused here as the relay would (too large for a room that does not stage): the
             // run is already taken back, the app is reset from the room's state next pump.
             Err(_) if self.live.fence().is_none() && self.live.open_fence().is_some() => return Err(SendError::Refused(StepFailure::TooLarge)),
@@ -1911,24 +1924,65 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 return Err(SendError::NotSent(StepFailure::ReplicaBroken));
             }
         };
-        let mut s = lock(&self.shared);
-        s.undo.push(count);
-        s.redo.clear();
-        drop(s);
+        let undo_steps = self.step_history(undo, depths, count);
         if via_local {
             match app.landed() {
                 Landed::Done => {}
                 Landed::Resync => self.resync(app),
                 Landed::Partial => {
+                    log::warn!("live: the engine took a step only in part; rebuilt from the replica");
                     self.resync(app);
-                    self.notices.push(PARTIAL.to_owned());
                 }
             }
         } else {
             self.resync(app);
         }
         self.follow_carets(&*app);
-        outcome
+        outcome.map(|()| StepSent::Sent { undo_steps })
+    }
+
+    /// Put a sent step into the undo history as `undo` says, counting the replica undo steps
+    /// it added from `depths` (`(undo, redo)` before and after; `updates` when the replica
+    /// cannot tell). Returns that count.
+    fn step_history(&mut self, undo: StepUndo, depths: Option<((usize, usize), (usize, usize))>, updates: usize) -> usize {
+        let mut s = lock(&self.shared);
+        let added = |redo: bool, fallback: Option<usize>| match depths {
+            Some(((u0, r0), (u1, r1))) => {
+                if redo {
+                    r1.saturating_sub(r0)
+                } else {
+                    u1.saturating_sub(u0)
+                }
+            }
+            None => fallback.unwrap_or(updates),
+        };
+        match undo {
+            StepUndo::Edit => {
+                let n = added(false, None);
+                if n > 0 {
+                    s.undo.push(n);
+                    s.redo.clear();
+                }
+                n
+            }
+            StepUndo::Undo => {
+                let was = s.undo.pop();
+                let n = added(true, was);
+                if n > 0 {
+                    s.redo.push(n);
+                }
+                n
+            }
+            StepUndo::Redo => {
+                let was = s.redo.pop();
+                let n = added(false, was);
+                if n > 0 {
+                    s.undo.push(n);
+                }
+                n
+            }
+            StepUndo::Untracked => 0,
+        }
     }
 }
 
