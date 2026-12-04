@@ -88,6 +88,6 @@ pub use replica::{MAX_OP_BLOCKS, MAX_STATE_BLOCKS, Replica, YReplica, update_blo
 pub use session::{Effect, Session};
 pub use token::doc_from_token;
 pub use wake::Wake;
-pub use ydoc::{Attributes, BlockChange, LiveDoc, LiveError, SeedBlock};
+pub use ydoc::{Attributes, BlockChange, EXTRAS, LiveDoc, LiveError, MAX_EXTRA_KEY_BYTES, SeedBlock};
 /// The CRDT under every replica, for an app that writes its own schema on [`YReplica`].
 pub use yrs;
