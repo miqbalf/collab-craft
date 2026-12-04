@@ -59,6 +59,9 @@ struct Relay {
     refreshes: Vec<(String, u64)>,
     /// How many of the next submits the relay refuses for now (the retry code).
     refuse_submits: usize,
+    /// How many of the next lock requests the relay refuses for now (the retry code, with the
+    /// scope and no `local`: its bus did not answer).
+    refuse_locks: usize,
 }
 
 /// The relay, shared by its hubs.
@@ -135,6 +138,12 @@ impl MemRelay {
         self.0.borrow_mut().refuse_submits = count;
     }
 
+    /// The next `count` lock requests are refused for now (the relay's bus did not answer): the
+    /// client asks again later.
+    pub fn refuse_next_locks(&self, count: usize) {
+        self.0.borrow_mut().refuse_locks = count;
+    }
+
     /// While `fail`, every send from `hub` returns an error and reaches nobody.
     pub fn fail_sends(&self, hub: &MemHub, fail: bool) {
         if let Some(c) = self.0.borrow_mut().conns.get_mut(hub.at) {
@@ -185,7 +194,15 @@ impl MemRelay {
     /// ticket), with `detail` in its words. The link stays up until [`MemRelay::drop_link`].
     pub fn refuse(&self, hub: &MemHub, code: &str, detail: &str) {
         if let Some(c) = self.0.borrow_mut().conns.get_mut(hub.at) {
-            c.inbox.push_back(ServerMsg::Error { doc: ROOM.into(), detail: detail.into(), local: None, code: Some(code.into()) });
+            c.inbox.push_back(ServerMsg::Error {
+                doc: ROOM.into(),
+                detail: detail.into(),
+                local: None,
+                code: Some(code.into()),
+                scope: None,
+                reason: None,
+                retry_ms: None,
+            });
         }
     }
 
@@ -316,7 +333,7 @@ impl Relay {
             .locks
             .iter()
             .filter(|(_, h, _)| *h != at)
-            .filter_map(|(scope, h, _)| Some(LockState { scope: scope.clone(), holder: self.conns.get(*h)?.pid.clone() }))
+            .filter_map(|(scope, h, _)| Some(LockState::new(scope.clone(), self.conns.get(*h)?.pid.clone())))
             .collect();
         let Some(pid) = self.conns.get(at).map(|c| c.pid.clone()) else { return };
         let joined = ServerMsg::Joined {
@@ -331,6 +348,7 @@ impl Relay {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         };
         let replay = self.log.clone();
         let others: Vec<ServerMsg> = self
@@ -358,7 +376,7 @@ impl Relay {
         let held: Vec<String> = self.locks.iter().filter(|(_, h, _)| *h == at).map(|(s, _, _)| s.clone()).collect();
         self.locks.retain(|(_, h, _)| *h != at);
         for scope in held {
-            self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope }, Some(at));
+            self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope, reason: None, seq: None }, Some(at));
         }
     }
 
@@ -380,6 +398,9 @@ impl Relay {
                         detail: "read-only access to this file".into(),
                         local: Some(local),
                         code: None,
+                        scope: None,
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }
@@ -390,6 +411,9 @@ impl Relay {
                         detail: "the relay's bus did not answer".into(),
                         local: Some(local),
                         code: Some(craft_collab::RETRY.into()),
+                        scope: None,
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }
@@ -402,6 +426,9 @@ impl Relay {
                             detail: format!("you no longer hold {}; that change was not shared", fence.scope),
                             local: Some(local),
                             code: Some(craft_collab::FENCED.into()),
+                            scope: None,
+                            reason: None,
+                            retry_ms: None,
                         });
                     }
                     return;
@@ -409,7 +436,7 @@ impl Relay {
                 let Some(conn) = self.conns.get_mut(at) else { return };
                 let origin = conn.pid.clone();
                 self.seq += 1;
-                let op = ServerMsg::Op { doc: ROOM.into(), seq: self.seq, origin, local: Some(local), command, params, scope: None };
+                let op = ServerMsg::Op { doc: ROOM.into(), seq: self.seq, origin, local: Some(local), command, params, scope: None, step: None };
                 self.log.push(op.clone());
                 self.broadcast(&op, None);
             }
@@ -426,6 +453,22 @@ impl Relay {
                         detail: "read-only access to this file".into(),
                         local: None,
                         code: None,
+                        scope: None,
+                        reason: None,
+                        retry_ms: None,
+                    });
+                    return;
+                }
+                if self.refuse_locks > 0 {
+                    self.refuse_locks -= 1;
+                    conn.inbox.push_back(ServerMsg::Error {
+                        doc: ROOM.into(),
+                        detail: "the relay's bus did not answer".into(),
+                        local: None,
+                        code: Some(craft_collab::RETRY.into()),
+                        scope: Some(scope),
+                        reason: None,
+                        retry_ms: None,
                     });
                     return;
                 }
@@ -446,7 +489,17 @@ impl Relay {
                             *last
                         };
                         if holder.is_none() {
-                            self.broadcast(&ServerMsg::PresenceLock { doc: ROOM.into(), scope: scope.clone(), holder: me }, Some(at));
+                            self.broadcast(
+                                &ServerMsg::PresenceLock {
+                                    doc: ROOM.into(),
+                                    scope: scope.clone(),
+                                    holder: me,
+                                    kind: None,
+                                    token: None,
+                                    lease_ms: None,
+                                },
+                                Some(at),
+                            );
                         }
                         self.locks.retain(|(s, _, _)| *s != scope);
                         self.locks.push((scope.clone(), at, token));
@@ -474,7 +527,7 @@ impl Relay {
                 if self.locks.iter().any(|(s, h, t)| *s == scope && *h == at && token.is_none_or(|token| token == *t)) =>
             {
                 self.locks.retain(|(s, _, _)| *s != scope);
-                self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope }, None);
+                self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope, reason: None, seq: None }, None);
             }
             ClientMsg::Refresh { scope, token, .. } => {
                 self.refreshes.push((scope.clone(), token));

@@ -1,0 +1,72 @@
+//! Capture tool, run once on collab-craft 7d26fcd (it is not part of any build): prints the JSON
+//! corpus that steps/r1 keeps as `crates/collab/src/tests/corpus_7d26fcd.json`.
+//!
+//! * `old_wire`: every relay-to-client message as 7d26fcd encodes it, every field set.
+//! * `read_by_old`: each new-format message of `new_format.json` (stdin), as 7d26fcd's decoder
+//!   reads it (`read`, re-encoded; `null` when it cannot), and for errors whether 7d26fcd reads
+//!   it as a refused connection.
+//! * `relay_events`: the client events the 7d26fcd relay has handlers for.
+use craft_collab::proto::{LockState, PeerAccess, Presence, ServerMsg};
+use serde_json::{Value, json};
+
+fn split(msg: &ServerMsg) -> Value {
+    let mut v = serde_json::to_value(msg).unwrap();
+    let event = v.as_object_mut().unwrap().remove("t").unwrap();
+    json!({ "event": event, "body": v })
+}
+
+fn main() {
+    let d = || "doc-1".to_owned();
+    let s = |x: &str| x.to_owned();
+    let old = vec![
+        ServerMsg::Joined {
+            doc: d(), peer: s("me~1"), seq: 3, space: 7,
+            roster: vec![Presence { peer: s("bob~1"), display: s("Bob"), access: PeerAccess::View }],
+            locks: vec![LockState { scope: s("B2"), holder: s("bob~1") }],
+            replay_until: Some(3), fallback: true, text_cap: Some(1 << 20), heartbeat: true, history_lost: true,
+        },
+        ServerMsg::TextOps { doc: d(), scope: s("doc"), ops: json!(["AAE="]), complete: true, snap: true, more: true },
+        ServerMsg::Frame { doc: d(), origin: s("bob~1"), payload: s("AAE=") },
+        ServerMsg::Ephemeral { doc: d(), origin: s("bob~1"), kind: s("caret"), payload: json!({"at": 3}) },
+        ServerMsg::Op { doc: d(), seq: 4, origin: s("bob~1"), local: Some(2), command: s("crdt.text"), params: json!({"ops": ["AAE="]}), scope: Some(s("B2")) },
+        ServerMsg::LockGranted { doc: d(), scope: s("doc/struct"), seq: Some(4), token: Some(9), lease_ms: Some(60000) },
+        ServerMsg::LockDenied { doc: d(), scope: s("doc/struct"), holder: s("bob~1") },
+        ServerMsg::LockReleased { doc: d(), scope: s("doc/struct") },
+        ServerMsg::LockLost { doc: d(), scope: s("doc/struct"), token: 9 },
+        ServerMsg::PresenceLock { doc: d(), scope: s("doc/struct"), holder: s("bob~1") },
+        ServerMsg::Presence { doc: d(), roster: vec![Presence { peer: s("bob~1"), display: s("Bob"), access: PeerAccess::Edit }] },
+        ServerMsg::Snapshot { doc: d(), seq: 5, document: json!({"blocks": []}) },
+        ServerMsg::Error { doc: d(), detail: s("read-only access to this file"), local: Some(2), code: Some(s("retry")) },
+        ServerMsg::SavedAck { doc: d(), seq: 5 },
+        ServerMsg::SavedRefused { doc: d(), seq: 5, reason: s("not the saver") },
+    ];
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input).unwrap();
+    let samples: Vec<Value> = serde_json::from_str(&input).unwrap();
+    let read_by_old: Vec<Value> = samples
+        .into_iter()
+        .map(|sample| {
+            let mut tagged = sample["body"].clone();
+            tagged.as_object_mut().unwrap().insert(s("t"), sample["event"].clone());
+            match serde_json::from_value::<ServerMsg>(tagged) {
+                Ok(msg) => {
+                    let refuses = msg.refuses_connection().map(str::to_owned);
+                    json!({ "sent": sample, "read": split(&msg), "refuses_connection": refuses })
+                }
+                Err(e) => json!({ "sent": sample, "read": null, "error": e.to_string() }),
+            }
+        })
+        .collect();
+    let main_rs = std::fs::read_to_string("src/main.rs").unwrap();
+    let relay_events: Vec<String> = main_rs
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("socket.on(\"").and_then(|r| r.split('"').next()).map(str::to_owned))
+        .collect();
+    let out = json!({
+        "captured_from": "collab-craft 7d26fcd, crates/collab/examples/corpus7d.rs (a capture tool, not kept)",
+        "old_wire": old.iter().map(split).collect::<Vec<_>>(),
+        "read_by_old": read_by_old,
+        "relay_events": relay_events,
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+}

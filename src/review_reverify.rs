@@ -297,7 +297,7 @@ mod e2e {
 
         let relay_roster: Vec<String> =
             h.relay.rooms.lock().await.get(&room).map(|r| r.peers().iter().map(|p| p.peer.clone()).collect()).unwrap_or_default();
-        let bob_saw_release = bob.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope } if scope == "B2"));
+        let bob_saw_release = bob.fx.iter().any(|e| matches!(e, Effect::LockDropped { scope, .. } if scope == "B2"));
         let m = bob.s.request_lock("B2");
         bob.send(m);
         bob.until(Duration::from_secs(3), |s, fx| s.holds("B2") || fx.iter().any(|e| matches!(e, Effect::LockRefused { .. }))).await;

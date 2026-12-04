@@ -20,6 +20,7 @@ fn joined(seq: u64) -> ServerMsg {
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     }
 }
 
@@ -32,6 +33,7 @@ fn op(seq: u64, origin: &str, local: Option<u64>, cell: &str) -> ServerMsg {
         command: "cell.set".to_owned(),
         params: json!({"cell": cell, "input": "7"}),
         scope: Some(cell.to_owned()),
+        step: None,
     }
 }
 
@@ -58,7 +60,14 @@ fn a_remote_lock_announced_to_the_room_is_recorded() {
     // An existing peer learns of another peer's grant, so an edit into that
     // region is held back here rather than optimistically sent and refused.
     let mut s = session();
-    let out = s.handle(ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() });
+    let out = s.handle(ServerMsg::PresenceLock {
+        doc: DOC.to_owned(),
+        scope: "B2".to_owned(),
+        holder: "bob".to_owned(),
+        kind: None,
+        token: None,
+        lease_ms: None,
+    });
     assert_eq!(s.blocked_by("B2"), Some("bob"), "an existing peer must learn of the new lock");
     assert!(!s.may_edit("B2"));
     assert!(out.iter().any(|e| matches!(e, Effect::RemoteLocks { .. })));
@@ -86,12 +95,13 @@ fn a_join_sorts_existing_locks_into_mine_and_theirs() {
         seq: 0,
         space: 7,
         roster: Vec::new(),
-        locks: vec![LockState { scope: "A1".to_owned(), holder: "me".to_owned() }, LockState { scope: "B2".to_owned(), holder: "bob".to_owned() }],
+        locks: vec![LockState::new("A1", "me"), LockState::new("B2", "bob")],
         replay_until: None,
         fallback: false,
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     });
     assert!(s.holds("A1"), "a lock already held by us must be recognised as ours");
     assert!(!s.holds("B2"));
@@ -112,6 +122,7 @@ fn messages_for_another_document_are_ignored() {
         command: "cell.set".to_owned(),
         params: json!({}),
         scope: None,
+        step: None,
     };
     assert!(s.handle(other).is_empty());
     assert_eq!(s.applied(), 0, "another document must not advance our sequence");
@@ -157,6 +168,7 @@ fn the_granted_id_space_arrives_as_an_effect() {
         text_cap: None,
         heartbeat: false,
         history_lost: false,
+        step: None,
     });
     assert_eq!(old_relay.space(), None);
     assert!(!effects.iter().any(|e| matches!(e, Effect::Space { .. })));
@@ -357,8 +369,8 @@ fn a_remote_release_clears_the_block() {
     let mut s = session();
     s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() });
     assert!(!s.may_edit("B2"));
-    let out = s.handle(ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned() });
-    assert_eq!(out, vec![Effect::LockDropped { scope: "B2".to_owned() }]);
+    let out = s.handle(ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None });
+    assert_eq!(out, vec![Effect::LockDropped { scope: "B2".to_owned(), reason: None, seq: None }]);
     assert!(s.may_edit("B2"));
 }
 
@@ -366,7 +378,7 @@ fn a_remote_release_clears_the_block() {
 fn request_and_join_messages_carry_the_document() {
     let s = session();
     assert_eq!(s.join("Alice"), ClientMsg::Join { doc: DOC.to_owned(), display: "Alice".to_owned() });
-    assert_eq!(s.request_lock("B2"), ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned() });
+    assert_eq!(s.request_lock("B2"), ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None });
 }
 
 // ---- presence and notices --------------------------------------------------
@@ -408,7 +420,15 @@ fn presence_updates_the_roster() {
 #[test]
 fn an_error_is_advisory_and_does_not_disturb_ordering() {
     let mut s = session();
-    let out = s.handle(ServerMsg::Error { doc: DOC.to_owned(), detail: "scope busy".to_owned(), local: None, code: None });
+    let out = s.handle(ServerMsg::Error {
+        doc: DOC.to_owned(),
+        detail: "scope busy".to_owned(),
+        local: None,
+        code: None,
+        scope: None,
+        reason: None,
+        retry_ms: None,
+    });
     assert_eq!(out, vec![Effect::Notice { detail: "scope busy".to_owned() }]);
     assert_eq!(s.applied(), 0);
     assert_eq!(s.handle(op(1, "bob", None, "A1")).len(), 1, "ordering continues after a notice");
@@ -429,7 +449,7 @@ fn client_messages_round_trip() {
             scope: Some("B2".to_owned()),
             fence: None,
         },
-        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned() },
+        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None },
         ClientMsg::Unlock { doc: DOC.to_owned(), scope: "B2".to_owned(), token: None },
         ClientMsg::Resync { doc: DOC.to_owned(), have: 12 },
     ];
@@ -447,11 +467,11 @@ fn server_messages_round_trip() {
         op(4, "bob", Some(1), "B2"),
         ServerMsg::LockGranted { doc: DOC.to_owned(), scope: "B2".to_owned(), seq: None, token: None, lease_ms: None },
         ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() },
-        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned() },
-        ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned() },
+        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None },
+        ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned(), kind: None, token: None, lease_ms: None },
         ServerMsg::Presence { doc: DOC.to_owned(), roster: Vec::new() },
         ServerMsg::Snapshot { doc: DOC.to_owned(), seq: 9, document: json!({}) },
-        ServerMsg::Error { doc: DOC.to_owned(), detail: "x".to_owned(), local: None, code: None },
+        ServerMsg::Error { doc: DOC.to_owned(), detail: "x".to_owned(), local: None, code: None, scope: None, reason: None, retry_ms: None },
     ];
     for m in msgs {
         let text = serde_json::to_string(&m).expect("encodes");
@@ -505,7 +525,7 @@ fn every_client_message_has_an_event_name() {
             scope: Some("B2".to_owned()),
             fence: None,
         },
-        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned() },
+        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None },
         ClientMsg::Unlock { doc: DOC.to_owned(), scope: "B2".to_owned(), token: None },
         ClientMsg::Resync { doc: DOC.to_owned(), have: 9 },
         ClientMsg::Frame { doc: DOC.to_owned(), payload: "c2lnbmVk".to_owned() },
@@ -547,17 +567,21 @@ fn every_event_name_carries_exactly_one_server_message() {
         op(1, "other", None, "B2"),
         ServerMsg::LockGranted { doc: DOC.to_owned(), scope: "B2".to_owned(), seq: None, token: None, lease_ms: None },
         ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned() },
-        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned() },
+        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None },
         ServerMsg::LockLost { doc: DOC.to_owned(), scope: "B2".to_owned(), token: 3 },
-        ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned() },
+        ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned(), kind: None, token: None, lease_ms: None },
         ServerMsg::Presence { doc: DOC.to_owned(), roster: Vec::new() },
         ServerMsg::Snapshot { doc: DOC.to_owned(), seq: 9, document: json!({}) },
         ServerMsg::TextOps { doc: DOC.to_owned(), scope: "/body/0".to_owned(), ops: json!([]), complete: true, snap: false, more: false },
         ServerMsg::Frame { doc: DOC.to_owned(), origin: "bob".to_owned(), payload: "c2lnbmVk".to_owned() },
         ServerMsg::Ephemeral { doc: DOC.to_owned(), origin: "bob".to_owned(), kind: "camera".to_owned(), payload: json!({"eye": [0, 0, 1]}) },
-        ServerMsg::Error { doc: DOC.to_owned(), detail: "refused".to_owned(), local: Some(3), code: None },
+        ServerMsg::Error { doc: DOC.to_owned(), detail: "refused".to_owned(), local: Some(3), code: None, scope: None, reason: None, retry_ms: None },
         ServerMsg::SavedAck { doc: DOC.to_owned(), seq: 4 },
         ServerMsg::SavedRefused { doc: DOC.to_owned(), seq: 4, reason: "no checkpoint follows".to_owned() },
+        ServerMsg::RoomCaps {
+            doc: DOC.to_owned(),
+            step: Some(crate::StepCaps { available: true, lease_ms: 10_000, max_bytes: 4 << 20, ..crate::StepCaps::default() }),
+        },
     ];
     let mut seen = Vec::new();
     for msg in msgs {
@@ -665,10 +689,21 @@ fn a_lost_lock_and_a_fenced_refusal_reach_the_caller_alone() {
         detail: "you no longer hold grid/struct".to_owned(),
         local: Some(4),
         code: Some(crate::FENCED.to_owned()),
+        scope: None,
+        reason: None,
+        retry_ms: None,
     };
     assert!(refused.refuses_connection().is_none(), "a fenced refusal read as a refused connection");
     assert_eq!(
         s.handle(refused),
-        vec![Effect::SubmitRefused { local: 4, detail: "you no longer hold grid/struct".to_owned(), code: Some(crate::FENCED.to_owned()) }]
+        vec![Effect::SubmitRefused {
+            local: 4,
+            detail: "you no longer hold grid/struct".to_owned(),
+            code: Some(crate::FENCED.to_owned()),
+            reason: None,
+            retry_ms: None
+        }]
     );
 }
+
+mod steps_wire;

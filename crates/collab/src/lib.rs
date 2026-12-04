@@ -75,19 +75,22 @@ mod tests;
 
 pub use error::{Error, Result};
 pub use handover::{Handover, Opener, Reopen};
-pub use hub::{EVENTS, Endpoint, Hub, SLOW_LINK_BYTES_PER_SEC, decode, emit, encode, receive, transfer_time};
+pub use hub::{EVENTS, Endpoint, Hub, SLOW_LINK_BYTES_PER_SEC, add_caps, decode, emit, encode, receive, transfer_time};
 pub use live::{
     CHECKPOINT_TIMEOUT, DOC_SCOPE, Live, LockEvent, MAX_UNCONFIRMED_BYTES, MAX_UNCONFIRMED_EDITS, OFFLINE_MAX_BYTES, PAST_BOUND, TextPayload, Work,
     refusal_is_permanent, update_from_wire, update_to_wire,
 };
 pub use proto::{
-    CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, PROTO, PeerAccess, PeerId, Presence, REFUSED_AUTH, REFUSED_FULL, REFUSED_PROTO,
-    REFUSED_SCHEMA, RETRY, Scope, ServerMsg, is_crdt_command,
+    BlobRef, CAP_STEP, CAP_STEPS, CRDT_POS, CRDT_TEXT, ClientMsg, DocId, FENCED, Fence, LockState, MAX_SCHEMA_BYTES, PART_SCOPE_PREFIX, PROTO,
+    PeerAccess, PeerId, Presence, REASON_NO_RIGHT, REASON_NO_SAVER, REASON_OFF, REASON_OLD_PEER, REFUSED_AUTH, REFUSED_FULL, REFUSED_PROTO,
+    REFUSED_SCHEMA, RETRY, ReleaseReason, STAGE_GRANT_ENDED, STAGE_INCOMPLETE, STAGE_ORDER, STAGE_TOO_LARGE, STANDBY_KIND, STEP_KIND_MAX,
+    STEP_NO_RIGHT, STEP_RATE, STEP_READ_ONLY, STEP_READY_KIND, STEP_SCOPE, STEP_TOO_LARGE, STEP_UNAVAILABLE, Scope, ServerMsg, Standby, StepCaps,
+    StepError, StepReady, is_crdt_command, is_schema_name, is_step_refusal, names_steps, room_caps_for, step_error_for, step_kind,
 };
 pub use replica::{MAX_OP_BLOCKS, MAX_STATE_BLOCKS, Replica, YReplica, update_blocks, update_exceeds_blocks, update_is_sound};
 pub use session::{Effect, Session};
 pub use token::doc_from_token;
 pub use wake::Wake;
-pub use ydoc::{Attributes, BlockChange, LiveDoc, LiveError, SeedBlock};
+pub use ydoc::{Attributes, BlockChange, EXTRAS, LiveDoc, LiveError, MAX_EXTRA_KEY_BYTES, SeedBlock};
 /// The CRDT under every replica, for an app that writes its own schema on [`YReplica`].
 pub use yrs;

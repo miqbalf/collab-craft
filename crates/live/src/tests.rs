@@ -379,7 +379,7 @@ fn denied(holder: &str) -> LockEvent {
 }
 
 fn released() -> LockEvent {
-    LockEvent::Released { scope: SCOPE.into() }
+    LockEvent::Released { scope: SCOPE.into(), reason: None, seq: None }
 }
 
 /// With a grant at seq 5 the item waits for the replica to apply up to it.
@@ -422,10 +422,10 @@ fn held_by_other_updates_the_holder_and_other_scopes_are_ignored() {
     let mut q = Ordered::<u8>::new(SCOPE);
     q.request(1, 0.0).unwrap();
     q.on_lock(&denied("alice~1"), 1.0);
-    q.on_lock(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: "carol~3".into() }, 2.0);
+    q.on_lock(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: "carol~3".into(), kind: None, token: None, lease_ms: None }, 2.0);
     assert_eq!(q.waiting_for(), Some("carol~3"));
     let other = "grid/other".to_owned();
-    assert!(q.on_lock(&LockEvent::Released { scope: other.clone() }, 3.0).is_empty());
+    assert!(q.on_lock(&LockEvent::Released { scope: other.clone(), reason: None, seq: None }, 3.0).is_empty());
     assert!(q.on_lock(&LockEvent::Granted { scope: other, seq: Some(1), token: None }, 3.0).is_empty());
     assert_eq!(q.waiting_for(), Some("carol~3"));
     assert_eq!(q.poll(99, 4.0), Polled::Nothing);
@@ -531,7 +531,13 @@ fn mem_relay_serialises_two_holders() {
     lock_both(&mut a, &mut b);
     let (_, token) = relay.holder(SCOPE).expect("A holds it");
     assert_eq!(a.le.take_lock_events(), vec![LockEvent::Granted { scope: SCOPE.into(), seq: Some(relay.seq()), token: Some(token) }]);
-    assert!(b.le.take_lock_events().contains(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: a_peer.clone() }));
+    assert!(b.le.take_lock_events().contains(&LockEvent::HeldByOther {
+        scope: SCOPE.into(),
+        holder: a_peer.clone(),
+        kind: None,
+        token: None,
+        lease_ms: None
+    }));
     // B asks while A holds: refused with A's peer id.
     b.le.lock(SCOPE).unwrap();
     settle(&mut [&mut a, &mut b]);
@@ -802,7 +808,7 @@ fn a_grant_before_the_join_in_one_poll_is_dropped() {
     // The new link's grant comes after its join and is kept, in order with what follows.
     relay.restore_link(a.le.hub());
     relay.inject(a.le.hub(), ServerMsg::LockGranted { doc: ROOM.into(), scope: SCOPE.into(), seq: Some(2), token: None, lease_ms: None });
-    relay.inject(a.le.hub(), ServerMsg::LockReleased { doc: ROOM.into(), scope: SCOPE.into() });
+    relay.inject(a.le.hub(), ServerMsg::LockReleased { doc: ROOM.into(), scope: SCOPE.into(), reason: None, seq: None });
     a.pump();
     assert_eq!(a.le.take_lock_events(), vec![granted(2), released()]);
 }
@@ -872,13 +878,20 @@ fn own_presence_lock_is_never_held_by_other() {
     settle(&mut [&mut a, &mut b]);
     let me = peer_of(&relay, &a);
     let them = peer_of(&relay, &b);
-    let presence = |holder: &str| ServerMsg::PresenceLock { doc: ROOM.into(), scope: SCOPE.into(), holder: holder.into() };
+    let presence = |holder: &str| ServerMsg::PresenceLock {
+        doc: ROOM.into(),
+        scope: SCOPE.into(),
+        holder: holder.into(),
+        kind: None,
+        token: None,
+        lease_ms: None,
+    };
     relay.inject(a.le.hub(), presence(&me));
     a.pump();
     assert!(a.le.take_lock_events().is_empty(), "this peer waited on itself");
     relay.inject(a.le.hub(), presence(&them));
     a.pump();
-    assert_eq!(a.le.take_lock_events(), vec![LockEvent::HeldByOther { scope: SCOPE.into(), holder: them }]);
+    assert_eq!(a.le.take_lock_events(), vec![LockEvent::HeldByOther { scope: SCOPE.into(), holder: them, kind: None, token: None, lease_ms: None }]);
 }
 
 /// Lock events not yet taken belong to the link that said them: a rejoin drops them.
@@ -1758,6 +1771,7 @@ fn a_history_lost_rejoin_takes_the_new_space() {
             text_cap: None,
             heartbeat: false,
             history_lost: true,
+            step: None,
         },
     );
     a.pump();
@@ -2075,4 +2089,184 @@ fn the_reconnecting_line_says_edits_are_kept() {
     let line = a.le.not_editable();
     assert_eq!(line, crate::RECONNECTING);
     assert!(!line.contains("paused") && line.contains("kept"), "{line}");
+}
+
+/// A request the relay refuses outright (a step the room cannot take) leaves `Asking` at once
+/// with the code, instead of waiting out `GIVE_UP_MS`; a refusal for another scope, or one
+/// that comes after the grant, changes nothing.
+#[test]
+fn a_request_refused_outright_ends_at_once_with_its_code() {
+    let failed = |scope: &str| LockEvent::Failed {
+        scope: scope.into(),
+        code: Some(craft_collab::STEP_UNAVAILABLE.into()),
+        detail: "no".into(),
+        reason: Some(craft_collab::REASON_NO_SAVER.into()),
+        retry_ms: Some(1500),
+        token: None,
+    };
+    let mut q = Ordered::<&str>::new(SCOPE);
+    q.request("insert", 0.0).unwrap();
+    assert!(q.on_lock(&failed("other"), 1.0).is_empty());
+    assert_eq!(q.poll(0, 2.0), Polled::Nothing);
+    assert!(q.on_lock(&failed(SCOPE), 3.0).is_empty());
+    assert_eq!(
+        q.poll(0, 4.0),
+        Polled::Refused {
+            item: "insert",
+            code: Some(craft_collab::STEP_UNAVAILABLE.into()),
+            reason: Some(craft_collab::REASON_NO_SAVER.into()),
+            retry_ms: Some(1500)
+        }
+    );
+    assert_eq!(q.poll(0, 5.0), Polled::Nothing);
+    // Idle again: the next request goes out.
+    assert_eq!(q.request("next", 6.0), Ok(vec![Action::SendLock]));
+    q.on_lock(&granted(1), 7.0);
+    q.on_lock(&failed(SCOPE), 8.0);
+    assert_eq!(q.poll(1, 9.0), Polled::Run("next"), "a late refusal undid the grant");
+}
+
+/// A lock request refused for now (`retry` with its scope and no `local`: Valkey did not
+/// answer, step design row 20) is asked again, and the app hears the grant, never a final
+/// refusal.
+#[test]
+fn a_lock_refused_for_now_is_asked_again_not_failed() {
+    let relay = MemRelay::new();
+    let mut a = Window::join(&relay, "alice", Access::Edit);
+    settle(&mut [&mut a]);
+    a.le.take_lock_events();
+    relay.refuse_next_locks(1);
+    a.le.lock(SCOPE).unwrap();
+    a.pump();
+    assert!(a.le.take_lock_events().is_empty(), "refused for now was told");
+    let mut events = Vec::new();
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        a.pump();
+        events.extend(a.le.take_lock_events());
+        if !events.is_empty() {
+            break;
+        }
+    }
+    assert!(matches!(events.as_slice(), [LockEvent::Granted { scope, .. }] if scope == SCOPE), "{events:?}");
+}
+
+/// A refusal of the run's own op, naming the run's grant (a step too large), ends the run as
+/// refused, with the code, once: never as a run that worked. A refusal naming another grant,
+/// or none, leaves the run alone. `finish` still sends the unlock that ends the dead fence.
+#[test]
+fn a_run_whose_own_op_is_refused_ends_as_refused() {
+    let refused = |token| LockEvent::Failed {
+        scope: SCOPE.into(),
+        code: Some(craft_collab::STEP_TOO_LARGE.into()),
+        detail: "too large".into(),
+        reason: None,
+        retry_ms: None,
+        token,
+    };
+    let mut q = Ordered::<&str>::new(SCOPE);
+    q.request("insert", 0.0).unwrap();
+    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: Some(1), token: Some(7) }, 1.0);
+    assert_eq!(q.poll(1, 2.0), Polled::Run("insert"));
+    q.on_lock(&refused(Some(6)), 3.0);
+    q.on_lock(&refused(None), 3.0);
+    assert_eq!(q.poll(1, 4.0), Polled::Nothing, "a refusal of another grant ended the run");
+    q.on_lock(&refused(Some(7)), 5.0);
+    assert_eq!(
+        q.poll(1, 6.0),
+        Polled::RunRefused { scope: SCOPE.into(), code: Some(craft_collab::STEP_TOO_LARGE.into()), reason: None, retry_ms: None }
+    );
+    assert_eq!(q.poll(1, 7.0), Polled::Nothing, "told twice");
+    assert_eq!(q.finish(true), vec![Action::SendUnlock], "the dead fence is never ended");
+    // The next run that is lost is told as lost, not as this refusal.
+    q.request("next", 8.0).unwrap();
+    q.on_lock(&LockEvent::Granted { scope: SCOPE.into(), seq: Some(2), token: Some(8) }, 9.0);
+    assert_eq!(q.poll(2, 10.0), Polled::Run("next"));
+    q.on_lock(&LockEvent::Lost { scope: SCOPE.into(), token: 8 }, 11.0);
+    assert_eq!(q.poll(2, 12.0), Polled::LockLost { scope: SCOPE.into() });
+}
+
+/// The step events reach the app through `take_lock_events` in the order the relay sent them:
+/// somebody's step, the room's terms, a refused request, the step's op, its release.
+#[test]
+fn step_events_reach_the_app_in_wire_order() {
+    let relay = MemRelay::new();
+    let mut a = Window::join(&relay, "alice", Access::Edit);
+    settle(&mut [&mut a]);
+    a.le.take_lock_events();
+    let step = craft_collab::STEP_SCOPE;
+    let off = craft_collab::StepCaps { available: false, reason: Some(craft_collab::REASON_OLD_PEER.into()), ..craft_collab::StepCaps::default() };
+    let seq = relay.seq() + 1;
+    for msg in [
+        ServerMsg::PresenceLock {
+            doc: ROOM.into(),
+            scope: step.into(),
+            holder: "bob~1".into(),
+            kind: Some("layout".into()),
+            token: Some(9),
+            lease_ms: Some(10_000),
+        },
+        ServerMsg::RoomCaps { doc: ROOM.into(), step: Some(off.clone()) },
+        ServerMsg::Error {
+            doc: ROOM.into(),
+            detail: "steps are not available".into(),
+            local: None,
+            code: Some(craft_collab::STEP_UNAVAILABLE.into()),
+            scope: Some(step.into()),
+            reason: Some(craft_collab::REASON_OLD_PEER.into()),
+            retry_ms: None,
+        },
+        ServerMsg::Op {
+            doc: ROOM.into(),
+            seq,
+            origin: "bob~1".into(),
+            local: None,
+            command: "noop".into(),
+            params: json!({}),
+            scope: None,
+            step: Some(9),
+        },
+        ServerMsg::LockReleased { doc: ROOM.into(), scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq) },
+    ] {
+        relay.inject(a.le.hub(), msg);
+    }
+    a.pump();
+    let events = a.le.take_lock_events();
+    assert_eq!(
+        events,
+        vec![
+            LockEvent::HeldByOther {
+                scope: step.into(),
+                holder: "bob~1".into(),
+                kind: Some("layout".into()),
+                token: Some(9),
+                lease_ms: Some(10_000)
+            },
+            LockEvent::RoomCaps { step: Some(off) },
+            LockEvent::Failed {
+                scope: step.into(),
+                code: Some(craft_collab::STEP_UNAVAILABLE.into()),
+                detail: "steps are not available".into(),
+                reason: Some(craft_collab::REASON_OLD_PEER.into()),
+                retry_ms: None,
+                token: None,
+            },
+            LockEvent::StepOrdered { token: 9, seq },
+            LockEvent::Released { scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq) },
+        ]
+    );
+    // Told once: the same terms again say nothing.
+    relay.inject(
+        a.le.hub(),
+        ServerMsg::RoomCaps {
+            doc: ROOM.into(),
+            step: Some(craft_collab::StepCaps {
+                available: false,
+                reason: Some(craft_collab::REASON_OLD_PEER.into()),
+                ..craft_collab::StepCaps::default()
+            }),
+        },
+    );
+    a.pump();
+    assert!(a.le.take_lock_events().is_empty());
 }

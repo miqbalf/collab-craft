@@ -11,6 +11,19 @@
 //!   * `"t"`: a `YText` with the block's characters. Runs are its formatting attributes.
 //!   * `"a"`: a `YMap` with the block's own attributes (a style, an alignment).
 //!
+//! * root `"extras"`: a `YMap` from an app-defined key to a JSON text (a string), last writer
+//!   wins per key. For state outside the blocks (styles, page setup, numbering) that an app
+//!   shares under an exclusive step. Seeding never writes it, so a seeded replica is exactly
+//!   what it was before the root existed. See [`LiveDoc::set_extras`].
+//!
+//! # Steps and undo
+//!
+//! `"extras"` is outside the undo manager, but `"body"` and `"blocks"` are in it. So an app makes
+//! a step's whole edit (its body and block changes as well as its extras writes) inside
+//! [`LiveDoc::untracked`]: a plain [`LiveDoc::undo`] then never takes back half a step (the
+//! body half, outside the step's lock, leaving the extras half). Undoing a step is a new step
+//! (step design section 14).
+//!
 //! Removing a block takes its id out of `"body"` only. Its `"blocks"` entry stays, as a
 //! tombstone, so typing that raced the removal still lands somewhere. [`LiveDoc::apply`] then
 //! reports [`BlockChange::Text`] for an id that is not in [`LiveDoc::order`], and the app can show
@@ -32,8 +45,8 @@
 //!
 //! # Undo
 //!
-//! One yrs `UndoManager` over both roots, tracking only transactions this replica made through
-//! its own edit methods. Updates that arrive through [`LiveDoc::apply`] are never undone. Every
+//! One yrs `UndoManager` over `"body"` and `"blocks"`, tracking only transactions this replica made
+//! through its own edit methods. Updates that arrive through [`LiveDoc::apply`] are never undone. Every
 //! local edit is its own undo step. A `set_client` starts a fresh history.
 //!
 //! Undoing an edit that inserted a block (a paste's new paragraph, the tail of an Enter) takes
@@ -41,22 +54,31 @@
 //! [`LiveDoc::undo_takes_others_text`] finds that before the undo runs, so the app can refuse it.
 //! A redo that would take a block an undo put back, after someone else typed in it, is found the
 //! same way ([`LiveDoc::redo_takes_others_text`]).
+//!
+//! `"extras"` is outside the undo manager (step design section 14): a local undo or redo never
+//! writes it, and the manager never keeps an overwritten value alive. An app that undoes a step
+//! builds a new step from its own record of the values before. So a writer keeps no more of an
+//! overwritten value than any receiver does (yrs garbage collection is on).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 use yrs::types::text::{ChangeKind, YChange};
 use yrs::types::{Attrs, Event, PathSegment};
 use yrs::{
-    Any, Array, ArrayRef, Assoc, BranchID, DeepObservable, Doc, IndexedSequence, Map as _, MapPrelim, MapRef, Number, Out, ReadTxn, Snapshot, Text,
-    TextPrelim, TextRef, Transact, TransactionMut,
+    Any, Array, ArrayRef, Assoc, BranchID, DeepObservable, Doc, IndexedSequence, Map as _, MapPrelim, MapRef, Number, Observable, Out, ReadTxn,
+    Snapshot, Text, TextPrelim, TextRef, Transact, TransactionMut,
 };
 
 use crate::replica::{REMOTE, Replica, YReplica, byte_span, integrate, put_sorted, to_any, to_json};
 
 const BODY: &str = "body";
 const BLOCKS: &str = "blocks";
+/// The root holding state outside the blocks: key to JSON text. See [`LiveDoc::set_extras`].
+pub const EXTRAS: &str = "extras";
+/// The longest `"extras"` key [`LiveDoc::set_extras`] writes, in bytes.
+pub const MAX_EXTRA_KEY_BYTES: usize = 256;
 const TEXT: &str = "t";
 const ATTRS: &str = "a";
 /// The key the change observer is registered under.
@@ -85,7 +107,9 @@ pub struct SeedBlock {
 }
 
 /// What one [`LiveDoc::apply`] changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Not `Copy`: [`BlockChange::Extra`] carries its key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockChange {
     /// The block is now at `at` in [`LiveDoc::order`].
     Inserted { at: usize, id: u64 },
@@ -96,6 +120,10 @@ pub enum BlockChange {
     Text { id: u64 },
     /// The block's own attributes changed.
     Attrs { id: u64 },
+    /// The `"extras"` entry `key` changed: written, overwritten or removed. Re-read it with
+    /// [`LiveDoc::extra`]. Reported after every block change of the same apply, one per key, in
+    /// key order.
+    Extra { key: String },
 }
 
 /// Why a [`LiveDoc`] call was refused. Nothing is changed when one is returned.
@@ -134,6 +162,10 @@ pub enum LiveError {
     /// honest peer sends is this large; it is not judged as content that does not fit.
     #[error("the update is too large to check")]
     TooLarge,
+    /// An `"extras"` write with an empty key, a key longer than [`MAX_EXTRA_KEY_BYTES`], or a
+    /// value that is not JSON.
+    #[error("not a valid extras entry")]
+    BadExtra,
 }
 
 /// One replica of a block document.
@@ -144,8 +176,13 @@ pub struct LiveDoc {
     y: YReplica,
     body: ArrayRef,
     blocks: MapRef,
+    extras: MapRef,
     /// Text and attribute changes the observer saw, drained by [`LiveDoc::apply`].
     seen: Arc<Mutex<Vec<BlockChange>>>,
+    /// The `"extras"` keys changed since the last drain, for [`LiveDoc::apply`]'s report. The
+    /// only thing the extras observer keeps: a set of key names, emptied on every apply and
+    /// every local edit, so it never grows with the history.
+    extras_changed: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl LiveDoc {
@@ -219,6 +256,7 @@ impl LiveDoc {
         // Typed first, so the fit check judges the state against the roots it will be read as.
         doc.get_or_insert_array(BODY);
         doc.get_or_insert_map(BLOCKS);
+        doc.get_or_insert_map(EXTRAS);
         integrate(&doc, state)?;
         Ok(assemble(doc, None))
     }
@@ -256,6 +294,7 @@ impl LiveDoc {
     fn apply_with(&mut self, update: &[u8], state: bool) -> Result<Vec<BlockChange>, LiveError> {
         let before = self.order();
         self.drain_seen();
+        self.drain_extras();
         if state {
             self.y.apply_state(update)?;
         } else {
@@ -282,6 +321,7 @@ impl LiveDoc {
                 out.push(change);
             }
         }
+        out.extend(self.drain_extras().into_iter().map(|key| BlockChange::Extra { key }));
         Ok(out)
     }
 
@@ -548,10 +588,11 @@ impl LiveDoc {
     where
         F: FnOnce(&mut TransactionMut, &Roots) -> Result<(), LiveError>,
     {
-        let roots = Roots { body: self.body.clone(), blocks: self.blocks.clone() };
+        let roots = Roots { body: self.body.clone(), blocks: self.blocks.clone(), extras: self.extras.clone() };
         let update = self.y.local(|txn| edit(txn, &roots))?;
         // The observer saw this replica's own change; nobody needs it reported back.
         self.drain_seen();
+        self.drain_extras();
         Ok(update)
     }
 
@@ -578,6 +619,94 @@ impl LiveDoc {
             Ok(mut seen) => std::mem::take(&mut *seen),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// The `"extras"` keys changed since the last drain, in key order.
+    fn drain_extras(&self) -> BTreeSet<String> {
+        match self.extras_changed.lock() {
+            Ok(mut changed) => std::mem::take(&mut *changed),
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
+    /// Write `"extras"` entries in one local edit, and return its update.
+    ///
+    /// Each write is a key and a JSON text (`Some`), or `None` to remove the key. The whole call
+    /// is one transaction, so it is one update, and a peer sees all of it or none of it. It is
+    /// never an undo step: `"extras"` is outside the undo manager (see the module
+    /// documentation), so [`undo`](Self::undo) and [`redo`](Self::redo) never write it. Under a
+    /// step, make this call and the step's body edits together in [`untracked`](Self::untracked),
+    /// so undo cannot take back the body half alone (module documentation, "Steps and undo").
+    /// Writes are made in key order whatever order they come in; a key named twice
+    /// takes its last value; a write that changes nothing (the value it already has, or removing
+    /// a key that is not there) is left out, so it leaves nothing in the document's history.
+    ///
+    /// The value is stored as text and never parsed again: the app owns its shape. Last writer
+    /// wins per key: two peers writing one key at once both end with the same one of the two
+    /// values, as for a block attribute.
+    ///
+    /// An app that reads "the file is the truth until the key exists" should remove an entry by
+    /// writing a tombstone value of its own rather than `None`: a removed key reads as never
+    /// written.
+    ///
+    /// Refused with [`LiveError::BadExtra`] before anything changes when a key is empty or
+    /// longer than [`MAX_EXTRA_KEY_BYTES`], or a value is not JSON; and like every local edit
+    /// with [`LiveError::NoClient`] before a client id, and [`LiveError::Damaged`].
+    pub fn set_extras(&mut self, writes: &[(&str, Option<&str>)]) -> Result<Vec<u8>, LiveError> {
+        let mut last: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for &(key, value) in writes {
+            if key.is_empty() || key.len() > MAX_EXTRA_KEY_BYTES {
+                return Err(LiveError::BadExtra);
+            }
+            if let Some(json) = value
+                && serde_json::from_str::<serde::de::IgnoredAny>(json).is_err()
+            {
+                return Err(LiveError::BadExtra);
+            }
+            last.insert(key, value);
+        }
+        self.local(|txn, s| {
+            for (key, value) in last {
+                let now = extra_of(txn, &s.extras, key);
+                match value {
+                    Some(json) if now.as_deref() != Some(json) => {
+                        s.extras.insert(txn, key, Any::String(Arc::from(json)));
+                    }
+                    None if s.extras.contains_key(txn, key) => {
+                        s.extras.remove(txn, key);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The JSON text under `key` in `"extras"`, if it holds one. A value of another kind (which
+    /// no Craft app writes; a crafted update can) reads as absent.
+    #[must_use]
+    pub fn extra(&self, key: &str) -> Option<String> {
+        let txn = self.y.doc().transact();
+        extra_of(&txn, &self.extras, key)
+    }
+
+    /// Every key in `"extras"` that holds a JSON text, in key order.
+    #[must_use]
+    pub fn extras_keys(&self) -> Vec<String> {
+        self.extras().into_keys().collect()
+    }
+
+    /// Every `"extras"` entry that holds a JSON text, by key.
+    #[must_use]
+    pub fn extras(&self) -> BTreeMap<String, String> {
+        let txn = self.y.doc().transact();
+        self.extras
+            .iter(&txn)
+            .filter_map(|(k, v)| match v {
+                Out::Any(Any::String(s)) => Some((k.to_owned(), s.to_string())),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -625,10 +754,11 @@ impl Replica for LiveDoc {
     }
 }
 
-/// The two roots, handed to a local edit alongside its transaction.
+/// The roots, handed to a local edit alongside its transaction.
 struct Roots {
     body: ArrayRef,
     blocks: MapRef,
+    extras: MapRef,
 }
 
 impl Roots {
@@ -692,13 +822,30 @@ fn assemble(doc: Doc, client: Option<u32>) -> LiveDoc {
             seen.extend(found);
         }
     });
+    let extras = doc.get_or_insert_map(EXTRAS);
+    let extras_changed = Arc::new(Mutex::new(BTreeSet::new()));
+    let changed = Arc::clone(&extras_changed);
+    extras.observe(OBSERVER, move |txn, event| {
+        if let Ok(mut changed) = changed.lock() {
+            changed.extend(event.keys(txn).keys().map(|k| k.to_string()));
+        }
+    });
     let (b, m) = (body.clone(), blocks.clone());
-    // One undo manager over both roots, tracking only this replica's own edits.
+    // One undo manager over the body and the blocks, tracking only this replica's own edits.
+    // `"extras"` stays out of it (step design section 14).
     let y = YReplica::assemble(doc, client, move |doc, undo| {
         undo.expand_scope(doc, &b);
         undo.expand_scope(doc, &m);
     });
-    LiveDoc { y, body, blocks, seen }
+    LiveDoc { y, body, blocks, extras, seen, extras_changed }
+}
+
+/// The JSON text under `key`, if the entry holds one.
+fn extra_of<T: ReadTxn>(txn: &T, extras: &MapRef, key: &str) -> Option<String> {
+    match extras.get(txn, key) {
+        Some(Out::Any(Any::String(s))) => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 /// The block a nested event belongs to, from its path below `"blocks"`.
@@ -1095,3 +1242,6 @@ pub(crate) mod tests {
         assert_eq!(d.redo(), None);
     }
 }
+
+#[cfg(test)]
+mod extras_tests;

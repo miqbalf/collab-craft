@@ -2648,3 +2648,78 @@ mod log_cap {
         });
     }
 }
+
+// ---- exclusive steps: what this relay reads of a newer client --------------
+
+/// Steps lane R1: a client with step support adds `caps` to its handshake and `kind` to a lock
+/// request. This relay (no step rules yet) reads both messages as before and ignores the new
+/// fields, so a newer client never fails against it.
+mod step_fields_compat {
+    use serde_json::json;
+
+    use crate::{Handshake, PROTO, ScopeMsg, check_proto, check_schema};
+
+    #[test]
+    fn a_handshake_naming_caps_is_read_as_before() {
+        let mut auth = json!({"token": "t", "proto": PROTO, "schema": "wordcraft/2_x1"});
+        craft_collab::add_caps(&mut auth, &["step".to_owned()]);
+        assert_eq!(auth["caps"], json!(["step"]));
+        let h: Handshake = serde_json::from_value(auth).expect("a handshake");
+        assert!(check_proto(&h).is_ok() && check_schema(&h).is_ok());
+        assert_eq!(h.schema.as_deref(), Some("wordcraft/2_x1"));
+        // No caps: the handshake is what it was before the field.
+        let mut plain = json!({"token": "t", "proto": PROTO});
+        craft_collab::add_caps(&mut plain, &[]);
+        assert_eq!(plain, json!({"token": "t", "proto": PROTO}));
+    }
+
+    #[test]
+    fn a_lock_request_naming_a_kind_is_read_as_before() {
+        let (event, body) = craft_collab::emit(&craft_collab::ClientMsg::Lock {
+            doc: "d".to_owned(),
+            scope: craft_collab::STEP_SCOPE.to_owned(),
+            kind: Some("layout".to_owned()),
+        });
+        assert_eq!(event, "lock");
+        let msg: ScopeMsg = serde_json::from_value(body).expect("a lock request");
+        assert_eq!(msg.scope, "doc/step");
+    }
+
+    /// A step-aware editor names `steps` beside the saver's `step`; the relay reads both.
+    #[test]
+    fn a_handshake_naming_the_steps_capability_is_read_as_before() {
+        let mut auth = json!({"token": "t", "proto": PROTO, "schema": "wordcraft/2_x1"});
+        craft_collab::add_caps(&mut auth, &[craft_collab::CAP_STEPS.to_owned()]);
+        assert_eq!(auth["caps"], json!(["steps"]));
+        let h: Handshake = serde_json::from_value(auth).expect("a handshake");
+        assert!(check_proto(&h).is_ok() && check_schema(&h).is_ok());
+    }
+
+    /// WordCraft's two schema generations never share a room, whichever came first, and a build
+    /// variant (`_x1`, `_x2`) is a different schema too. (A join naming no schema still enters a
+    /// pinned room: refusing it in `wordcraft/2` rooms is R2's.)
+    #[test]
+    fn wordcraft_1_and_2_refuse_each_other() {
+        use crate::room::{Refusal, Room};
+        for (first, other) in [("wordcraft/2_x1", "wordcraft/1_x1"), ("wordcraft/1_x1", "wordcraft/2_x1"), ("wordcraft/2_x1", "wordcraft/2_x2")] {
+            let mut r = Room::default();
+            r.pin_schema(Some(first));
+            assert!(matches!(r.check_schema(Some(other)), Err(Refusal::Schema { .. })), "{other} entered a {first} room");
+            assert!(r.check_schema(Some(first)).is_ok());
+        }
+    }
+
+    /// The client's schema rule (`craft_collab::is_schema_name`, used by the worker before it
+    /// connects) is the relay's.
+    #[test]
+    fn the_client_schema_rule_is_the_relays() {
+        let long = "x".repeat(craft_collab::MAX_SCHEMA_BYTES + 1);
+        let edge = "x".repeat(craft_collab::MAX_SCHEMA_BYTES);
+        for name in ["wordcraft/2_x1", "gridcraft/1", "a.b-c", "", "grid craft/1", "gridcraft/1\n", long.as_str(), edge.as_str(), "gr\u{e4}d/1"] {
+            let relay =
+                check_schema(&serde_json::from_value::<Handshake>(json!({"token": "t", "proto": PROTO, "schema": name})).expect("a handshake"))
+                    .is_ok();
+            assert_eq!(craft_collab::is_schema_name(name), relay, "{name:?}");
+        }
+    }
+}

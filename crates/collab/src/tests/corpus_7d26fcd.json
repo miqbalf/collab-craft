@@ -1,0 +1,469 @@
+{
+  "captured_from": "collab-craft 7d26fcd: corpus_7d26fcd_capture.rs.txt run there as crates/collab/examples/corpus7d.rs, with the read_by_old samples on stdin",
+  "old_wire": [
+    {
+      "body": {
+        "doc": "doc-1",
+        "fallback": true,
+        "heartbeat": true,
+        "history_lost": true,
+        "locks": [
+          {
+            "holder": "bob~1",
+            "scope": "B2"
+          }
+        ],
+        "peer": "me~1",
+        "replay_until": 3,
+        "roster": [
+          {
+            "access": "view",
+            "display": "Bob",
+            "peer": "bob~1"
+          }
+        ],
+        "seq": 3,
+        "space": 7,
+        "text_cap": 1048576
+      },
+      "event": "joined"
+    },
+    {
+      "body": {
+        "complete": true,
+        "doc": "doc-1",
+        "more": true,
+        "ops": [
+          "AAE="
+        ],
+        "scope": "doc",
+        "snap": true
+      },
+      "event": "text_ops"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "origin": "bob~1",
+        "payload": "AAE="
+      },
+      "event": "frame"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "kind": "caret",
+        "origin": "bob~1",
+        "payload": {
+          "at": 3
+        }
+      },
+      "event": "ephemeral"
+    },
+    {
+      "body": {
+        "command": "crdt.text",
+        "doc": "doc-1",
+        "local": 2,
+        "origin": "bob~1",
+        "params": {
+          "ops": [
+            "AAE="
+          ]
+        },
+        "scope": "B2",
+        "seq": 4
+      },
+      "event": "op"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "lease_ms": 60000,
+        "scope": "doc/struct",
+        "seq": 4,
+        "token": 9
+      },
+      "event": "lock_granted"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "holder": "bob~1",
+        "scope": "doc/struct"
+      },
+      "event": "lock_denied"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "scope": "doc/struct"
+      },
+      "event": "lock_released"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "scope": "doc/struct",
+        "token": 9
+      },
+      "event": "lock_lost"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "holder": "bob~1",
+        "scope": "doc/struct"
+      },
+      "event": "presence_lock"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "roster": [
+          {
+            "access": "edit",
+            "display": "Bob",
+            "peer": "bob~1"
+          }
+        ]
+      },
+      "event": "presence"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "document": {
+          "blocks": []
+        },
+        "seq": 5
+      },
+      "event": "snapshot"
+    },
+    {
+      "body": {
+        "code": "retry",
+        "detail": "read-only access to this file",
+        "doc": "doc-1",
+        "local": 2
+      },
+      "event": "error"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "seq": 5
+      },
+      "event": "saved_ack"
+    },
+    {
+      "body": {
+        "doc": "doc-1",
+        "reason": "not the saver",
+        "seq": 5
+      },
+      "event": "saved_refused"
+    }
+  ],
+  "read_by_old": [
+    {
+      "read": {
+        "body": {
+          "doc": "doc-1",
+          "locks": [
+            {
+              "holder": "bob~1",
+              "scope": "doc/step"
+            }
+          ],
+          "peer": "me~1",
+          "replay_until": 3,
+          "roster": [],
+          "seq": 3,
+          "space": 7
+        },
+        "event": "joined"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "doc": "doc-1",
+          "locks": [
+            {
+              "holder": "bob~1",
+              "kind": "layout",
+              "lease_ms": 10000,
+              "scope": "doc/step",
+              "token": 9
+            }
+          ],
+          "peer": "me~1",
+          "replay_until": 3,
+          "roster": [],
+          "seq": 3,
+          "space": 7,
+          "step": {
+            "available": false,
+            "lease_ms": 10000,
+            "max_bytes": 4194304,
+            "multipart": true,
+            "reason": "old_peer"
+          }
+        },
+        "event": "joined"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "command": "crdt.text",
+          "doc": "doc-1",
+          "local": 2,
+          "origin": "bob~1",
+          "params": {
+            "ops": []
+          },
+          "seq": 4
+        },
+        "event": "op"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "command": "crdt.text",
+          "doc": "doc-1",
+          "local": 2,
+          "origin": "bob~1",
+          "params": {
+            "ops": []
+          },
+          "seq": 4,
+          "step": 9
+        },
+        "event": "op"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "doc": "doc-1",
+          "lease_ms": 10000,
+          "scope": "doc/step",
+          "seq": 4,
+          "token": 9
+        },
+        "event": "lock_granted"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "doc": "doc-1",
+          "lease_ms": 10000,
+          "scope": "doc/step",
+          "seq": 4,
+          "token": 9
+        },
+        "event": "lock_granted"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "doc": "doc-1",
+          "scope": "doc/step"
+        },
+        "event": "lock_released"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "doc": "doc-1",
+          "reason": "done",
+          "scope": "doc/step",
+          "seq": 4
+        },
+        "event": "lock_released"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "doc": "doc-1",
+          "holder": "bob~1",
+          "scope": "doc/step"
+        },
+        "event": "presence_lock"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "doc": "doc-1",
+          "holder": "bob~1",
+          "kind": "layout",
+          "lease_ms": 10000,
+          "scope": "doc/step",
+          "token": 9
+        },
+        "event": "presence_lock"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "doc": "doc-1",
+          "roster": [
+            {
+              "access": "edit",
+              "display": "Bob",
+              "peer": "bob~1"
+            }
+          ]
+        },
+        "event": "presence"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "doc": "doc-1",
+          "roster": [
+            {
+              "access": "edit",
+              "display": "Bob",
+              "peer": "bob~1"
+            }
+          ]
+        },
+        "event": "presence"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "code": "step_unavailable",
+          "detail": "steps are not available",
+          "doc": "doc-1"
+        },
+        "event": "error"
+      },
+      "refuses_connection": "step_unavailable",
+      "sent": {
+        "body": {
+          "code": "step_unavailable",
+          "detail": "steps are not available",
+          "doc": "doc-1",
+          "reason": "no_saver",
+          "scope": "doc/step"
+        },
+        "event": "error"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "code": "step_rate",
+          "detail": "slow down",
+          "doc": "doc-1"
+        },
+        "event": "error"
+      },
+      "refuses_connection": "step_rate",
+      "sent": {
+        "body": {
+          "code": "step_rate",
+          "detail": "slow down",
+          "doc": "doc-1",
+          "retry_ms": 3000,
+          "scope": "doc/step"
+        },
+        "event": "error"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "code": "step_too_large",
+          "detail": "too large",
+          "doc": "doc-1",
+          "local": 5
+        },
+        "event": "error"
+      },
+      "refuses_connection": null,
+      "sent": {
+        "body": {
+          "code": "step_too_large",
+          "detail": "too large",
+          "doc": "doc-1",
+          "local": 5
+        },
+        "event": "error"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "code": "step_too_large",
+          "detail": "too large",
+          "doc": "doc-1"
+        },
+        "event": "error"
+      },
+      "refuses_connection": "step_too_large",
+      "sent": {
+        "body": {
+          "code": "step_too_large",
+          "detail": "too large",
+          "doc": "doc-1"
+        },
+        "event": "error"
+      }
+    },
+    {
+      "read": {
+        "body": {
+          "code": "stage_incomplete",
+          "detail": "parts missing",
+          "doc": "doc-1"
+        },
+        "event": "error"
+      },
+      "refuses_connection": "stage_incomplete",
+      "sent": {
+        "body": {
+          "code": "stage_incomplete",
+          "detail": "parts missing",
+          "doc": "doc-1",
+          "scope": "doc/step"
+        },
+        "event": "error"
+      }
+    },
+    {
+      "error": "unknown variant `room_caps`, expected one of `joined`, `text_ops`, `frame`, `ephemeral`, `op`, `lock_granted`, `lock_denied`, `lock_released`, `lock_lost`, `presence_lock`, `presence`, `snapshot`, `error`, `saved_ack`, `saved_refused`",
+      "read": null,
+      "sent": {
+        "body": {
+          "doc": "doc-1",
+          "step": {
+            "available": true,
+            "lease_ms": 10000,
+            "max_bytes": 4194304,
+            "multipart": true
+          }
+        },
+        "event": "room_caps"
+      }
+    }
+  ],
+  "relay_events": [
+    "submit",
+    "lock",
+    "unlock",
+    "refresh",
+    "resync",
+    "frame",
+    "ephemeral",
+    "saved",
+    "alive"
+  ]
+}

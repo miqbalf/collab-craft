@@ -82,7 +82,7 @@ async fn refused_base(nc: FakeNextcloud) {
     let secret = Secret::new("CRAFT_RELAY_SECRET", Some(&"r".repeat(64))).unwrap();
     let connects = Arc::new(AtomicU64::new(0));
     let seen = connects.clone();
-    let connect = move |_ticket: String| {
+    let connect = move |_join: craft_live_worker::Join| {
         seen.fetch_add(1, Ordering::SeqCst);
         async { Err::<craft_live::testing::MemHub, String>("no relay in this test".into()) }
     };
@@ -199,4 +199,49 @@ async fn a_partial_save_is_announced_only_up_to_the_last_complete_save() {
     assert!(seq > complete, "a complete save moves the sequence on");
     assert!(!alice.saved_partial());
     assert!(alice.edits_saved(), "alice's edits are saved");
+}
+
+/// The worker names the service's replica schema (and capabilities) on every connection, so the
+/// relay can pin the room to it and refuse an older worker in a newer room.
+#[tokio::test]
+async fn the_worker_names_the_service_schema_when_it_connects() {
+    let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, None, None).await;
+    let service = Arc::new(FakeService::new(false));
+    let secret = Secret::new("CRAFT_RELAY_SECRET", Some(&"r".repeat(64))).unwrap();
+    let clock = clock();
+    let joins = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (seen, ticking) = (joins.clone(), clock.clone());
+    let connect = move |join: craft_live_worker::Join| {
+        seen.lock().unwrap().push(join);
+        // Past the give-up, so the one failed attempt ends the room.
+        ticking.0.fetch_add(10 * 60 * 1000, Ordering::SeqCst);
+        async { Err::<craft_live::testing::MemHub, String>("no relay in this test".into()) }
+    };
+    serve_grant(service.clone(), &secret, files_for(&nc), clock, connect).await;
+    let joins = joins.lock().unwrap();
+    assert_eq!(joins.len(), 1, "{joins:?}");
+    assert_eq!(joins[0].schema, fake::SCHEMA);
+    assert!(joins[0].caps.is_empty());
+    assert!(!joins[0].ticket.is_empty());
+}
+
+/// A service naming a schema the relay would refuse (none, in effect) never reaches the relay.
+#[tokio::test]
+async fn a_service_without_a_valid_schema_serves_nothing() {
+    for bad in ["", "lines 1", &"x".repeat(65)] {
+        let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, None, None).await;
+        let mut service = FakeService::new(false);
+        service.schema = bad.to_owned();
+        let service = Arc::new(service);
+        let secret = Secret::new("CRAFT_RELAY_SECRET", Some(&"r".repeat(64))).unwrap();
+        let connects = Arc::new(AtomicU64::new(0));
+        let seen = connects.clone();
+        let connect = move |_join: craft_live_worker::Join| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { Err::<craft_live::testing::MemHub, String>("no relay in this test".into()) }
+        };
+        serve_grant(service.clone(), &secret, files_for(&nc), clock(), connect).await;
+        assert_eq!(connects.load(Ordering::SeqCst), 0, "{bad:?} reached the relay");
+        assert_eq!(service.opened_with(), None, "{bad:?} opened the file");
+    }
 }

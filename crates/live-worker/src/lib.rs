@@ -146,6 +146,29 @@ pub trait DocumentService: Send + Sync + 'static {
     fn pinned_base(&self) -> bool {
         false
     }
+    /// The replica schema this service edits with, exactly as the app's live editors name it in
+    /// their handshake (`"wordcraft/1_x1"`). The worker names it on every connection, so the
+    /// relay pins the room to it and refuses the worker in a room of another schema (a newer
+    /// build of the app) with `schema`, instead of letting an older worker save a newer room
+    /// with an older model. Required: a worker that names none could join any room. A name the
+    /// relay would refuse (see `craft_collab::is_schema_name`) serves no room.
+    fn schema(&self) -> &str;
+    /// The handshake capabilities this service names besides its schema: `["step"]`
+    /// (`craft_collab::CAP_STEP`) once it saves a room's steps. None by default.
+    fn caps(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// What a worker connection names in its handshake, besides the ticket: the service's
+/// [`schema`](DocumentService::schema) and [`caps`](DocumentService::caps). Handed to the
+/// `connect` of [`serve_grant`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Join {
+    /// The service ticket to connect with now.
+    pub ticket: String,
+    pub schema: String,
+    pub caps: Vec<String>,
 }
 
 type Snapshot<S, H> = <<S as DocumentService>::Doc<H> as LiveDocument<H>>::Snapshot;
@@ -827,6 +850,12 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
     /// The live session's status.
     pub fn status(&self) -> &LiveStatus {
         self.doc.live().status()
+    }
+
+    /// The relay's code for a refused connection ([`LiveStatus::Refused`]), such as
+    /// `craft_collab::REFUSED_SCHEMA`.
+    pub fn refused_code(&self) -> Option<&str> {
+        self.doc.live().refused_code()
     }
 
     /// The ETag of the file as last read or written.
@@ -1519,11 +1548,31 @@ struct NotifyBody {
     token: String,
 }
 
+/// Connections the relay refused for this worker's replica schema since the worker started: a
+/// version skew between the worker and the editors' app, which leaves those rooms unsaved.
+static SCHEMA_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// How many connections the relay refused for this worker's replica schema since it started
+/// (see [`serve_grant`]). `GET /healthz` reports it too.
+pub fn schema_refusals() -> u64 {
+    SCHEMA_REFUSALS.load(Ordering::Relaxed)
+}
+
+/// `GET /healthz`: `ok` while the worker serves, then, once the relay has refused this worker's
+/// replica schema, a second line `schema_refused <count>`, so a skewed deploy shows on the
+/// health check. The status stays 200: the worker itself is up.
+fn health() -> String {
+    match schema_refusals() {
+        0 => "ok".to_owned(),
+        n => format!("ok\nschema_refused {n}"),
+    }
+}
+
 /// The worker's HTTP routes: `POST /rooms` (the app's signed notify) and `GET /healthz`.
 pub fn router(worker_secret: Arc<Secret>, rooms: Arc<Rooms>, spawn: Spawn) -> Router {
     Router::new()
         .route("/rooms", post(notify))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(|| async { health() }))
         .layer(DefaultBodyLimit::max(NOTIFY_MAX_BYTES))
         .with_state(NotifyState { secret: worker_secret, rooms, spawn })
 }
@@ -1654,16 +1703,22 @@ pub async fn pinned_source<S: DocumentService>(service: &S, files: &RoomFiles, g
 
 /// Serve one granted room until it closes or its grant ends: read the file and heartbeat first,
 /// so a grant that is not live (a replayed old notify) never reaches the relay; then join
-/// through `connect` (given a fresh service ticket), heartbeating while it is tried, and step
-/// the room.
+/// through `connect` (given a fresh service ticket, and the schema and capabilities to name),
+/// heartbeating while it is tried, and step the room. A service whose schema the relay would
+/// refuse serves nothing: the relay is never reached.
 pub async fn serve_grant<S, H, C, F>(service: Arc<S>, relay_secret: &Secret, files: RoomFiles, clock: Arc<dyn Clock>, mut connect: C)
 where
     S: DocumentService,
     H: Hub,
-    C: FnMut(String) -> F,
+    C: FnMut(Join) -> F,
     F: Future<Output = Result<H, String>>,
 {
     let room = files.room().to_owned();
+    let schema = service.schema().to_owned();
+    if !craft_collab::is_schema_name(&schema) {
+        return say(&room, "not served: the service names no valid replica schema");
+    }
+    let caps = service.caps();
     let got = match files.get().await {
         Ok(got) => got,
         Err(e) => return say(&room, format_args!("not served: the file could not be read ({e}); the grant may be over")),
@@ -1683,7 +1738,8 @@ where
     let mut next_heartbeat = start + HEARTBEAT_MS;
     let hub = loop {
         ticket.ticket.refresh(relay_secret, &room, clock.as_ref());
-        match tokio::time::timeout(CONNECT_TIMEOUT, connect(ticket.current().to_owned())).await {
+        let join = Join { ticket: ticket.current().to_owned(), schema: schema.clone(), caps: caps.clone() };
+        match tokio::time::timeout(CONNECT_TIMEOUT, connect(join)).await {
             Ok(Ok(h)) => break h,
             Ok(Err(e)) => say(&room, format_args!("relay connection failed: {e}")),
             Err(_) => say(&room, "relay connection timed out"),
@@ -1707,11 +1763,26 @@ where
         Err(OpenError::Format(name)) => return say(&room, service.refusal(&name)),
         Err(e) => return say(&room, e),
     };
+    let mut told_schema = false;
     loop {
         if w.step().await == Flow::Done {
             return;
         }
         let status = w.status().clone();
+        let schema_refused = w.refused_code() == Some(craft_collab::REFUSED_SCHEMA);
+        if schema_refused && !std::mem::replace(&mut told_schema, true) {
+            // A version skew: the room's editors edit with another schema, so this room goes
+            // unsaved until the worker or the app is deployed to match. Loud, and counted.
+            SCHEMA_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            let why = match &status {
+                LiveStatus::Refused(why) => why.as_str(),
+                _ => "",
+            };
+            log::error!(
+                "live-worker {room}: the relay refused this worker's replica schema {schema}: the room edits with another one; the room is not saved ({why})"
+            );
+        }
+        told_schema &= schema_refused;
         ticket.keep(w.hub_mut(), &status, relay_secret, &room, clock.as_ref());
         tokio::time::sleep(TICK).await;
     }
@@ -1726,9 +1797,12 @@ where
     let files = RoomFiles::new(nc, grant.room.clone(), grant.token.clone());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::default());
     let relay = cfg.relay.clone();
-    let connect = move |ticket: String| {
+    let connect = move |join: Join| {
         let relay = relay.clone();
-        async move { NativeHub::connect(&relay, &ticket, None).await.map_err(|e| e.to_string()) }
+        async move {
+            let caps: Vec<&str> = join.caps.iter().map(String::as_str).collect();
+            NativeHub::connect_with_caps(&relay, &join.ticket, None, Some(&join.schema), &caps).await.map_err(|e| e.to_string())
+        }
     };
     serve_grant(service, &cfg.relay_secret, files, clock, connect).await;
     rooms.finished(&grant);

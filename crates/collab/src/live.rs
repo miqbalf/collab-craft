@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::hub::Hub;
-use crate::proto::{CRDT_TEXT, ClientMsg, FENCED, Fence, PeerId, RETRY, Scope, ServerMsg};
+use crate::proto::{CRDT_TEXT, ClientMsg, FENCED, Fence, PeerId, RETRY, ReleaseReason, STEP_SCOPE, Scope, ServerMsg, StepCaps, is_step_refusal};
 use crate::replica::Replica;
 use crate::session::{Effect, Session};
 use crate::ydoc::{BlockChange, LiveDoc, LiveError};
@@ -101,16 +101,43 @@ pub enum LockEvent {
     Granted { scope: Scope, seq: Option<u64>, token: Option<u64> },
     /// The request was refused; `holder` has the scope.
     Denied { scope: Scope, holder: PeerId },
-    /// A scope this client held, or was refused, is free or no longer held.
-    Released { scope: Scope },
-    /// Somebody else took `scope`.
-    HeldByOther { scope: Scope, holder: PeerId },
+    /// A scope this client held, or was refused, is free or no longer held. `reason` says why
+    /// and `seq` is the step op's sequence when the reason is [`ReleaseReason::Done`], when the
+    /// relay says (an older relay says neither).
+    Released { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64> },
+    /// Somebody else took `scope`. For a step, `kind` is what it is for (a short code, see
+    /// [`crate::proto::step_kind`]), `token` the grant's fencing token that the step's op will
+    /// carry ([`LockEvent::StepOrdered`]) and `lease_ms` how long the lock lasts at most; an
+    /// older relay says none of them.
+    HeldByOther { scope: Scope, holder: PeerId, kind: Option<String>, token: Option<u64>, lease_ms: Option<u64> },
+    /// The relay refused this client's request for `scope` outright (a step the room cannot
+    /// take now: `code` is [`crate::STEP_UNAVAILABLE`] or [`crate::STEP_RATE`]). Unlike
+    /// [`LockEvent::Denied`] nobody holds it; asking again on a release does not help.
+    ///
+    /// `reason` and `retry_ms` are the relay's: why steps are not available (the app's text for
+    /// it, as [`crate::StepCaps::reason`]) and how long the relay pauses this client. `token` is
+    /// set when this refuses the step's own op, made under that grant (for example
+    /// [`crate::STEP_TOO_LARGE`]): the run is already taken back, and no [`LockEvent::Lost`]
+    /// follows for it, so this is the end of that grant's run.
+    ///
+    /// A refusal for now ([`crate::RETRY`], the relay's bus did not answer) is not told: the
+    /// request goes again after a backoff, and only after five such answers in a row does
+    /// it end here, with that code.
+    Failed { scope: Scope, code: Option<String>, detail: String, reason: Option<String>, retry_ms: Option<u64>, token: Option<u64> },
+    /// The op at `seq`, made under the step grant `token`, was ordered and is in the replica
+    /// now (any [`Work::Doc`] for it came first). A paused editor resumes on its own step's.
+    StepOrdered { token: u64, seq: u64 },
     /// This client no longer holds `scope` under the grant `token`: the relay refused an edit
     /// made under it (the lease lapsed and the scope may have been granted again), or a lease
     /// refresh found it gone. When an edit was refused, the edits under the lock that the relay
     /// did not order are taken out of the replica ([`Work::Reset`]) as soon as the relay has
     /// answered every edit made under it, usually in the same pump.
     Lost { scope: Scope, token: u64 },
+    /// The room's step terms changed ([`Work::RoomCaps`] says the same from [`Live`]). Never
+    /// raised by [`Live`] itself: for a consumer that reads lock answers off the wire in one
+    /// stream (craft-live's `take_lock_events`), so a step that became unavailable is told in
+    /// order with the refusals that follow.
+    RoomCaps { step: Option<StepCaps> },
 }
 
 /// Document updates are already merged here. [`Work::Doc`] says what changed, in the replica
@@ -200,6 +227,9 @@ pub enum Work<C = BlockChange> {
     ///   ([`Live::awaiting_snapshot`]) until the room's next checkpoint snapshot arrives, then
     ///   restarts from it ([`Work::Reset`], or the snapshot is what [`Live::seed`] restores).
     HistoryLost,
+    /// Whether the room can take steps changed (on a join, or later): `None` means no steps
+    /// here (also from a relay without steps). [`Live::step_caps`] holds the latest.
+    RoomCaps { step: Option<StepCaps> },
 }
 
 /// Whether a relay error says something a retry cannot change.
@@ -259,6 +289,30 @@ const RETRY_FIRST: Duration = Duration::from_millis(250);
 /// The longest wait before an edit refused for now is sent again.
 const RETRY_MOST: Duration = Duration::from_secs(5);
 
+/// How many times a lock request the relay refused for now ([`RETRY`]: its bus did not answer,
+/// step design row 20) is sent again before the refusal reaches the app as
+/// [`LockEvent::Failed`]. The waits are the relay's `retry_ms`, or [`RETRY_FIRST`] doubling up
+/// to [`RETRY_MOST`].
+const LOCK_RETRIES: u32 = 5;
+
+/// The longest a lock request refused for now is asked again for, from its first ask, in
+/// milliseconds: craft-live's `Ordered` gives up waiting for a lock after as long
+/// (`GIVE_UP_MS`), so nothing is asked for after the app stopped waiting.
+const LOCK_RETRY_MOST_MS: f64 = 10_000.0;
+
+/// A lock request sent and not answered yet: sent again when the relay refuses it for now.
+struct AskedLock {
+    /// The request as it went, sent again as it is.
+    msg: ClientMsg,
+    /// How many refusals for now it has had.
+    tries: u32,
+    /// When it was first asked for, on [`now_ms`].
+    first_at: Option<f64>,
+    /// Refused for now: send it again at this time on [`now_ms`] (`None` with no clock: the
+    /// next pump).
+    again: Option<Option<f64>>,
+}
+
 /// A checkpoint snapshot this replica sent and the relay has not acknowledged yet.
 struct PendingCheckpoint {
     /// The session's counter for the snapshot submit.
@@ -309,8 +363,10 @@ struct Fenced {
     /// was a checkpoint snapshot, which a take-back replays under the state item cap.
     log: Vec<(Vec<u8>, bool)>,
     log_bytes: usize,
-    /// Edits made under the fence and not sent yet, oldest first, each with its own clock.
-    queue: Vec<Own>,
+    /// Edits made under the fence and not sent yet, oldest first, each with what it is (a
+    /// plain edit, merged with its neighbours on the way out, or a step's one update
+    /// ([`Live::step_edit`]), which goes alone) and its own clock ([`Own`]).
+    queue: Vec<(Vec<u8>, Queued, Option<u32>)>,
     /// The one fenced submit sent and not answered yet.
     inflight: Option<InFlight>,
     /// Every counter a submit under this fence went out with: a refusal of any of them as
@@ -326,11 +382,19 @@ struct Fenced {
     /// The app gave the lock back. The unlock goes out once every edit under the fence is
     /// answered, and the fence ends then.
     unlocked: bool,
-    /// Edits made after [`Live::unlock`] while the fence drains. Sent free once it ends cleanly;
-    /// dropped with the run if it is taken back (they were made on state the room may not have).
+    /// Edits made after [`Live::unlock`] while the fence drains, or after a step under the step
+    /// lock ([`Fenced::stepped`]). Sent free once it ends cleanly; dropped with the run if it is
+    /// taken back (they were made on state the room may not have).
     held_back: Vec<Own>,
+    /// A step was queued under this fence ([`Live::step_edit`]). The relay orders one op per
+    /// step grant and refuses any other submit under it, so plain edits made after the step
+    /// wait in [`Fenced::held_back`] instead of going under the fence.
+    stepped: bool,
     /// [`LockEvent::Lost`] went out for this fence.
     told: bool,
+    /// The relay refused the run with a step code ([`LockEvent::Failed`] went out): the app
+    /// explains the take-back in its own words, so no notice in the library's.
+    refused: bool,
     /// How long the relay's lease lasts unrefreshed.
     lease_ms: u64,
     /// When the lease was last granted or refreshed, on the clock [`Live::refresh_lease`] is given.
@@ -355,9 +419,23 @@ struct Parked {
     refreshed_at: Option<f64>,
 }
 
+/// What a queued edit under a fence is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queued {
+    /// A plain edit: merged with the plain edits next to it.
+    Edit,
+    /// A step's whole edit as one update: one fenced submit of its own.
+    Step,
+    /// A step past [`StepCaps::max_bytes`] in a room that stages: sent as
+    /// [`ClientMsg::StagePart`]s of at most `max_bytes` each, then one [`ClientMsg::Commit`].
+    Staged { part_bytes: usize },
+}
+
 /// The fenced submit in flight.
 struct InFlight {
     update: Vec<u8>,
+    /// How it went out: plain or a step as one submit, or staged.
+    kind: Queued,
     /// Every counter it was sent under, oldest first. A rejoin sends it again under a new one,
     /// and the relay's order for an old one can still arrive in the rejoin's catch-up (it was
     /// ordered just before the link dropped), which counts as its order too.
@@ -380,7 +458,9 @@ impl Fenced {
             dead: false,
             unlocked: false,
             held_back: Vec::new(),
+            stepped: false,
             told: false,
+            refused: false,
             lease_ms,
             refreshed_at: None,
             next: None,
@@ -538,6 +618,8 @@ pub struct Live<H, R: Replica = LiveDoc> {
     retry_at: Option<f64>,
     /// The wait before the next resend, doubling from [`RETRY_FIRST`] to [`RETRY_MOST`].
     retry_wait: Duration,
+    /// Lock requests not answered yet, by scope: one refused for now goes again.
+    asked_locks: std::collections::BTreeMap<String, AskedLock>,
     /// This replica joined a room that lost its history holding nothing from before, so the
     /// file it seeded is not the room's: it takes no edit until the room's snapshot restarts it.
     awaiting_snapshot: bool,
@@ -549,6 +631,8 @@ pub struct Live<H, R: Replica = LiveDoc> {
     grants: std::collections::HashMap<Scope, u64>,
     /// Unmerged local states taken before a drop, for [`Work::Unmerged`] at the next pump's front.
     unmerged: Vec<(Vec<u8>, usize)>,
+    /// Work raised outside a pump ([`Live::step_edit`] refusing a step), for the next pump.
+    deferred: Vec<Work<R::Change>>,
     /// The join being handled lost the room's history: take the space it grants, even though
     /// this replica already has one.
     adopt_space: bool,
@@ -608,11 +692,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
             retrying: std::collections::BTreeSet::new(),
             retry_at: None,
             retry_wait: RETRY_FIRST,
+            asked_locks: std::collections::BTreeMap::new(),
             awaiting_snapshot: false,
             told_lost: false,
             fence: None,
             grants: std::collections::HashMap::new(),
             unmerged: Vec::new(),
+            deferred: Vec::new(),
             adopt_space: false,
             told_damaged: false,
             notices: Vec::new(),
@@ -739,7 +825,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn past_bound(&self, times: usize) -> bool {
         let bytes = if self.hub.connected() { MAX_UNCONFIRMED_BYTES } else { OFFLINE_MAX_BYTES };
         let (fenced, fenced_bytes) = self.fence.as_ref().map_or((0, 0), |f| {
-            let parts = f.queue.iter().chain(&f.held_back).map(|(u, _)| u).chain(f.inflight.as_ref().map(|i| &i.update));
+            let parts = f.queue.iter().map(|(u, _, _)| u).chain(f.held_back.iter().map(|(u, _)| u)).chain(f.inflight.as_ref().map(|i| &i.update));
             (f.outstanding(), parts.map(Vec::len).sum::<usize>())
         });
         self.unconfirmed.len() + fenced >= MAX_UNCONFIRMED_EDITS.saturating_mul(times)
@@ -828,6 +914,108 @@ impl<H: Hub, R: Replica> Live<H, R> {
     {
         self.backstop()?;
         self.edit_unbounded(edit)
+    }
+
+    /// Make a step under the step lock ([`STEP_SCOPE`], fenced): `edit` makes the whole step,
+    /// in as many transactions as it likes (body edits and [`LiveDoc::set_extras`] alike, made
+    /// [`untracked`](LiveDoc::untracked) by the app so undo never splits it), and every update
+    /// it returns is merged into **one** update, never chunked, which leaves as one fenced
+    /// submit: the relay orders it as the step's one op.
+    ///
+    /// Plain edits made under the lock before the step go first, merged among themselves but
+    /// never with the step, so the step's op holds the step and nothing else. The step is one
+    /// run of this replica's clocks (its transactions follow each other), so it never spans a
+    /// hole.
+    ///
+    /// Past the room's [`StepCaps::max_bytes`] (the decoded update), a room that stages
+    /// ([`StepCaps::multipart`]) gets it as [`ClientMsg::StagePart`]s and one
+    /// [`ClientMsg::Commit`]; any other room never sees it: the step is refused here as the
+    /// relay would refuse it, with [`LockEvent::Failed`] (code [`crate::STEP_TOO_LARGE`], the
+    /// grant's token) and the run taken back ([`Work::Reset`]) at the next [`pump`](Self::pump),
+    /// and this returns [`Error::Refused`].
+    ///
+    /// Plain edits made under the lock after the step ([`Live::edit`], the holder typing on)
+    /// never go under the fence: the relay orders one op per step grant and would refuse them,
+    /// taking the run back with them. They are held, unsent, until the lock is given back
+    /// ([`Live::unlock`]) and the step is answered, then go free, merged where they fit. Should
+    /// the run be taken back instead (the step refused, or the grant lost), they go with it:
+    /// their clocks follow the step's, so no peer could apply them without it.
+    ///
+    /// Refused before `edit` runs, with nothing changed, unless this replica holds a live step
+    /// grant ([`fence`](Self::fence) on [`STEP_SCOPE`]).
+    pub fn step_edit<F>(&mut self, edit: F) -> Result<()>
+    where
+        F: FnOnce(&mut R) -> std::result::Result<Vec<Vec<u8>>, LiveError>,
+    {
+        self.backstop()?;
+        let Some((scope, token)) =
+            self.fence.as_ref().filter(|f| f.scope == STEP_SCOPE && !f.dead && !f.unlocked).map(|f| (f.scope.clone(), f.token))
+        else {
+            return Err(Error::Refused("no step lock is held".to_owned()));
+        };
+        let (max_bytes, multipart) = self.step_caps().map_or((0, false), |c| (usize::try_from(c.max_bytes).unwrap_or(usize::MAX), c.multipart));
+        let doc = self.sound_doc()?;
+        let updates = edit(doc).map_err(refusal)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.edited = true;
+        let step = match updates.as_slice() {
+            [one] => one.clone(),
+            many => yrs::merge_updates_v1(many.iter().map(Vec::as_slice)).map_err(|e| Error::malformed("client", e.to_string()))?,
+        };
+        let kind = match (max_bytes, multipart) {
+            (0, _) => Queued::Step,
+            (max, _) if step.len() <= max => Queued::Step,
+            (max, true) => Queued::Staged { part_bytes: max },
+            (max, false) => {
+                // Never sent: the run is taken back as for the relay's own refusal.
+                let detail = format!("the step is {} bytes, more than the {max} this room takes", step.len());
+                self.refuse_step(&scope, token, detail.clone());
+                return Err(Error::Refused(detail));
+            }
+        };
+        if let Some(f) = self.fence.as_mut() {
+            f.queue.push((step, kind, None));
+            f.stepped = true;
+        }
+        self.send_fenced()
+    }
+
+    /// Refuse the step under `token` here, as the relay would refuse it: [`LockEvent::Failed`]
+    /// (code [`crate::STEP_TOO_LARGE`], the grant's token) and the run taken back
+    /// ([`Work::Reset`]), with no [`LockEvent::Lost`] and no notice. The work goes out at the
+    /// next [`pump`](Self::pump).
+    fn refuse_step(&mut self, scope: &str, token: u64, detail: String) {
+        let mut work = Vec::new();
+        if let Some(f) = self.fence.as_mut() {
+            f.owed_back = true;
+            f.told = true;
+            f.refused = true;
+        }
+        log::info!("collab: {detail}; taking it back");
+        work.push(Work::Lock(LockEvent::Failed {
+            scope: scope.to_owned(),
+            code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
+            detail,
+            reason: None,
+            retry_ms: None,
+            token: Some(token),
+        }));
+        self.lose_fence(scope, token, &mut work);
+        self.deferred.extend(work);
+    }
+
+    /// Whether the room stages steps ([`StepCaps::multipart`]), as the relay said last.
+    fn stages(&self) -> bool {
+        self.step_caps().is_some_and(|c| c.multipart)
+    }
+
+    /// A step staged in parts ([`Queued::Staged`]) in a room that no longer stages (`stages`
+    /// false: [`StepCaps::multipart`] off, or no steps at all, as after a rejoin to an older
+    /// relay). Its parts and commit would be dropped unanswered there, so it is refused instead.
+    fn staging_gone(kind: Queued, stages: bool) -> bool {
+        matches!(kind, Queued::Staged { .. }) && !stages
     }
 
     /// [`Live::edit_all`] without the bound, for what the app writes in answer to remote changes
@@ -979,7 +1167,82 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// [`Work::Lock`].
     pub fn lock(&mut self, scope: &str) -> Result<()> {
         let msg = self.wire.request_lock(scope);
+        self.ask_lock(scope, msg)
+    }
+
+    /// Send a lock request, kept until it is answered so that a refusal for now sends it again.
+    fn ask_lock(&mut self, scope: &str, msg: ClientMsg) -> Result<()> {
+        self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, first_at: now_ms(), again: None });
         self.hub.send(msg)
+    }
+
+    /// The relay refused the lock request for `scope` for now. Schedules it again and says so,
+    /// or says it has been refused for now too often (or was never asked) and is refused.
+    fn retry_lock(&mut self, scope: &str, retry_ms: Option<u64>) -> bool {
+        let Some(asked) = self.asked_locks.get_mut(scope) else { return false };
+        if asked.tries >= LOCK_RETRIES || self.broken {
+            return false;
+        }
+        let wait = retry_ms.map_or_else(|| (RETRY_FIRST * 2u32.pow(asked.tries)).min(RETRY_MOST), Duration::from_millis);
+        let now = now_ms();
+        let at = now.map(|now| now + wait.as_secs_f64() * 1000.0);
+        if let (Some(at), Some(first)) = (at, asked.first_at)
+            && at - first > LOCK_RETRY_MOST_MS
+        {
+            return false;
+        }
+        asked.tries += 1;
+        asked.again = Some(at);
+        true
+    }
+
+    /// Send again the lock requests refused for now whose wait is over, while the link is up.
+    fn send_lock_retries(&mut self) {
+        if self.broken || !self.hub.connected() {
+            return;
+        }
+        let now = now_ms();
+        let due: Vec<ClientMsg> = self
+            .asked_locks
+            .values_mut()
+            .filter(|a| matches!(a.again, Some(at) if at.is_none_or(|at| now.is_none_or(|now| now >= at))))
+            .map(|a| {
+                a.again = None;
+                a.msg.clone()
+            })
+            .collect();
+        for msg in due {
+            if let Err(e) = self.hub.send(msg) {
+                log::warn!("collab: a lock request refused for now could not be sent again: {e}");
+            }
+        }
+    }
+
+    /// [`lock`](Self::lock), saying what the lock is for: `kind` is a short code the other
+    /// editors see ([`crate::proto::step_kind`]). A step asks for [`crate::STEP_SCOPE`].
+    ///
+    /// A step is refused here, with nothing sent, unless the room said it takes steps now
+    /// ([`step_caps`](Self::step_caps) `available`): a relay without steps would grant
+    /// [`STEP_SCOPE`] as a plain lock, with no lease end and no release on the op, and the other
+    /// editors would pause on it.
+    pub fn lock_for(&mut self, scope: &str, kind: &str) -> Result<()> {
+        if scope == STEP_SCOPE && !self.step_caps().is_some_and(|c| c.available) {
+            return Err(Error::Refused("this room does not take steps now".to_owned()));
+        }
+        let msg = self.wire.request_lock_for(scope, kind);
+        self.ask_lock(scope, msg)
+    }
+
+    /// Whether the room can take steps, as the relay said last ([`Work::RoomCaps`]): `None`
+    /// before a join, and from a relay without steps.
+    pub fn step_caps(&self) -> Option<&StepCaps> {
+        self.wire.step_caps()
+    }
+
+    /// The lock somebody else holds on `scope`, as the relay described it (a step's kind,
+    /// token and lease, when the relay says).
+    pub fn remote_lock(&self, scope: &str) -> Option<&crate::proto::LockState> {
+        self.wire.remote_lock(scope)
     }
 
     /// Give `scope` back. Nothing waits on it: a release cannot be refused.
@@ -991,6 +1254,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// and edits made meanwhile wait behind them. A dead fence (the grant was lost) ends here,
     /// once what the relay did not order is taken back.
     pub fn unlock(&mut self, scope: &str) -> Result<()> {
+        // A request still being asked again is given up with the lock.
+        self.asked_locks.remove(scope);
         let token = self.grants.get(scope).copied();
         match self.fence.as_mut() {
             Some(f) if f.scope == scope => {
@@ -1069,15 +1334,17 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.was_connected = now;
         self.been_connected |= now;
 
-        let mut work = Vec::new();
+        let mut work = std::mem::take(&mut self.deferred);
         for msg in self.hub.poll() {
             if let (Some(code), ServerMsg::Error { detail, .. }) = (msg.refuses_connection(), &msg) {
                 log::warn!("collab: the relay refused the connection ({code}): {detail}");
                 work.push(Work::ConnectionRefused { code: code.to_owned(), reason: detail.clone() });
             }
-            if let ServerMsg::Joined { seq, replay_until, fallback, text_cap, history_lost, .. } = &msg {
+            if let ServerMsg::Joined { seq, replay_until, fallback, text_cap, history_lost, step, .. } = &msg {
                 self.text_cap = *text_cap;
-                self.joined(*seq, *replay_until, *fallback, *history_lost, &mut work);
+                // The join's own step terms: the session takes them in only after this.
+                let stages = step.as_ref().is_some_and(|c| c.multipart);
+                self.joined(*seq, *replay_until, *fallback, *history_lost, stages, &mut work);
                 let named = msg.doc().to_owned();
                 if named != self.wire.doc() {
                     log::info!("collab: the relay named the room {named}");
@@ -1091,6 +1358,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         }
         self.time_out_checkpoint(&mut work);
         self.send_retries();
+        self.send_lock_retries();
         self.settle_fence(&mut work);
         // Unmerged states go first: each was taken before the work that drops its edits.
         let unmerged = std::mem::take(&mut self.unmerged).into_iter().map(|(state, edits)| Work::Unmerged { state, edits });
@@ -1150,7 +1418,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     ///
     /// On a join that lost the room's history, a replica that held nothing from before waits
     /// for a snapshot, and [`Work::HistoryLost`] is raised either way.
-    fn joined(&mut self, seq: u64, replay_until: Option<u64>, fallback: bool, history_lost: bool, work: &mut Vec<Work<R::Change>>) {
+    fn joined(&mut self, seq: u64, replay_until: Option<u64>, fallback: bool, history_lost: bool, stages: bool, work: &mut Vec<Work<R::Change>>) {
         if history_lost {
             // What it held before is only the room's if it settled on the room's history,
             // which a replica still waiting for a snapshot never did.
@@ -1198,8 +1466,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
             // The fenced edit in flight goes again under its own fence. If the relay ordered it
             // just before the drop, the catch-up above carries that order and it counts; if
             // not, the relay answers this one.
-            self.resend_fenced();
+            self.resend_fenced(stages);
         }
+        self.asked_locks.clear();
         self.retrying.clear();
         self.retry_at = None;
         self.joined_once = true;
@@ -1299,16 +1568,17 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn send_update_at(&mut self, update: &[u8], at: Option<u32>) -> Result<()> {
         match self.fence.as_mut() {
             None => self.send_with(update, at, None).map(|_| ()),
-            Some(f) if f.unlocked => {
-                // The lock is given back and edits under it are still unanswered: this one
-                // waits, unsent, for the fence to end (see `Fenced::held_back`).
+            Some(f) if f.unlocked || (f.stepped && !f.dead) => {
+                // The lock is given back and edits under it are still unanswered, or a step went
+                // under it, which is the one op its grant orders: this one waits, unsent, for the
+                // fence to end (see `Fenced::held_back`).
                 f.held_back.push((update.to_vec(), at));
                 Ok(())
             }
             Some(f) => {
                 // Under the lock: queued, and sent once the edit before it is ordered. Under a
                 // dead fence it is never sent, and is taken back with the run.
-                f.queue.push((update.to_vec(), at));
+                f.queue.push((update.to_vec(), Queued::Edit, at));
                 if f.dead {
                     f.owed_back = true;
                 }
@@ -1346,20 +1616,39 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if f.dead || f.inflight.is_some() || f.queue.is_empty() || self.broken {
             return Ok(());
         }
-        let queue = std::mem::take(&mut f.queue);
+        let mut queue = std::mem::take(&mut f.queue);
         let fence = f.fence();
-        let mut chunks = self.chunked_own(queue).into_iter();
-        let Some((first, _)) = chunks.next() else { return Ok(()) };
-        if let Some(f) = self.fence.as_mut() {
-            f.queue = chunks.collect();
+        // A step goes alone, as it was made. The plain edits before it go first, merged where
+        // they fit, and never with the step: its op is the step and nothing else.
+        let (first, kind) = if queue[0].1 == Queued::Edit {
+            let plain = queue.iter().position(|(_, k, _)| *k != Queued::Edit).unwrap_or(queue.len());
+            let rest = queue.split_off(plain);
+            let mut chunks = self.chunked_own(queue.into_iter().map(|(u, _, at)| (u, at))).into_iter();
+            let Some((first, _)) = chunks.next() else { return Ok(()) };
+            queue = chunks.map(|(c, at)| (c, Queued::Edit, at)).chain(rest).collect();
+            (first, Queued::Edit)
+        } else {
+            let (step, kind, _) = queue.remove(0);
+            (step, kind)
+        };
+        if Self::staging_gone(kind, self.stages()) {
+            if let Some(f) = self.fence.as_mut() {
+                f.queue = queue;
+                f.owed_back = true;
+            }
+            self.refuse_step(&fence.scope, fence.token, "the room no longer takes a step in parts".to_owned());
+            return Ok(());
         }
-        let local = self.send_with(&first, None, Some(fence));
+        if let Some(f) = self.fence.as_mut() {
+            f.queue = queue;
+        }
+        let local = self.send_fenced_one(&first, kind, fence);
         // Kept unless it never left for good (too large: the replica broke, and the fence went
         // with it). One the hub could not send goes again after the backoff, or on the rejoin.
         if let Some(f) = self.fence.as_mut() {
             let locals: Vec<u64> = local.as_ref().ok().copied().flatten().into_iter().collect();
             f.sent.extend(locals.iter().copied());
-            f.inflight = Some(InFlight { update: first, locals });
+            f.inflight = Some(InFlight { update: first, kind, locals });
             if local.is_err() {
                 f.retry = true;
                 if self.retry_at.is_none() {
@@ -1372,13 +1661,34 @@ impl<H: Hub, R: Replica> Live<H, R> {
     }
 
     /// Send the fenced edit in flight again, under the fence it was made under, with a new
-    /// counter: after a rejoin, or once a refusal for now has waited out its backoff.
-    fn resend_fenced(&mut self) {
+    /// counter: after a rejoin, or once a refusal for now has waited out its backoff. A staged
+    /// step goes again only while the room still stages ([`Live::staging_gone`]); otherwise the
+    /// run is taken back with [`LockEvent::Failed`] ([`crate::STEP_TOO_LARGE`], the grant's
+    /// token), as [`Live::step_edit`] refuses a step too large for the room.
+    ///
+    /// `stages`: whether the room stages now. A rejoin passes its join's terms, which the
+    /// session has not taken in yet when the resend goes.
+    fn resend_fenced(&mut self, stages: bool) {
         let Some(f) = self.fence.as_mut() else { return };
-        let Some(update) = f.inflight.as_ref().map(|i| i.update.clone()) else { return };
+        let Some((update, kind, old)) = f.inflight.as_ref().map(|i| (i.update.clone(), i.kind, i.locals.last().copied())) else { return };
         f.retry = false;
         let fence = f.fence();
-        match self.send_with(&update, None, Some(fence)) {
+        // The new counter is the one awaited from now on (each resend forgets the one before,
+        // so a step sent again on every rejoin leaves one). An order of the old one still counts
+        // ([`InFlight::locals`]).
+        if let Some(old) = old {
+            self.wire.forget(old);
+        }
+        if Self::staging_gone(kind, stages) {
+            if let Some(f) = self.fence.as_mut() {
+                // Never ordered, and never sent again now: the replica holds what the room does not.
+                f.inflight = None;
+                f.owed_back = true;
+            }
+            self.refuse_step(&fence.scope, fence.token, "the room no longer takes a step in parts".to_owned());
+            return;
+        }
+        match self.send_fenced_one(&update, kind, fence) {
             Ok(Some(local)) => {
                 if let Some(f) = self.fence.as_mut() {
                     f.sent.insert(local);
@@ -1399,6 +1709,22 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
             }
         }
+    }
+
+    /// Send one edit under `fence` as `kind` says: one submit, or a staged step's parts and its
+    /// commit (sent again whole on a retry or a rejoin: the relay drops parts the commit did not
+    /// order). Returns the counter the relay will echo.
+    fn send_fenced_one(&mut self, update: &[u8], kind: Queued, fence: Fence) -> Result<Option<u64>> {
+        let Queued::Staged { part_bytes } = kind else { return self.send_with(update, None, Some(fence)) };
+        let parts: Vec<&[u8]> = update.chunks(part_bytes.max(1)).collect();
+        let of = u32::try_from(parts.len()).map_err(|_| Error::Refused("a step in too many parts".to_owned()))?;
+        for (n, part) in (1..=of).zip(parts) {
+            let msg = ClientMsg::StagePart { doc: self.wire.doc().to_owned(), grant: fence.token, n, of, bytes: update_to_wire(part) };
+            self.hub.send(msg)?;
+        }
+        let (local, commit) = self.wire.commit(fence.token);
+        self.hub.send(commit)?;
+        Ok(Some(local))
     }
 
     /// Send one local update, fenced or free. A free one is tracked in [`Live::unconfirmed`],
@@ -1491,7 +1817,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         log::info!("collab: sending {} edits the relay refused for now again", updates.len());
         self.resend(updates, "an edit refused for now could not be sent again");
         if fenced {
-            self.resend_fenced();
+            self.resend_fenced(self.stages());
         }
     }
 
@@ -1980,7 +2306,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
                 return;
             }
-            if f.owed_back || !f.queue.is_empty() || (f.unlocked && !f.held_back.is_empty()) {
+            if f.owed_back || !f.queue.is_empty() || !f.held_back.is_empty() {
                 // What is taken back is in the replica now and nowhere else. A refused edit is
                 // no longer in flight or queued, so `owed_back` counts it.
                 let owed = usize::from(f.owed_back);
@@ -2037,7 +2363,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// app re-reads it ([`Work::Reset`]). The base and log stay valid for a later take-back.
     fn take_back(&mut self, work: &mut Vec<Work<R::Change>>) {
         let Some(f) = self.fence.as_ref() else { return };
-        let scope = f.scope.clone();
+        let (scope, refused) = (f.scope.clone(), f.refused);
         let Some(base) = f.base.as_ref() else {
             self.lose_checkpoint(work, "the replica broke");
             self.break_replica("an edit made under a lost lock was refused and could not be taken back");
@@ -2063,7 +2389,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 self.doc = Some(doc);
                 // A snapshot taken of the replica before this is not the room's.
                 self.lose_checkpoint(work, "an ordered run was taken back");
-                self.notices.push(format!("another editor took {scope} before your change was shared; it was taken back"));
+                if !refused {
+                    self.notices.push(format!("another editor took {scope} before your change was shared; it was taken back"));
+                }
                 work.push(Work::Reset);
             }
             Err(e) => {
@@ -2209,15 +2537,34 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     self.notices.push("the other editors sent a document this window cannot install; reopen the file".to_owned());
                 }
             }
-            Effect::LockHeld { scope, seq, token, lease_ms } => match token {
-                Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
-                None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token })),
-            },
+            Effect::LockHeld { scope, seq, token, lease_ms } => {
+                self.asked_locks.remove(&scope);
+                match token {
+                    Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
+                    None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token })),
+                }
+            }
             Effect::LockLost { scope, token } => self.lose_fence(&scope, token, work),
-            Effect::LockDropped { scope } => work.push(Work::Lock(LockEvent::Released { scope })),
+            Effect::LockDropped { scope, reason, seq } => work.push(Work::Lock(LockEvent::Released { scope, reason, seq })),
             Effect::RemoteLocks { .. } => {}
-            Effect::LockBusy { scope, holder } => work.push(Work::Lock(LockEvent::HeldByOther { scope, holder })),
-            Effect::LockRefused { scope, holder } => work.push(Work::Lock(LockEvent::Denied { scope, holder })),
+            Effect::LockBusy { scope, holder, kind, token, lease_ms } => {
+                work.push(Work::Lock(LockEvent::HeldByOther { scope, holder, kind, token, lease_ms }));
+            }
+            Effect::LockFailed { scope, code, detail, reason, retry_ms } => {
+                if code.as_deref() == Some(RETRY) && self.retry_lock(&scope, retry_ms) {
+                    log::info!("collab: the relay refused the lock on {scope} for now; asking again: {detail}");
+                    return;
+                }
+                self.asked_locks.remove(&scope);
+                log::info!("collab: the relay refused the lock on {scope}: {detail}");
+                work.push(Work::Lock(LockEvent::Failed { scope, code, detail, reason, retry_ms, token: None }));
+            }
+            Effect::StepOrdered { token, seq } => work.push(Work::Lock(LockEvent::StepOrdered { token, seq })),
+            Effect::RoomCaps { step } => work.push(Work::RoomCaps { step }),
+            Effect::LockRefused { scope, holder } => {
+                self.asked_locks.remove(&scope);
+                work.push(Work::Lock(LockEvent::Denied { scope, holder }));
+            }
             Effect::Roster { roster } => {
                 let me = self.wire.me().cloned();
                 self.roster = roster.into_iter().filter(|p| Some(&p.peer) != me.as_ref()).collect();
@@ -2225,6 +2572,25 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Effect::Notice { detail } => {
                 log::info!("collab: {detail}");
                 self.notices.push(detail);
+            }
+            Effect::SubmitRefused { local, code: Some(code), detail, reason, retry_ms }
+                if is_step_refusal(&code) && self.fence.as_ref().is_some_and(|f| f.sent.contains(&local)) =>
+            {
+                // A step's op refused for good (too large, no right): never ordered, never sent
+                // again. The run is taken back as for a fenced refusal, and the app hears the
+                // code (its own text, never the relay's English) instead of a lost lock.
+                let Some(f) = self.fence.as_mut() else { return };
+                if f.inflight.as_ref().and_then(|i| i.locals.last()) == Some(&local) {
+                    f.inflight = None;
+                    f.retry = false;
+                    f.owed_back = true;
+                }
+                f.told = true;
+                f.refused = true;
+                let (scope, token) = (f.scope.clone(), f.token);
+                log::info!("collab: the relay refused the step made under {scope} (grant {token}) with {code}; taking it back");
+                work.push(Work::Lock(LockEvent::Failed { scope: scope.clone(), code: Some(code), detail, reason, retry_ms, token: Some(token) }));
+                self.lose_fence(&scope, token, work);
             }
             Effect::SubmitRefused { local, code, .. }
                 if code.as_deref() == Some(FENCED) && self.fence.as_ref().is_some_and(|f| f.sent.contains(&local)) =>
@@ -2242,10 +2608,11 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 log::info!("collab: the relay refused an edit made under {scope} (grant {token}); taking the run back");
                 self.lose_fence(&scope, token, work);
             }
-            Effect::SubmitRefused { local, code, detail }
+            Effect::SubmitRefused { local, code, detail, .. }
                 if self.fence.as_ref().and_then(|f| f.inflight.as_ref()).and_then(|i| i.locals.last()) == Some(&local) && !self.broken =>
             {
-                let retry = code.as_deref() == Some(RETRY) || !(refusal_is_permanent(&detail) || matches!(code.as_deref(), Some(INVALID)));
+                let retry = code.as_deref() == Some(RETRY)
+                    || !(refusal_is_permanent(&detail) || matches!(code.as_deref(), Some(INVALID)) || code.as_deref().is_some_and(is_step_refusal));
                 let Some(f) = self.fence.as_mut() else { return };
                 if retry && !f.dead {
                     log::info!("collab: the relay refused an edit made under the lock for now; sending it again in {:?}", self.retry_wait);
@@ -2264,10 +2631,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     work.push(Work::TextIncomplete { scope: DOC_SCOPE.to_owned() });
                 }
             }
-            Effect::SubmitRefused { local, detail, code } => {
+            Effect::SubmitRefused { local, detail, code, .. } => {
                 // The relay refused one of this client's submits by its counter. It is the
                 // checkpoint's own only while that has not been ordered.
-                let retry = code.as_deref() == Some(RETRY) || !(refusal_is_permanent(&detail) || matches!(code.as_deref(), Some(INVALID | FENCED)));
+                let retry = code.as_deref() == Some(RETRY)
+                    || !(refusal_is_permanent(&detail)
+                        || matches!(code.as_deref(), Some(INVALID | FENCED))
+                        || code.as_deref().is_some_and(is_step_refusal));
                 if self.checkpoint.as_ref().is_some_and(|p| p.local == local && p.ordered.is_none()) {
                     self.refuse_checkpoint(work, &detail);
                 } else if self.unconfirmed.contains_key(&local) && !self.broken && retry {
@@ -2365,6 +2735,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         }
     }
 
@@ -2379,8 +2750,8 @@ mod tests {
         hub.0.borrow_mut().1.extend([
             ServerMsg::LockGranted { doc: d(), scope: b2(), seq: Some(7), token: None, lease_ms: None },
             ServerMsg::LockDenied { doc: d(), scope: "C3".to_owned(), holder: "bob".to_owned() },
-            ServerMsg::LockReleased { doc: d(), scope: b2() },
-            ServerMsg::PresenceLock { doc: d(), scope: "D4".to_owned(), holder: "carol".to_owned() },
+            ServerMsg::LockReleased { doc: d(), scope: b2(), reason: None, seq: None },
+            ServerMsg::PresenceLock { doc: d(), scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
         ]);
         let events: Vec<LockEvent> = live
             .pump()
@@ -2395,8 +2766,8 @@ mod tests {
             vec![
                 LockEvent::Granted { scope: b2(), seq: Some(7), token: None },
                 LockEvent::Denied { scope: "C3".to_owned(), holder: "bob".to_owned() },
-                LockEvent::Released { scope: b2() },
-                LockEvent::HeldByOther { scope: "D4".to_owned(), holder: "carol".to_owned() },
+                LockEvent::Released { scope: b2(), reason: None, seq: None },
+                LockEvent::HeldByOther { scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
             ]
         );
     }
@@ -2411,7 +2782,7 @@ mod tests {
         assert_eq!(
             sent,
             vec![
-                ClientMsg::Lock { doc: "d".to_owned(), scope: "grid/struct".to_owned() },
+                ClientMsg::Lock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), kind: None },
                 ClientMsg::Unlock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), token: None },
             ]
         );
@@ -2451,6 +2822,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         });
         live.pump();
         live.edit(|d| d.insert_text(1, 0, "x", &Map::new())).unwrap();
@@ -2515,7 +2887,15 @@ mod tests {
             hub.0.borrow().0
         );
         // The old edit is refused: taken back, and the new grant starts and is announced.
-        hub.0.borrow_mut().1.push(ServerMsg::Error { doc: d(), detail: "fenced".to_owned(), local: Some(local), code: Some(FENCED.to_owned()) });
+        hub.0.borrow_mut().1.push(ServerMsg::Error {
+            doc: d(),
+            detail: "fenced".to_owned(),
+            local: Some(local),
+            code: Some(FENCED.to_owned()),
+            scope: None,
+            reason: None,
+            retry_ms: None,
+        });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)));
         assert_eq!(lock_events::<LiveDoc>(work), vec![LockEvent::Granted { scope: scope(), seq: Some(0), token: Some(2) }]);
@@ -2590,6 +2970,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost,
+            step: None,
         }
     }
 
@@ -2604,6 +2985,7 @@ mod tests {
             command: CRDT_TEXT.to_owned(),
             params: serde_json::to_value(payload).unwrap(),
             scope: None,
+            step: None,
         }
     }
 
@@ -2640,6 +3022,7 @@ mod tests {
             command,
             params,
             scope: None,
+            step: None,
         });
         let work = a.pump();
         let unmerged = work.iter().position(|w| matches!(w, Work::Unmerged { .. }));
@@ -3027,6 +3410,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         }
     }
 
@@ -3047,7 +3431,7 @@ mod tests {
         a.edit(|n| n.append(" there")).unwrap();
         let sent = std::mem::take(&mut ha.0.borrow_mut().0);
         let Some(ClientMsg::Submit { command, params, local, .. }) = sent.into_iter().next() else { panic!("nothing was sent") };
-        let op = ServerMsg::Op { doc: "d".to_owned(), seq: 1, origin: "p1".to_owned(), local: Some(local), command, params, scope: None };
+        let op = ServerMsg::Op { doc: "d".to_owned(), seq: 1, origin: "p1".to_owned(), local: Some(local), command, params, scope: None, step: None };
         hb.0.borrow_mut().1.push(op);
         let work = b.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Doc { changes } if !changes.is_empty())), "{work:?}");
@@ -3057,7 +3441,16 @@ mod tests {
 
     fn snapshot_op(seq: u64, state: &[u8]) -> ServerMsg {
         let params = serde_json::to_value(TextPayload::snapshot(state)).unwrap();
-        ServerMsg::Op { doc: "d".to_owned(), seq, origin: "service".to_owned(), local: None, command: CRDT_TEXT.to_owned(), params, scope: None }
+        ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq,
+            origin: "service".to_owned(),
+            local: None,
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step: None,
+        }
     }
 
     /// "hi", and a peer's later state of it with " there" appended.
@@ -3120,6 +3513,9 @@ mod tests {
             detail: "fenced".to_owned(),
             local: Some(local),
             code: Some(FENCED.to_owned()),
+            scope: None,
+            reason: None,
+            retry_ms: None,
         });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "{work:?}");
@@ -3194,6 +3590,7 @@ mod tests {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         };
         STATE_APPLIES.with(|n| n.set(0));
         hub.0.borrow_mut().1.extend([fallback, snapshot_op(1, &second)]);
@@ -3215,7 +3612,214 @@ mod tests {
     }
 
     fn refusal(local: u64, code: &str) -> ServerMsg {
-        ServerMsg::Error { doc: "d".to_owned(), detail: "refused".to_owned(), local: Some(local), code: Some(code.to_owned()) }
+        ServerMsg::Error {
+            doc: "d".to_owned(),
+            detail: "refused".to_owned(),
+            local: Some(local),
+            code: Some(code.to_owned()),
+            scope: None,
+            reason: None,
+            retry_ms: None,
+        }
+    }
+
+    /// Regression guard (DeckCraft D0 probe): a submit the relay refuses with `retry` is sent
+    /// again, the same update, once its backoff has passed on the real clock, and counts as
+    /// confirmed once the relay orders the resend. Nothing is dropped.
+    #[test]
+    fn a_submit_refused_with_retry_is_sent_again_and_ordered() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        live.edit(|d| d.insert_text(1, 5, "!", &Map::new())).unwrap();
+        let first = hub.submits();
+        assert_eq!(first.len(), 1);
+        hub.deliver(refusal(first[0].0, RETRY));
+        live.pump();
+        assert_eq!(hub.submits().len(), 1, "sent again before the backoff");
+        assert_eq!(live.unconfirmed_edits(), 1, "the refused edit was dropped");
+        let mut resent = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(25));
+            live.pump();
+            if let Some(s) = hub.submits().get(1).cloned() {
+                resent = Some(s);
+                break;
+            }
+        }
+        let (local, params) = resent.expect("the refused edit was never sent again");
+        assert_eq!(params, first[0].1, "the resend is not the same update");
+        hub.deliver(ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq: 1,
+            origin: "p1".to_owned(),
+            local: Some(local),
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step: None,
+        });
+        live.pump();
+        assert_eq!(live.unconfirmed_edits(), 0, "the ordered resend was not confirmed");
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// A step's op refused with `step_too_large` is final: never sent again, taken back out of
+    /// the replica, and told as the step's failure with its code, with no notice in the relay's
+    /// words and no lost lock.
+    #[test]
+    fn a_step_refused_as_too_large_is_taken_back_and_not_resent() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        assert!(live.fence().is_some());
+        live.edit(|d| d.insert_text(1, 5, " world", &Map::new())).unwrap();
+        let sent = hub.submits();
+        assert_eq!(sent.len(), 1);
+        hub.deliver(refusal(sent[0].0, crate::proto::STEP_TOO_LARGE));
+        let mut work = live.pump();
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(25));
+            work.extend(live.pump());
+        }
+        assert_eq!(hub.submits().len(), 1, "a step refused as too large was sent again");
+        let failed: Vec<&LockEvent> = work
+            .iter()
+            .filter_map(|w| match w {
+                Work::Lock(e @ LockEvent::Failed { .. }) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            [&LockEvent::Failed {
+                scope: STEP_SCOPE.to_owned(),
+                code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
+                detail: "refused".to_owned(),
+                reason: None,
+                retry_ms: None,
+                token: Some(4),
+            }],
+            "the refusal names the grant whose run it ends"
+        );
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
+        assert_eq!(live.doc().and_then(|d| d.block(1)).map(|b| b.text).as_deref(), Some("hello"));
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// A lock request the relay refused for now (`retry` with its scope and no `local`: its bus,
+    /// Valkey, did not answer; step design row 20) is asked again after the wait, not told as a
+    /// final refusal. Only refused for now too often in a row does it end as `Failed`, with that
+    /// code.
+    #[test]
+    fn a_lock_refused_for_now_is_asked_again() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        let asks = |hub: &Flaky| hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Lock { scope, .. } if scope == "part/7")).count();
+        let later_on = |scope: &str, retry_ms| ServerMsg::Error {
+            doc: "d".to_owned(),
+            detail: "the lock service did not answer".to_owned(),
+            local: None,
+            code: Some(RETRY.to_owned()),
+            scope: Some(scope.to_owned()),
+            reason: None,
+            retry_ms,
+        };
+        let later = |retry_ms| later_on("part/7", retry_ms);
+        live.lock_for("part/7", "note").unwrap();
+        assert_eq!(asks(&hub), 1);
+        hub.deliver(later(None));
+        let work = live.pump();
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(_))), "refused for now was told: {work:?}");
+        assert_eq!(asks(&hub), 1, "asked again before the wait");
+        std::thread::sleep(Duration::from_millis(300));
+        live.pump();
+        assert_eq!(asks(&hub), 2, "not asked again after the wait");
+        // The relay's own wait counts; the grant ends the retries.
+        hub.deliver(later(Some(1)));
+        live.pump();
+        std::thread::sleep(Duration::from_millis(5));
+        live.pump();
+        assert_eq!(asks(&hub), 3);
+        hub.deliver(ServerMsg::LockGranted { doc: "d".to_owned(), scope: "part/7".to_owned(), seq: Some(0), token: None, lease_ms: None });
+        let work = live.pump();
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Granted { .. }))), "{work:?}");
+        hub.deliver(later(Some(1)));
+        let mut work = live.pump();
+        std::thread::sleep(Duration::from_millis(5));
+        work.extend(live.pump());
+        assert_eq!(asks(&hub), 3, "a request already answered was asked again");
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), .. }) if c == RETRY)), "{work:?}");
+        // Refused for now too often: told, with the code, once.
+        // Given up with an unlock: never asked again.
+        live.lock("part/9").unwrap();
+        hub.deliver(later_on("part/9", Some(1)));
+        live.pump();
+        live.unlock("part/9").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        live.pump();
+        let nines = hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Lock { scope, .. } if scope == "part/9")).count();
+        assert_eq!(nines, 1, "a request given up with the unlock was asked again");
+        // A wait past what the app waits for a lock in all: told at once, not asked again.
+        live.lock("part/10").unwrap();
+        hub.deliver(later_on("part/10", Some(20_000)));
+        let work = live.pump();
+        assert!(
+            work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { scope, code: Some(c), .. }) if scope == "part/10" && c == RETRY)),
+            "{work:?}"
+        );
+        live.lock("part/8").unwrap();
+        let mut failed = Vec::new();
+        for _ in 0..=LOCK_RETRIES {
+            hub.deliver(later_on("part/8", Some(1)));
+            failed.extend(live.pump().into_iter().filter(|w| matches!(w, Work::Lock(LockEvent::Failed { .. }))));
+            std::thread::sleep(Duration::from_millis(5));
+            live.pump();
+        }
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(matches!(&failed[0], Work::Lock(LockEvent::Failed { scope, code: Some(c), token: None, .. }) if scope == "part/8" && c == RETRY));
+    }
+
+    /// No step lock is asked for in a room that did not say it takes steps: an older relay would
+    /// grant it as a plain lock with no lease end.
+    #[test]
+    fn a_step_is_asked_for_only_where_the_room_takes_steps() {
+        let hub = Hub0::default();
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.0.borrow_mut().1.push(joined(1));
+        live.pump();
+        assert!(live.lock_for(STEP_SCOPE, "layout").is_err());
+        assert!(hub.0.borrow().0.is_empty(), "{:?}", hub.0.borrow().0);
+        // Another scope is a plain lock with a kind, as before.
+        live.lock_for("part/7", "note").unwrap();
+        assert_eq!(hub.0.borrow_mut().0.drain(..).count(), 1);
+        for (caps, ok) in [(StepCaps { available: false, ..StepCaps::default() }, false), (StepCaps { available: true, ..StepCaps::default() }, true)]
+        {
+            hub.0.borrow_mut().1.push(ServerMsg::RoomCaps { doc: "d".to_owned(), step: Some(caps) });
+            live.pump();
+            assert_eq!(live.lock_for(STEP_SCOPE, "layout").is_ok(), ok);
+            assert_eq!(hub.0.borrow_mut().0.drain(..).count(), usize::from(ok));
+        }
     }
 
     // D0 divergence: a resend must never merge two edits across one the room ordered alone.
@@ -3282,6 +3886,7 @@ mod tests {
                 command: CRDT_TEXT.to_owned(),
                 params,
                 scope: None,
+                step: None,
             });
         }
     }
@@ -3310,6 +3915,7 @@ mod tests {
             command: CRDT_TEXT.to_owned(),
             params: sent[1].1.clone(),
             scope: None,
+            step: None,
         });
         hub.deliver(refusal(sent[2].0, RETRY));
         a.pump();
@@ -3351,6 +3957,7 @@ mod tests {
             command: CRDT_TEXT.to_owned(),
             params: sent[1].1.clone(),
             scope: None,
+            step: None,
         };
         let mut ordered = vec![sent[1].1.clone()];
         hub.deliver(refusal(sent[0].0, RETRY));
@@ -3394,8 +4001,416 @@ mod tests {
         }
     }
 
+    // ---- The step send path (`Live::step_edit`) ------------------------------------------------
+
+    /// A replica joined as client 1 in a room whose step terms are `max_bytes` and `multipart`,
+    /// holding the step lock under grant 4.
+    fn stepping(max_bytes: u64, multipart: bool) -> (Flaky, Live<Flaky>) {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes, multipart, ..StepCaps::default() }),
+        });
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        assert_eq!(live.fence().map(|f| f.token), Some(4));
+        (hub, live)
+    }
+
+    /// A step in two transactions: a body edit and an extras write.
+    fn two_part_step(d: &mut LiveDoc) -> std::result::Result<Vec<Vec<u8>>, LiveError> {
+        d.untracked(|d| {
+            let body = d.insert_text(1, 0, "> ", &Map::new())?;
+            let extras = d.set_extras(&[("sect", Some("{\"n\":1}"))])?;
+            Ok(vec![body, extras])
+        })
+    }
+
+    /// Every submit sent, with its fence.
+    fn sent_submits(hub: &Flaky) -> Vec<(u64, Value, Option<Fence>)> {
+        hub.0
+            .borrow()
+            .sent
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::Submit { local, params, fence, .. } => Some((*local, params.clone(), fence.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ordered_op(seq: u64, local: u64, params: Value, step: Option<u64>) -> ServerMsg {
+        ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq,
+            origin: "p1".to_owned(),
+            local: Some(local),
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step,
+        }
+    }
+
+    /// A fresh peer that applies `ops` in order.
+    fn peer_after(ops: &[Value]) -> LiveDoc {
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(2).unwrap();
+        for params in ops {
+            for u in updates_of(params) {
+                b.apply(&u).unwrap();
+            }
+        }
+        b
+    }
+
+    /// A step made of two transactions leaves as one fenced submit carrying one update.
+    #[test]
+    fn a_two_transaction_step_leaves_as_one_submit() {
+        let (hub, mut live) = stepping(1 << 20, false);
+        live.step_edit(two_part_step).unwrap();
+        let sent = sent_submits(&hub);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].2.as_ref().map(|f| (f.scope.as_str(), f.token)), Some((STEP_SCOPE, 4)));
+        assert_eq!(updates_of(&sent[0].1).len(), 1, "the step went as several updates");
+        let b = peer_after(&[sent[0].1.clone()]);
+        assert_eq!(text_of(&b), "> hello");
+        assert_eq!(b.extra("sect").as_deref(), Some("{\"n\":1}"));
+        // Ordered: the run is done, nothing is owed or sent again.
+        hub.deliver(ordered_op(1, sent[0].0, sent[0].1.clone(), Some(4)));
+        live.pump();
+        std::thread::sleep(Duration::from_millis(300));
+        live.pump();
+        assert_eq!(sent_submits(&hub).len(), 1);
+    }
+
+    /// Plain edits made under the lock before the step go first, and never in the step's submit.
+    #[test]
+    fn a_step_goes_alone_after_the_edits_queued_before_it() {
+        let (hub, mut live) = stepping(1 << 20, false);
+        live.edit(|d| d.insert_text(1, 5, " a", &Map::new())).unwrap();
+        live.edit(|d| d.insert_text(1, 7, " b", &Map::new())).unwrap();
+        live.step_edit(two_part_step).unwrap();
+        assert_eq!(sent_submits(&hub).len(), 1, "more than one submit in flight under the fence");
+        let mut ordered = Vec::new();
+        for seq in 1..=3 {
+            let sent = sent_submits(&hub);
+            assert_eq!(sent.len(), usize::try_from(seq).unwrap(), "{sent:?}");
+            let (local, params, _) = sent.last().cloned().unwrap();
+            ordered.push(params.clone());
+            hub.deliver(ordered_op(seq, local, params, (seq == 3).then_some(4)));
+            live.pump();
+        }
+        assert_eq!(sent_submits(&hub).len(), 3);
+        // The second submit is the plain edit alone: no step content in it.
+        let before_step = peer_after(&ordered[..2]);
+        assert_eq!(text_of(&before_step), "hello a b");
+        assert_eq!(before_step.extra("sect"), None, "the step went out with the plain edits");
+        let after = peer_after(&ordered);
+        assert_eq!(text_of(&after), "> hello a b");
+        assert_eq!(updates_of(&ordered[2]).len(), 1);
+    }
+
+    /// A free edit waiting to be sent again (refused for now before the grant) does not touch
+    /// the step: the step leaves as one submit, the edit goes again on its own, and a peer that
+    /// applies everything the room ordered ends with the author's document.
+    #[test]
+    fn a_step_is_one_submit_while_a_resend_is_pending() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps { doc: "d".to_owned(), step: Some(StepCaps { available: true, max_bytes: 1 << 20, ..StepCaps::default() }) });
+        live.pump();
+        live.edit(|d| d.insert_text(1, 5, "!", &Map::new())).unwrap();
+        let free = sent_submits(&hub);
+        hub.deliver(refusal(free[0].0, RETRY));
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        live.step_edit(two_part_step).unwrap();
+        let step: Vec<_> = sent_submits(&hub).into_iter().filter(|s| s.2.is_some()).collect();
+        assert_eq!(step.len(), 1, "{step:?}");
+        assert_eq!(updates_of(&step[0].1).len(), 1);
+        let mut ordered = vec![step[0].1.clone()];
+        hub.deliver(ordered_op(1, step[0].0, step[0].1.clone(), Some(4)));
+        live.pump();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(25));
+            live.pump();
+            if sent_submits(&hub).len() > 2 {
+                break;
+            }
+        }
+        let all = sent_submits(&hub);
+        assert_eq!(all.len(), 3, "the refused edit was not sent again on its own: {all:?}");
+        assert!(all[2].2.is_none(), "the refused free edit went under the fence");
+        ordered.push(all[2].1.clone());
+        hub.deliver(ordered_op(2, all[2].0, all[2].1.clone(), None));
+        live.pump();
+        assert_eq!(live.unconfirmed_edits(), 0);
+        assert_eq!(text_of(&peer_after(&ordered)), "> hello!");
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("> hello!"));
+    }
+
+    /// Past `max_bytes` in a room that does not stage, the step never leaves: it is refused
+    /// here as the relay would refuse it, with the grant's token, and the run is taken back.
+    #[test]
+    fn a_step_past_max_bytes_is_refused_here_where_the_room_does_not_stage() {
+        let (hub, mut live) = stepping(8, false);
+        assert!(live.step_edit(two_part_step).is_err());
+        assert!(sent_submits(&hub).is_empty(), "a step past max_bytes was sent");
+        let work = live.pump();
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+        assert_eq!(live.doc().and_then(|d| d.extra("sect")), None);
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// Past `max_bytes` where the room stages: parts of at most `max_bytes`, in order, then one
+    /// commit whose counter the relay's op echoes. The parts make the step's one update.
+    #[test]
+    fn a_step_past_max_bytes_is_staged_where_the_room_stages() {
+        let (hub, mut live) = stepping(16, true);
+        live.step_edit(two_part_step).unwrap();
+        assert!(sent_submits(&hub).is_empty(), "a staged step was also submitted");
+        let sent = hub.0.borrow().sent.clone();
+        let mut whole = Vec::new();
+        let mut commit = None;
+        let mut parts = 0;
+        for m in &sent {
+            match m {
+                ClientMsg::StagePart { grant, n, of, bytes, .. } => {
+                    assert_eq!(*grant, 4);
+                    parts += 1;
+                    assert_eq!(*n, parts);
+                    assert!(*n <= *of);
+                    let part = update_from_wire(bytes).unwrap();
+                    assert!(part.len() <= 16);
+                    whole.extend(part);
+                }
+                ClientMsg::Commit { grant, local, .. } => {
+                    assert_eq!(*grant, 4);
+                    assert_eq!(commit.replace(local.unwrap()), None, "two commits");
+                }
+                _ => {}
+            }
+        }
+        assert!(parts > 1, "{sent:?}");
+        let local = commit.expect("no commit");
+        let params = serde_json::to_value(TextPayload::new(&whole)).unwrap();
+        let b = peer_after(std::slice::from_ref(&params));
+        assert_eq!(text_of(&b), "> hello");
+        assert_eq!(b.extra("sect").as_deref(), Some("{\"n\":1}"));
+        hub.deliver(ordered_op(1, local, params, Some(4)));
+        let work = live.pump();
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::StepOrdered { token: 4, seq: 1 }))), "{work:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        live.pump();
+        assert_eq!(hub.0.borrow().sent.len(), sent.len(), "the step was sent again after its commit was ordered");
+    }
+
+    /// A step needs the step lock: refused with nothing changed otherwise.
+    #[test]
+    fn a_step_needs_the_step_lock() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        assert!(live.step_edit(two_part_step).is_err());
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+        assert!(hub.0.borrow().sent.is_empty());
+    }
+
+    /// The last staged step sent: its parts joined into the step's one update, and the counter
+    /// of its commit.
+    fn last_staged(hub: &Flaky) -> (Vec<u8>, u64) {
+        let mut whole = Vec::new();
+        let mut commit = None;
+        for m in &hub.0.borrow().sent {
+            match m {
+                ClientMsg::StagePart { n, bytes, .. } => {
+                    if *n == 1 {
+                        whole.clear();
+                    }
+                    whole.extend(update_from_wire(bytes).unwrap());
+                }
+                ClientMsg::Commit { local, .. } => commit = *local,
+                _ => {}
+            }
+        }
+        (whole, commit.expect("no commit"))
+    }
+
+    fn staging_msgs(hub: &Flaky) -> usize {
+        hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::StagePart { .. } | ClientMsg::Commit { .. })).count()
+    }
+
+    /// A join that names the room's step terms.
+    fn joined_with_steps(caps: Option<StepCaps>) -> ServerMsg {
+        let mut msg = joined(1);
+        if let ServerMsg::Joined { step, .. } = &mut msg {
+            *step = caps;
+        }
+        msg
+    }
+
+    /// Review J: a staged step goes again (here after a refusal for now) only while the room
+    /// still stages. A relay that stopped staging would drop the parts unanswered, so the run is
+    /// taken back as the local refusal takes it back: `Failed` with `step_too_large` and the
+    /// grant's token, and no part or commit goes out again.
+    #[test]
+    fn a_staged_step_is_taken_back_when_the_room_stops_staging_before_a_resend() {
+        let (hub, mut live) = stepping(16, true);
+        live.step_edit(two_part_step).unwrap();
+        let (_, commit) = last_staged(&hub);
+        let staged = staging_msgs(&hub);
+        hub.deliver(refusal(commit, RETRY));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes: 16, multipart: false, ..StepCaps::default() }),
+        });
+        let mut work = live.pump();
+        for _ in 0..40 {
+            if work.iter().any(|w| matches!(w, Work::Reset)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            work.extend(live.pump());
+        }
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
+        assert_eq!(staging_msgs(&hub), staged, "the step was staged again in a room that no longer stages");
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// Review J, on a rejoin to a relay without steps: the staged step is taken back, not sent.
+    #[test]
+    fn a_staged_step_is_taken_back_on_a_rejoin_to_a_room_that_does_not_stage() {
+        let (hub, mut live) = stepping(16, true);
+        live.step_edit(two_part_step).unwrap();
+        let staged = staging_msgs(&hub);
+        hub.up(false);
+        live.pump();
+        hub.up(true);
+        hub.deliver(joined_with_steps(None));
+        let mut work = live.pump();
+        work.extend(live.pump());
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "{work:?}");
+        assert_eq!(staging_msgs(&hub), staged);
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+    }
+
+    /// Review L: each resend of a staged step is a new commit with a new counter; the old
+    /// commit's counter stops counting as awaiting confirmation, so repeated rejoins leave one.
+    #[test]
+    fn a_staged_step_sent_again_leaves_one_commit_awaiting_confirmation() {
+        let (hub, mut live) = stepping(16, true);
+        let caps = live.step_caps().cloned();
+        live.step_edit(two_part_step).unwrap();
+        assert_eq!(live.wire.inflight(), 1);
+        for _ in 0..3 {
+            hub.up(false);
+            live.pump();
+            hub.up(true);
+            hub.deliver(joined_with_steps(caps.clone()));
+            live.pump();
+        }
+        let commits = hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Commit { .. })).count();
+        assert_eq!(commits, 4, "the step was not sent again on each rejoin");
+        assert_eq!(live.wire.inflight(), 1, "old commits still count as awaiting confirmation");
+        let (whole, commit) = last_staged(&hub);
+        let params = serde_json::to_value(TextPayload::new(&whole)).unwrap();
+        hub.deliver(ordered_op(1, commit, params, Some(4)));
+        live.pump();
+        assert_eq!(live.wire.inflight(), 0);
+    }
+
+    /// Review K: the relay orders one op per step grant, so typing under the lock after the
+    /// step never goes under the fence (it would be refused, and the run taken back with it). It
+    /// waits, typed while the step is in flight or after it is ordered, and goes free once the
+    /// lock is given back. Nothing of it is taken back.
+    #[test]
+    fn typing_after_a_step_waits_for_the_release_and_is_not_taken_back() {
+        let (hub, mut live) = stepping(1 << 20, false);
+        live.step_edit(two_part_step).unwrap();
+        live.edit(|d| d.insert_text(1, 7, " a", &Map::new())).unwrap();
+        let step = sent_submits(&hub);
+        assert_eq!(step.len(), 1, "{step:?}");
+        let mut ordered = vec![step[0].1.clone()];
+        hub.deliver(ordered_op(1, step[0].0, step[0].1.clone(), Some(4)));
+        let mut work = live.pump();
+        live.edit(|d| d.insert_text(1, 9, " b", &Map::new())).unwrap();
+        work.extend(live.pump());
+        assert_eq!(sent_submits(&hub).len(), 1, "typing went out under the step's grant");
+        live.unlock(STEP_SCOPE).unwrap();
+        work.extend(live.pump());
+        let sent = hub.0.borrow().sent.clone();
+        let unlock = sent.iter().position(|m| matches!(m, ClientMsg::Unlock { token: Some(4), .. })).expect("no unlock");
+        let typed = sent.iter().position(|m| matches!(m, ClientMsg::Submit { fence: None, .. })).expect("the typing was not sent");
+        assert!(unlock < typed, "the typing went out before the lock was given back");
+        let free = sent_submits(&hub);
+        assert!(free[1..].iter().all(|s| s.2.is_none()), "{free:?}");
+        let mut seq = 1;
+        for (local, params, _) in &free[1..] {
+            seq += 1;
+            ordered.push(params.clone());
+            hub.deliver(ordered_op(seq, *local, params.clone(), None));
+        }
+        work.extend(live.pump());
+        assert!(!work.iter().any(|w| matches!(w, Work::Reset)), "the typing was taken back: {work:?}");
+        assert_eq!(live.unconfirmed_edits(), 0);
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("> hello a b"));
+        assert_eq!(text_of(&peer_after(&ordered)), "> hello a b");
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
     fn op_for(seq: u64, local: u64, params: Value) -> ServerMsg {
-        ServerMsg::Op { doc: "d".to_owned(), seq, origin: "p1".to_owned(), local: Some(local), command: CRDT_TEXT.to_owned(), params, scope: None }
+        ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq,
+            origin: "p1".to_owned(),
+            local: Some(local),
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step: None,
+        }
     }
 
     /// Pump on the real clock until more than `n` submits went out (the backoff ran out).

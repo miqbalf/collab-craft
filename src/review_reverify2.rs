@@ -14,6 +14,7 @@ mod unit {
             command: "cell.set".to_owned(),
             params: json!({"n": seq}),
             scope: None,
+            step: None,
         }
     }
 
@@ -41,6 +42,7 @@ mod unit {
             text_cap: None,
             heartbeat: false,
             history_lost: false,
+            step: None,
         });
         let mut fx = Vec::new();
         for seq in 4..=100u64 {
