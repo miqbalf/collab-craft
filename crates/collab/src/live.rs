@@ -1727,8 +1727,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// than it needs to be, never larger.
     ///
     /// A group never spans a hole in its own clocks (D0 divergence): an update joins only when
-    /// each of its clients' blocks starts where the group's blocks of that client end; a group
-    /// with no blocks yet takes no update that has some; and, with the update in, every delete of
+    /// each of its clients' blocks starts where the group's blocks of that client end, and, with
+    /// the update in, every delete of
     /// a client the group writes ends at or before that client's block end (a delete of what
     /// sits in a hole would wait on the hole just as a block past it does). The hole is an edit sent apart
     /// (ordered alone, or fenced) that a peer may hold until the group's first part lands;
@@ -1769,13 +1769,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
             }
         };
         // The group `reach` extended by `shape`, when the update follows on from the group: its
-        // blocks start where the group's end for every client the group writes; a group with no
-        // blocks takes no update that has some; and once extended, every delete of a client the
-        // group writes ends at or before that client's block end.
+        // blocks start where the group's end for every client the group writes, and once
+        // extended, every delete of a client the group writes ends at or before that client's
+        // block end. That second check also covers a delete-only head (review C1): an insert
+        // joining it makes the head's deletes of that client count. A head deleting only other
+        // clients' content still takes inserts, so an offline bundle stays one update.
         let joined = |reach: &Reach, shape: &crate::walk::Shape| {
-            if reach.blocks.is_empty() && !shape.blocks.is_empty() {
-                return None;
-            }
             let follows = shape
                 .blocks
                 .iter()
@@ -4223,7 +4222,11 @@ mod tests {
         let u2 = d.insert_text(1, 9, " two", &Map::new()).unwrap();
         let cut = d.delete_text(1, 9, 4).unwrap();
         let live = Live::new(Hub0::default(), "d");
-        assert_eq!(live.chunked(vec![cut.clone(), u1.clone()]), vec![cut, u1.clone()], "a delete-only head took an insert");
+        assert_eq!(
+            live.chunked(vec![cut.clone(), u1.clone()]),
+            vec![cut, u1.clone()],
+            "a delete-only head took an insert before the clocks it deletes"
+        );
         let mut e = LiveDoc::seeded(&[block()]).unwrap();
         e.set_client(1).unwrap();
         let v1 = e.insert_text(1, 5, " one", &Map::new()).unwrap();
