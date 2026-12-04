@@ -2873,12 +2873,14 @@ async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): 
     // wrong peer id matches neither the bus's compare-and-delete nor Room::unlock's own holder
     // check, so both stay false and nothing broadcasts, which is what keeps a late unlock for a
     // scope somebody else has since claimed a no-op.
+    // A step's release names the grant it ended, as `done` and `timeout` do, so a late one is
+    // told from the release of a newer grant.
     if bus_released || mirror_released {
-        emit_live(
-            socket.within(room_name.clone()),
-            "lock_released",
-            &serde_json::json!({ "doc": room_name, "scope": msg.scope, "reason": "unlocked" }),
-        );
+        let mut release = serde_json::json!({ "doc": room_name, "scope": msg.scope, "reason": "unlocked" });
+        if let Some(grant) = ended.as_ref() {
+            release["token"] = grant.token.into();
+        }
+        emit_live(socket.within(room_name.clone()), "lock_released", &release);
     }
 }
 

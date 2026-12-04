@@ -350,7 +350,9 @@ async fn a_slow_step_gets_the_long_lease() {
         let left = h.relay.bus.lock().await.lease_left_ms(&room, STEP).await.expect("held");
         assert!(left > lease - 2_000 && left <= lease, "{ask}: the bus lease has {left} ms left");
         a.send("unlock", json!({ "scope": STEP, "token": token_of(&granted) })).await;
-        assert_eq!(b.next("lock_released").await["reason"], "unlocked");
+        let released = b.next("lock_released").await;
+        assert_eq!(released["reason"], "unlocked");
+        assert_eq!(released["token"], granted["token"], "an unlocked step's release names its grant");
     }
 }
 
@@ -445,7 +447,9 @@ async fn staged_parts_go_at_every_end_of_their_grant() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(h.relay.rooms.lock().await.get(&room).unwrap().step().unwrap().has_staged());
     a.send("unlock", json!({ "scope": STEP, "token": token })).await;
-    assert_eq!(b.next("lock_released").await["reason"], "unlocked");
+    let released = b.next("lock_released").await;
+    assert_eq!(released["reason"], "unlocked");
+    assert_eq!(released["token"], token, "the release names the grant given back");
     assert_eq!(room_step_token(&h, &room).await, None, "the grant and its parts are gone");
     a.stage(token, 2, 2, two).await;
     assert_eq!(a.next("error").await["code"], "stage_grant_ended");
