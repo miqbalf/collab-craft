@@ -115,6 +115,10 @@ pub struct Op {
     pub command: String,
     pub params: serde_json::Value,
     pub scope: Option<String>,
+    /// Set on a step's op: the fencing token of the step's grant (`ServerMsg::Op::step`). Kept
+    /// in the history, so a joiner's replay carries it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<u64>,
 }
 
 /// A peer in a document.
@@ -440,6 +444,15 @@ pub struct Room {
     /// The replica schema the first join that named one named (`"wordcraft/1"`), kept while the
     /// room lives. See [`Room::check_schema`].
     schema: Option<String>,
+    /// peer id -> its part in exclusive steps ([`crate::steps::StepMember`]), from its newest
+    /// connection's handshake. Gone with the peer.
+    step_members: HashMap<String, crate::steps::StepMember>,
+    /// The step grant this room holds, if any: who, under which token, and what it staged.
+    /// The bus is the authority on the lease; this is what only this relay knows about it.
+    step: Option<crate::steps::StepGrant>,
+    /// peer id -> when its first step request in a row was refused (another step ran), so a
+    /// grant can log how long it waited.
+    step_waits: HashMap<String, std::time::Instant>,
 }
 
 /// The ephemeral kind that records a save: `{seq, etag}`.
@@ -577,9 +590,14 @@ impl Room {
     /// client from before the field) and pins nothing; one naming the schema the room is pinned
     /// to may; one naming another is refused, so two apps' (or two versions') updates never mix
     /// in one room. Pinning is [`Room::pin_schema`], once the join went through.
+    ///
+    /// The strict rule (step design 2.5): a room pinned to a strict family (`wordcraft/2` and
+    /// later, [`crate::steps::is_strict_schema`]) refuses a join that names none, since such a
+    /// client would neither pause for a step nor keep what one wrote.
     pub fn check_schema(&self, schema: Option<&str>) -> Result<(), Refusal> {
         match (schema, &self.schema) {
             (Some(asked), Some(pinned)) if asked != pinned => Err(Refusal::Schema { pinned: pinned.clone() }),
+            (None, Some(pinned)) if crate::steps::is_strict_schema(pinned) => Err(Refusal::Schema { pinned: pinned.clone() }),
             _ => Ok(()),
         }
     }
@@ -726,6 +744,8 @@ impl Room {
     /// Remove a peer and everything it held. Returns the scopes it held.
     fn release(&mut self, peer_id: &str) -> Vec<String> {
         self.peers.retain(|p| p.peer != peer_id);
+        self.step_members.remove(peer_id);
+        self.step_waits.remove(peer_id);
         // Their camera and selection go with them. A marker left behind would show somebody
         // looking at a part they are no longer in.
         self.ephemeral.remove(peer_id);
@@ -770,7 +790,7 @@ impl Room {
         }
 
         self.seq = self.seq.max(seq);
-        let op = Op { seq, origin: s.peer_id, local: s.local, command: s.command, params: s.params, scope };
+        let op = Op { seq, origin: s.peer_id, local: s.local, command: s.command, params: s.params, scope, step: None };
 
         self.retain_text(&op);
 
@@ -939,6 +959,77 @@ impl Room {
             }
             _ => false,
         }
+    }
+
+    /// Record a member's part in steps, from its connection's handshake.
+    pub fn set_step_member(&mut self, peer_id: &str, member: crate::steps::StepMember) {
+        self.step_members.insert(peer_id.to_owned(), member);
+    }
+
+    /// Why this room takes no steps now, or `None` when it does (see
+    /// [`crate::steps::room_reason`]).
+    pub fn step_reason(&self, on: bool) -> Option<&'static str> {
+        let none = crate::steps::StepMember::default();
+        crate::steps::room_reason(on, self.peers.iter().map(|p| (p.may_edit, self.step_members.get(&p.peer).unwrap_or(&none))))
+    }
+
+    /// Editors in the room other than `peer` (who a step by `peer` pauses).
+    pub fn other_editors(&self, peer: &str) -> usize {
+        self.peers.iter().filter(|p| p.may_edit && p.peer != peer && !self.step_members.get(&p.peer).is_some_and(|m| m.service)).count()
+    }
+
+    /// The step grant this room holds.
+    pub fn step(&self) -> Option<&crate::steps::StepGrant> {
+        self.step.as_ref()
+    }
+
+    pub fn step_mut(&mut self) -> Option<&mut crate::steps::StepGrant> {
+        self.step.as_mut()
+    }
+
+    /// Record a new step grant (the bus granted it), and hand back the one it replaces, if any
+    /// (its lease ran out on the bus before this relay's timer, or its holder asked again).
+    pub fn begin_step(&mut self, grant: crate::steps::StepGrant) -> Option<crate::steps::StepGrant> {
+        self.step_waits.remove(&grant.holder);
+        self.locks.insert(craft_collab::proto::STEP_SCOPE.to_owned(), grant.holder.clone());
+        self.step.replace(grant)
+    }
+
+    /// End the step grant under `token` (any, when `None`) held by `peer` (anyone, when `None`):
+    /// its staged parts go with it, and the mirror forgets the holder.
+    pub fn end_step(&mut self, peer: Option<&str>, token: Option<u64>) -> Option<crate::steps::StepGrant> {
+        let ends = self.step.as_ref().is_some_and(|g| peer.is_none_or(|p| g.holder == p) && token.is_none_or(|t| g.token == t));
+        if !ends {
+            return None;
+        }
+        let grant = self.step.take()?;
+        if self.locks.get(craft_collab::proto::STEP_SCOPE).is_some_and(|h| *h == grant.holder) {
+            self.locks.remove(craft_collab::proto::STEP_SCOPE);
+        }
+        Some(grant)
+    }
+
+    /// A step request from `peer` was refused because another step runs: remember when its
+    /// wait began (the first refusal in a row).
+    pub fn note_step_wait(&mut self, peer: &str) {
+        self.step_waits.entry(peer.to_owned()).or_insert_with(std::time::Instant::now);
+    }
+
+    /// How long `peer` has waited for a step grant, and forget it.
+    pub fn take_step_wait(&mut self, peer: &str) -> std::time::Duration {
+        self.step_waits.remove(peer).map_or(std::time::Duration::ZERO, |t| t.elapsed())
+    }
+
+    /// Mark the op ordered at `seq` as the step under `token`, in the history a joiner replays.
+    pub fn stamp_step(&mut self, seq: u64, token: u64) {
+        if let Some(op) = self.history.iter_mut().rev().find(|op| op.seq == seq) {
+            op.step = Some(token);
+        }
+    }
+
+    /// Drop parts staged by connection `conn`, whose link closed (step design 15.1).
+    pub fn drop_staging_of(&mut self, conn: &str) -> bool {
+        self.step.as_mut().is_some_and(|g| g.drop_staging_of(conn))
     }
 
     /// Ops after `have`, or `None` when the log no longer reaches that far.
@@ -1312,6 +1403,70 @@ mod tests {
         assert_eq!(r.inherited(), 900);
         assert!(r.history_lost(), "the lift must read as a lost history until a save or a snapshot");
         assert_eq!(r.since(2), None, "nothing replays across the jump");
+    }
+
+    /// The strict schema rule (step design 2.5): a room pinned to `wordcraft/2` or later refuses
+    /// a join that names no schema; a `wordcraft/1` or `gridcraft/1` room still lets it in, and
+    /// an unpinned room still takes it.
+    #[test]
+    fn a_strict_room_refuses_a_join_naming_no_schema() {
+        let mut r = Room::default();
+        assert_eq!(r.check_schema(None), Ok(()), "unpinned");
+        r.pin_schema(Some("wordcraft/2_x1"));
+        assert_eq!(r.check_schema(None), Err(Refusal::Schema { pinned: "wordcraft/2_x1".to_owned() }));
+        assert_eq!(r.check_schema(Some("wordcraft/2_x1")), Ok(()));
+        for open in ["wordcraft/1_x1", "gridcraft/1"] {
+            let mut r = Room::default();
+            r.pin_schema(Some(open));
+            assert_eq!(r.check_schema(None), Ok(()), "{open}");
+        }
+    }
+
+    /// A room's step terms follow who is in it: no saver, then an older editor, then open; a
+    /// member leaving takes its part with it.
+    #[test]
+    fn the_room_s_step_terms_follow_its_members() {
+        use crate::steps::StepMember;
+        let mut r = Room::default();
+        let saver = Peer { uid: "craft_office".to_owned(), ..peer("svc") };
+        r.join_as(peer("alice"), "a").unwrap();
+        r.set_step_member("alice", StepMember { steps: true, ..StepMember::default() });
+        assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_NO_SAVER));
+        r.join_as(saver, "s").unwrap();
+        r.set_step_member("svc", StepMember { saver: true, service: true, steps: false });
+        assert_eq!(r.step_reason(true), None);
+        assert_eq!(r.step_reason(false), Some(craft_collab::proto::REASON_OFF));
+        r.join_as(peer("old"), "o").unwrap();
+        assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_OLD_PEER), "an editor that named nothing");
+        assert_eq!(r.other_editors("alice"), 1, "the service is not counted");
+        r.leave_as("old", "o").unwrap();
+        assert_eq!(r.step_reason(true), None);
+        r.leave_as("svc", "s").unwrap();
+        assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_NO_SAVER));
+    }
+
+    /// A step grant: begun, its op stamped in the history, ended only by its own holder and
+    /// token, and its staged parts gone with it.
+    #[test]
+    fn a_step_grant_ends_with_its_parts() {
+        use crate::steps::StepGrant;
+        let mut r = Room::default();
+        r.join_as(peer("alice"), "a").unwrap();
+        let mut g = StepGrant::new("alice", "alice", 5, None, crate::steps::STEP_LEASE, std::time::Duration::ZERO);
+        g.stage("a", 1, 2, vec![1], 8, 8).unwrap();
+        assert!(r.begin_step(g).is_none());
+        assert_eq!(r.holder_of(craft_collab::proto::STEP_SCOPE), Some("alice"));
+        assert!(r.end_step(Some("bob"), None).is_none(), "not bob's");
+        assert!(r.end_step(Some("alice"), Some(4)).is_none(), "an older token");
+        assert!(r.drop_staging_of("a"));
+        assert!(!r.step().unwrap().has_staged());
+        let ended = r.end_step(Some("alice"), Some(5)).unwrap();
+        assert_eq!(ended.token, 5);
+        assert!(r.step().is_none());
+        assert_eq!(r.holder_of(craft_collab::proto::STEP_SCOPE), None);
+        r.submit(1, plain_sub("alice")).unwrap();
+        r.stamp_step(1, 5);
+        assert_eq!(r.since(0).unwrap()[0].step, Some(5), "a replay carries the step's token");
     }
 
     #[test]
