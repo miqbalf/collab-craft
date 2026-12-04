@@ -464,7 +464,7 @@ fn staged_parts_are_discarded_when_the_link_drops_and_the_old_commit_is_refused(
     until_drained(&mut a, &mut [&mut b, &mut room.saver]);
     room.relay.drop_link_after_sends(a.le.hub(), 2);
     let sent = run_step(&mut a, 1, "a step in several parts of at most sixteen bytes");
-    assert!(matches!(sent, Ok(()) | Err(SendError::Unknown(_))), "{sent:?}");
+    assert!(matches!(sent, Ok(()) | Err(SendError::Unknown { .. })), "{sent:?}");
     let (staged, discarded) = room.relay.staged_parts();
     assert_eq!((staged, discarded), (2, 2), "the parts were not discarded with the grant");
     assert_eq!(room.relay.seq(), seq);
@@ -608,7 +608,7 @@ fn an_unknown_send_is_settled_by_the_room_never_silently() {
     a.le.step_request("layout", false);
     until_drained(&mut a, &mut [&mut b, &mut room.saver]);
     room.relay.fail_sends(a.le.hub(), true);
-    assert_eq!(run_step(&mut a, 1, "lost"), Err(SendError::Unknown(StepFailure::LinkLost)));
+    assert_eq!(run_step(&mut a, 1, "lost"), Err(SendError::Unknown { why: StepFailure::LinkLost, undo_steps: 2 }));
     assert_eq!(a.le.holding().map(|h| h.phase), Some(HolderPhase::Sent));
     room.relay.drop_link(a.le.hub());
     room.relay.fail_sends(a.le.hub(), false);
@@ -1039,7 +1039,7 @@ fn a_rejoin_after_the_send_waits_a_lease_for_the_resend() {
     a.le.step_request("layout", false);
     let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
     room.relay.fail_sends(a.le.hub(), true);
-    assert_eq!(run_step(&mut a, 1, "late"), Err(SendError::Unknown(StepFailure::LinkLost)));
+    assert_eq!(run_step(&mut a, 1, "late"), Err(SendError::Unknown { why: StepFailure::LinkLost, undo_steps: 2 }));
     room.relay.drop_link(a.le.hub());
     room.relay.fail_sends(a.le.hub(), false);
     a.pump();
@@ -1052,10 +1052,83 @@ fn a_rejoin_after_the_send_waits_a_lease_for_the_resend() {
     a.pump();
     assert!(!matches!(a.le.status(), LiveStatus::Broken(_)), "broke {} ms after the rejoin", ORDER_SLACK_MS);
     pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    // The op never reached the relay and its grant ended with the link: the resend under the
+    // ended grant is refused, the run is taken back, and the holder is told once.
     let ev = a.le.take_step_events();
     let settled = answers(&mut a);
-    assert!(settled.contains(&LockAnswer::Ordered { token }) || failures(&ev).len() == 1, "{ev:?} {settled:?}");
-    assert!(!failures(&ev).contains(&StepFailure::Unsettled));
+    assert!(!settled.contains(&LockAnswer::Ordered { token }), "{settled:?}");
+    assert_eq!(failures(&ev), [StepFailure::LockLost], "{ev:?}");
+    assert_eq!(settled.iter().filter(|x| matches!(x, LockAnswer::Failed(_))).collect::<Vec<_>>(), [&LockAnswer::Failed(StepFailure::LockLost)]);
+    assert!(a.le.holding().is_none());
+    assert_eq!(a.line(1), "one", "the run was not taken back");
     assert!(b.le.paused().is_none());
+    same(&[&a, &b, &room.saver]);
+}
+
+/// n-4: after a rejoin whose catch-up never ends, the sent step is not held for ever: the slack
+/// starts a lease after the rejoin, and the step settles as before (given up for a resync).
+#[test]
+fn a_catch_up_that_never_ends_does_not_hold_a_sent_step() {
+    use crate::step::{Ctx, Feed, Out, Steps};
+    let caps = craft_collab::StepCaps { available: true, lease_ms: STEP_LEASE_MS, max_bytes: 1 << 20, reason: None, multipart: false };
+    let ctx = |now: f64, caught_up: bool| Ctx {
+        now,
+        applied: 0,
+        connected: true,
+        settled: true,
+        edit: true,
+        me: Some("me"),
+        service_uid: SERVICE_UID,
+        roster: Vec::new(),
+        caps: Some(&caps),
+        caught_up,
+    };
+    let mut s = Steps::new();
+    s.tick(vec![Feed::Joined { step_lock: None }], &ctx(0.0, true));
+    s.request("layout", false, &ctx(0.0, true));
+    let granted = craft_collab::LockEvent::Granted { scope: craft_collab::STEP_SCOPE.into(), seq: Some(0), token: Some(1), lease_ms: None };
+    s.tick(vec![Feed::Lock(granted)], &ctx(0.0, true));
+    s.tick(Vec::new(), &ctx(0.0, true));
+    assert!(std::iter::from_fn(|| s.poll_answer()).any(|a| a == LockAnswer::Drained { token: 1 }));
+    s.ran(1.0);
+    s.sent(Err(SendError::Unknown { why: StepFailure::LinkLost, undo_steps: 1 }), 1.0);
+    // The link comes back at 100 ms; its catch-up never ends.
+    s.tick(vec![Feed::Joined { step_lock: None }], &ctx(100.0, false));
+    let lease = STEP_LEASE_MS as f64;
+    s.tick(Vec::new(), &ctx(100.0 + lease - 1.0, false));
+    s.tick(Vec::new(), &ctx(100.0 + lease, false));
+    // The slack started at the bound; a whole lease plus the slack later it settles.
+    s.tick(Vec::new(), &ctx(100.0 + 2.0 * lease + ORDER_SLACK_MS - 1.0, false));
+    assert!(s.take_out().iter().all(|o| *o != Out::Break), "settled before the bound and the slack");
+    s.tick(Vec::new(), &ctx(100.0 + 2.0 * lease + ORDER_SLACK_MS, false));
+    assert!(s.take_out().contains(&Out::Break), "the step was held by the catch-up");
+    assert_eq!(failures(&s.take_events()), [StepFailure::Unsettled]);
+}
+
+/// n-3: `step_undo` undoes and redoes exactly the history's top entry, with the app's extra
+/// inverse beside it, and moves the entry between the histories.
+#[test]
+fn step_undo_takes_exactly_the_top_entry() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.set(2, "typed first");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, "made").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let undone = a.le.step_undo(&mut a.engine, false, |r| Ok(vec![r.untracked(|r| r.set_extras(&[("refs/1", None)]))?]));
+    assert_eq!(undone, Ok(StepSent::Sent { undo_steps: 2 }));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!((b.line(1), b.line(2)), ("one", "typed first"), "more or less than the step was undone");
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert_eq!(a.le.step_undo(&mut a.engine, true, |_| Ok(Vec::new())), Ok(StepSent::Sent { undo_steps: 2 }));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.line(1), "made");
     same(&[&a, &b, &room.saver]);
 }
