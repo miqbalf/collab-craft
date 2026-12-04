@@ -150,6 +150,9 @@ pub(crate) struct Placed {
     pub(crate) sub: Option<String>,
     /// An embed whose value is a JSON string.
     pub(crate) string_embed: bool,
+    /// A hash of its content bytes as encoded (0 for a garbage-collected range), to tell two
+    /// items under the same id and length apart.
+    pub(crate) digest: u64,
 }
 
 impl Reader<'_> {
@@ -294,7 +297,8 @@ impl Reader<'_> {
                 let mut peek = Reader { bytes: self.bytes, at: start, items: None, cap: 0, over: false, count_cap: usize::MAX };
                 peek.u32().is_some() && self.bytes[peek.at..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'"')
             };
-            self.list(Placed { id, len, kind, type_ref, under, sub: keyed, string_embed })?;
+            let digest = fnv(&self.bytes[start..self.at]);
+            self.list(Placed { id, len, kind, type_ref, under, sub: keyed, string_embed, digest })?;
         }
         Some(len)
     }
@@ -345,6 +349,11 @@ impl Reader<'_> {
             _ => None,
         }
     }
+}
+
+/// FNV-1a over `bytes`: cheap, and enough to tell content apart (not a defence on its own).
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// Reads `bytes` (a yrs update, v1) the way yrs 0.28 does, refusing any clock past
@@ -450,6 +459,7 @@ fn read_into(r: &mut Reader<'_>) -> Option<Shape> {
                         under: Under::Beside(None, None),
                         sub: None,
                         string_embed: false,
+                        digest: 0,
                     })?;
                     (len, false)
                 }

@@ -323,15 +323,16 @@ impl YReplica {
     /// The set is found first, without merging: from `from`, each member's missing needs (its
     /// own need, and every gap below or between the clock ranges it writes) bring in the
     /// waiting update that writes them ([`Held`]). Only a set whose every missing need is
-    /// written inside it is stuck; that set is merged, and applied as one when ready (merged
-    /// again only if the merge still needs one more waiting update). A merge joins only content held here already, so
+    /// written inside it is stuck; that set is checked for two members writing the same clock
+    /// differently, merged, and applied as one when ready (merged again only if the merge
+    /// still needs one more waiting update). A merge joins only content held here already, so
     /// it changes nothing the parts would not. Work is bounded by what is held
     /// ([`MAX_PENDING_BYTES`]).
     ///
     /// A set that waits on something not here yet stays, the member that needs it now waiting
     /// on that, so [`release`](Self::release) looks at it again when it lands. A set that can
-    /// never apply (the merge fails or panics on a reused clock, the merge needs a clock a
-    /// member writes, or the merged update is refused, or its apply fails) is
+    /// never apply (two members write a clock differently, the merge fails or panics, the merge
+    /// needs a clock a member writes, or the merged update is refused, or its apply fails) is
     /// dropped with everything held, and a resync is raised: never a silent stall.
     ///
     /// `index` is which waiting update writes a clock, shared across calls; built here when
@@ -388,8 +389,22 @@ impl YReplica {
             return Ok(());
         }
         loop {
+            if let Some((a, b)) = clash(&set, &self.waiting) {
+                log::warn!("collab: waiting updates {a} and {b} write the same clock differently; dropped, resync needed");
+                #[cfg(test)]
+                CLASHES.with(|c| c.set(c.get() + 1));
+                self.drop_held();
+                return Ok(());
+            }
             let parts: Vec<&[u8]> = set.iter().map(|i| self.waiting[*i].update.as_slice()).collect();
-            let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| yrs::merge_updates_v1(parts))).ok().and_then(Result::ok);
+            let merged = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| yrs::merge_updates_v1(parts))) {
+                Ok(merged) => merged.ok(),
+                Err(_) => {
+                    #[cfg(test)]
+                    MERGE_PANICS.with(|c| c.set(c.get() + 1));
+                    None
+                }
+            };
             let Some(merged) = merged else {
                 log::warn!("collab: {} waiting updates hold each other back and do not merge; dropped, resync needed", set.len());
                 self.drop_held();
@@ -832,6 +847,10 @@ fn integrate_checked(doc: &Doc, update: &[u8], checked: bool, seen: &mut crate::
 #[cfg(test)]
 thread_local! {
     static OLD_RECEIVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests: stuck sets dropped because two members write a clock differently, on this thread.
+    pub(crate) static CLASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: merges of a stuck set that panicked (and were caught), on this thread.
+    pub(crate) static MERGE_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Tests: while one is alive, replicas on this thread act as receivers from before
@@ -931,6 +950,84 @@ fn gaps<'a>(held: &'a [(u64, u32, u32)], sv: &'a StateVector) -> impl Iterator<I
         }
         out
     })
+}
+
+/// Two members of `set` that write the same clock differently (a buggy or hostile peer that
+/// reused its own clock), by index: yrs may panic merging them, and on wasm a panic aborts the
+/// page, so they are never handed to it. Only members whose [`Held`] ranges overlap are walked.
+///
+/// Per clock both write, the items must agree on their kind, where they go (parent, origin and
+/// right origin at that clock) and, for items with the same id and length, their content
+/// bytes. A garbage-collected or deleted item agrees with anything: a later state of the same
+/// item.
+fn clash(set: &[usize], waiting: &[Wait]) -> Option<(usize, usize)> {
+    let mut ranges: Vec<(u64, u32, u32, usize)> =
+        set.iter().flat_map(|m| waiting[*m].held.iter().map(move |(client, start, end)| (*client, *start, *end, *m))).collect();
+    ranges.sort_unstable();
+    let mut pairs = std::collections::BTreeSet::new();
+    let mut open: Vec<(u64, u32, usize)> = Vec::new();
+    for (client, start, end, m) in ranges {
+        open.retain(|(c, e, _)| *c == client && *e > start);
+        for (_, _, other) in &open {
+            if *other != m {
+                pairs.insert(((*other).min(m), (*other).max(m)));
+            }
+        }
+        open.push((client, end, m));
+    }
+    let mut walked: BTreeMap<usize, Vec<crate::walk::Placed>> = BTreeMap::new();
+    for (a, b) in pairs {
+        for m in [a, b] {
+            if let std::collections::btree_map::Entry::Vacant(slot) = walked.entry(m) {
+                let items = std::panic::catch_unwind(|| crate::walk::items(&waiting[m].update)).ok().flatten();
+                let Some((_, mut items)) = items else { return Some((a, b)) };
+                items.sort_unstable_by_key(|p| p.id);
+                slot.insert(items);
+            }
+        }
+        if !agree(&walked[&a], &walked[&b]) {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+/// Whether two updates' items (sorted by id) agree at every clock both write.
+fn agree(xs: &[crate::walk::Placed], ys: &[crate::walk::Placed]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while i < xs.len() && j < ys.len() {
+        let (p, q) = (&xs[i], &ys[j]);
+        let (p_end, q_end) = (p.id.1.saturating_add(p.len), q.id.1.saturating_add(q.len));
+        if p.id.0 == q.id.0 && p.id.1 < q_end && q.id.1 < p_end && !same_at(p, q, p.id.1.max(q.id.1)) {
+            return false;
+        }
+        if (p.id.0, p_end) <= (q.id.0, q_end) {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    true
+}
+
+/// Whether items `p` and `q` write the same thing from clock `lo` of their client on.
+fn same_at(p: &crate::walk::Placed, q: &crate::walk::Placed, lo: u32) -> bool {
+    use crate::walk::Under;
+    if p.kind <= 1 || q.kind <= 1 {
+        return true;
+    }
+    let under_at = |x: &crate::walk::Placed| {
+        if x.id.1 == lo {
+            (x.under.clone(), x.sub.clone())
+        } else {
+            let right = match &x.under {
+                Under::Beside(_, right) => *right,
+                _ => None,
+            };
+            (Under::Beside(Some((x.id.0, lo - 1)), right), None)
+        }
+    };
+    p.kind == q.kind && p.type_ref == q.type_ref && under_at(p) == under_at(q) && (p.id != q.id || p.len != q.len || p.digest == q.digest)
 }
 
 /// The clock ranges a waiting update's blocks write: client, start, end (exclusive). A crafted
