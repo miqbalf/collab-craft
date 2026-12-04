@@ -295,12 +295,19 @@ const RETRY_MOST: Duration = Duration::from_secs(5);
 /// to [`RETRY_MOST`].
 const LOCK_RETRIES: u32 = 5;
 
+/// The longest a lock request refused for now is asked again for, from its first ask, in
+/// milliseconds: craft-live's `Ordered` gives up waiting for a lock after as long
+/// (`GIVE_UP_MS`), so nothing is asked for after the app stopped waiting.
+const LOCK_RETRY_MOST_MS: f64 = 10_000.0;
+
 /// A lock request sent and not answered yet: sent again when the relay refuses it for now.
 struct AskedLock {
     /// The request as it went, sent again as it is.
     msg: ClientMsg,
     /// How many refusals for now it has had.
     tries: u32,
+    /// When it was first asked for, on [`now_ms`].
+    first_at: Option<f64>,
     /// Refused for now: send it again at this time on [`now_ms`] (`None` with no clock: the
     /// next pump).
     again: Option<Option<f64>>,
@@ -1124,7 +1131,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
 
     /// Send a lock request, kept until it is answered so that a refusal for now sends it again.
     fn ask_lock(&mut self, scope: &str, msg: ClientMsg) -> Result<()> {
-        self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, again: None });
+        self.asked_locks.insert(scope.to_owned(), AskedLock { msg: msg.clone(), tries: 0, first_at: now_ms(), again: None });
         self.hub.send(msg)
     }
 
@@ -1135,9 +1142,16 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if asked.tries >= LOCK_RETRIES || self.broken {
             return false;
         }
+        let wait = retry_ms.map_or_else(|| (RETRY_FIRST * 2u32.pow(asked.tries)).min(RETRY_MOST), Duration::from_millis);
+        let now = now_ms();
+        let at = now.map(|now| now + wait.as_secs_f64() * 1000.0);
+        if let (Some(at), Some(first)) = (at, asked.first_at)
+            && at - first > LOCK_RETRY_MOST_MS
+        {
+            return false;
+        }
         asked.tries += 1;
-        let wait = retry_ms.map_or_else(|| (RETRY_FIRST * 2u32.pow(asked.tries - 1)).min(RETRY_MOST), Duration::from_millis);
-        asked.again = Some(now_ms().map(|now| now + wait.as_secs_f64() * 1000.0));
+        asked.again = Some(at);
         true
     }
 
@@ -1199,6 +1213,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// and edits made meanwhile wait behind them. A dead fence (the grant was lost) ends here,
     /// once what the relay did not order is taken back.
     pub fn unlock(&mut self, scope: &str) -> Result<()> {
+        // A request still being asked again is given up with the lock.
+        self.asked_locks.remove(scope);
         let token = self.grants.get(scope).copied();
         match self.fence.as_mut() {
             Some(f) if f.scope == scope => {
@@ -3583,6 +3599,23 @@ mod tests {
         assert_eq!(asks(&hub), 3, "a request already answered was asked again");
         assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), .. }) if c == RETRY)), "{work:?}");
         // Refused for now too often: told, with the code, once.
+        // Given up with an unlock: never asked again.
+        live.lock("part/9").unwrap();
+        hub.deliver(later_on("part/9", Some(1)));
+        live.pump();
+        live.unlock("part/9").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        live.pump();
+        let nines = hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::Lock { scope, .. } if scope == "part/9")).count();
+        assert_eq!(nines, 1, "a request given up with the unlock was asked again");
+        // A wait past what the app waits for a lock in all: told at once, not asked again.
+        live.lock("part/10").unwrap();
+        hub.deliver(later_on("part/10", Some(20_000)));
+        let work = live.pump();
+        assert!(
+            work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { scope, code: Some(c), .. }) if scope == "part/10" && c == RETRY)),
+            "{work:?}"
+        );
         live.lock("part/8").unwrap();
         let mut failed = Vec::new();
         for _ in 0..=LOCK_RETRIES {

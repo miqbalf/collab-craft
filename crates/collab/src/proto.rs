@@ -72,8 +72,10 @@ pub fn is_schema_name(schema: &str) -> bool {
 /// [`ServerMsg::Error`] `code`: a transient relay failure (its bus did not answer). Nothing was
 /// ordered or decided, so the same thing may be sent again after a backoff. On a submit
 /// ([`ServerMsg::Error::local`] set) [`crate::Live`] keeps the edit and resends it; on a
-/// connection the relay closes it and the hub reconnects as after any drop. Never a refusal of
-/// the connection itself ([`ServerMsg::refuses_connection`]).
+/// connection the relay closes it and the hub reconnects as after any drop. On a lock request
+/// (a step's included, when its bus did not answer: step design row 20) the relay sets the
+/// request's `scope` and no `local`, and [`crate::Live`] asks again after `retry_ms` or a
+/// backoff. Never a refusal of the connection itself ([`ServerMsg::refuses_connection`]).
 pub const RETRY: &str = "retry";
 
 /// [`ServerMsg::Error`] `code` on a refused fenced submit ([`ClientMsg::Submit::fence`]): this
