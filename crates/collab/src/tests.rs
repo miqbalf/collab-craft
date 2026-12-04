@@ -378,7 +378,7 @@ fn a_remote_release_clears_the_block() {
 fn request_and_join_messages_carry_the_document() {
     let s = session();
     assert_eq!(s.join("Alice"), ClientMsg::Join { doc: DOC.to_owned(), display: "Alice".to_owned() });
-    assert_eq!(s.request_lock("B2"), ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None });
+    assert_eq!(s.request_lock("B2"), ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None, slow: false });
 }
 
 // ---- presence and notices --------------------------------------------------
@@ -449,7 +449,7 @@ fn client_messages_round_trip() {
             scope: Some("B2".to_owned()),
             fence: None,
         },
-        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None },
+        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None, slow: false },
         ClientMsg::Unlock { doc: DOC.to_owned(), scope: "B2".to_owned(), token: None },
         ClientMsg::Resync { doc: DOC.to_owned(), have: 12 },
     ];
@@ -525,7 +525,7 @@ fn every_client_message_has_an_event_name() {
             scope: Some("B2".to_owned()),
             fence: None,
         },
-        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None },
+        ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None, slow: false },
         ClientMsg::Unlock { doc: DOC.to_owned(), scope: "B2".to_owned(), token: None },
         ClientMsg::Resync { doc: DOC.to_owned(), have: 9 },
         ClientMsg::Frame { doc: DOC.to_owned(), payload: "c2lnbmVk".to_owned() },

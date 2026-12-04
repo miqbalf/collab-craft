@@ -2679,8 +2679,11 @@ mod step_fields_compat {
             doc: "d".to_owned(),
             scope: craft_collab::STEP_SCOPE.to_owned(),
             kind: Some("layout".to_owned()),
+            // A slow step says so; this relay reads the request as before.
+            slow: true,
         });
         assert_eq!(event, "lock");
+        assert_eq!(body["slow"], serde_json::json!(true));
         let msg: ScopeMsg = serde_json::from_value(body).expect("a lock request");
         assert_eq!(msg.scope, "doc/step");
     }

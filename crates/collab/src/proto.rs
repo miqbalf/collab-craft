@@ -440,6 +440,12 @@ pub enum ClientMsg {
         /// ignores it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// A step for a slow command (a table of contents, fields, an upload under the grant):
+        /// the relay grants the long lease (step design 2.5) and says so in
+        /// [`ServerMsg::LockGranted::lease_ms`]. Absent (false) otherwise; an older relay
+        /// ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        slow: bool,
     },
     /// Give a scope back. With `token` only that grant is released, so a stale unlock cannot
     /// release a newer grant (to another peer, or to this one again).

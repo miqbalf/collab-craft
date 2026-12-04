@@ -219,7 +219,7 @@ fn unset_new_fields_leave_the_wire_as_it_was() {
         ),
         (serde_json::to_value(LockState::new("B2", "bob")).unwrap(), json!({ "scope": "B2", "holder": "bob" })),
         (
-            serde_json::to_value(ClientMsg::Lock { doc: d(), scope: "B2".to_owned(), kind: None }).unwrap(),
+            serde_json::to_value(ClientMsg::Lock { doc: d(), scope: "B2".to_owned(), kind: None, slow: false }).unwrap(),
             json!({ "t": "lock", "doc": DOC, "scope": "B2" }),
         ),
     ];
@@ -228,9 +228,9 @@ fn unset_new_fields_leave_the_wire_as_it_was() {
     }
     assert!(serde_json::to_value(joined(1)).unwrap().get("step").is_none());
     // The event body an older relay reads.
-    assert_eq!(emit(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None }), ("lock", json!({ "scope": "B2" })));
+    assert_eq!(emit(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "B2".to_owned(), kind: None, slow: false }), ("lock", json!({ "scope": "B2" })));
     assert_eq!(
-        emit(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("table".to_owned()) }),
+        emit(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("table".to_owned()), slow: false }),
         ("lock", json!({ "scope": "doc/step", "kind": "table" }))
     );
 }
@@ -324,11 +324,11 @@ fn a_step_kind_is_a_short_code_or_nothing() {
     let s = session();
     assert_eq!(
         s.request_lock_for(crate::STEP_SCOPE, "layout"),
-        ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("layout".to_owned()) }
+        ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("layout".to_owned()), slow: false }
     );
     assert_eq!(
         s.request_lock_for(crate::STEP_SCOPE, "Bob says hi"),
-        ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: None }
+        ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: None, slow: false }
     );
 }
 
@@ -524,7 +524,7 @@ fn live_reports_room_caps_and_a_refused_step() {
     live.lock_for(crate::STEP_SCOPE, "layout").unwrap();
     assert_eq!(
         hub.0.borrow().0.last(),
-        Some(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("layout".to_owned()) })
+        Some(&ClientMsg::Lock { doc: DOC.to_owned(), scope: "doc/step".to_owned(), kind: Some("layout".to_owned()), slow: false })
     );
     hub.0
         .borrow_mut()

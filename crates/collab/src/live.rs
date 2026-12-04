@@ -98,7 +98,10 @@ pub enum LockEvent {
     /// an edit under the lock is safe once the replica has applied up to it. `token` is the
     /// grant's fencing token when the relay fences: [`Live`] then sends every edit made while
     /// it holds the lock as an ordered edit under it, and gives it back with [`Live::unlock`].
-    Granted { scope: Scope, seq: Option<u64>, token: Option<u64> },
+    ///
+    /// `lease_ms` is the lease the relay granted, when it says (a step's: the long one for a
+    /// slow step). A holder times its step by it, never by its own guess.
+    Granted { scope: Scope, seq: Option<u64>, token: Option<u64>, lease_ms: Option<u64> },
     /// The request was refused; `holder` has the scope.
     Denied { scope: Scope, holder: PeerId },
     /// A scope this client held, or was refused, is free or no longer held. `reason` says why
@@ -498,20 +501,20 @@ fn measure(params: &serde_json::Value) -> u64 {
 
 /// Milliseconds on a clock that only moves forward.
 #[cfg(not(target_arch = "wasm32"))]
-fn now_ms() -> Option<f64> {
+pub fn now_ms() -> Option<f64> {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     Some(START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0)
 }
 
 /// Milliseconds on the page's clock.
 #[cfg(all(target_arch = "wasm32", feature = "web-hub"))]
-fn now_ms() -> Option<f64> {
+pub fn now_ms() -> Option<f64> {
     Some(js_sys::Date::now())
 }
 
 /// A wasm build without the page has no clock, so a checkpoint there never times out.
 #[cfg(all(target_arch = "wasm32", not(feature = "web-hub")))]
-fn now_ms() -> Option<f64> {
+pub fn now_ms() -> Option<f64> {
     None
 }
 
@@ -865,7 +868,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     ///
     /// An older relay does not say whether text ops follow its join, so there only the ordered
     /// catch-up counts; a reset by its text ops still drops any checkpoint in flight.
-    fn catching_up(&self) -> bool {
+    pub fn catching_up(&self) -> bool {
         self.catchup.is_some() || (self.text_catchup && self.marked)
     }
 
@@ -1219,11 +1222,22 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// [`STEP_SCOPE`] as a plain lock, with no lease end and no release on the op, and the other
     /// editors would pause on it.
     pub fn lock_for(&mut self, scope: &str, kind: &str) -> Result<()> {
-        if scope == STEP_SCOPE && !self.step_caps().is_some_and(|c| c.available) {
-            return Err(Error::Refused("this room does not take steps now".to_owned()));
+        if scope == STEP_SCOPE {
+            return self.lock_step(kind, false);
         }
         let msg = self.wire.request_lock_for(scope, kind);
         self.ask_lock(scope, msg)
+    }
+
+    /// Ask for a step ([`STEP_SCOPE`]) with `kind`, saying whether it is for a slow command:
+    /// the relay then grants the long lease, and [`LockEvent::Granted::lease_ms`] says which.
+    /// Refused here as [`lock_for`](Self::lock_for) refuses a step.
+    pub fn lock_step(&mut self, kind: &str, slow: bool) -> Result<()> {
+        if !self.step_caps().is_some_and(|c| c.available) {
+            return Err(Error::Refused("this room does not take steps now".to_owned()));
+        }
+        let msg = self.wire.request_step_lock(STEP_SCOPE, kind, slow);
+        self.ask_lock(STEP_SCOPE, msg)
     }
 
     /// Whether the room can take steps, as the relay said last ([`Work::RoomCaps`]): `None`
@@ -2132,9 +2146,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
     ///
     /// Announces the grant ([`LockEvent::Granted`]) when its fence starts: at once, or for a
     /// parked one once the old fence has settled.
-    fn fenced_grant(&mut self, scope: &str, seq: Option<u64>, token: u64, lease_ms: Option<u64>, work: &mut Vec<Work<R::Change>>) {
+    fn fenced_grant(&mut self, scope: &str, seq: Option<u64>, token: u64, granted_lease: Option<u64>, work: &mut Vec<Work<R::Change>>) {
         self.grants.insert(scope.to_owned(), token);
-        let lease_ms = lease_ms.unwrap_or(DEFAULT_LEASE_MS);
+        let lease_ms = granted_lease.unwrap_or(DEFAULT_LEASE_MS);
         let announce = match self.fence.as_mut() {
             Some(f) if f.scope == scope && f.token == token => {
                 // The same grant again (a refresh of the same holder): the lease is fresh.
@@ -2158,7 +2172,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             }
         };
         if announce {
-            work.push(Work::Lock(LockEvent::Granted { scope: scope.to_owned(), seq, token: Some(token) }));
+            work.push(Work::Lock(LockEvent::Granted { scope: scope.to_owned(), seq, token: Some(token), lease_ms: granted_lease }));
         }
         self.settle_fence(work);
     }
@@ -2260,7 +2274,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 if let Some(started) = self.fence.as_mut() {
                     started.refreshed_at = next.refreshed_at;
                 }
-                work.push(Work::Lock(LockEvent::Granted { scope: f.scope.clone(), seq: next.seq, token: Some(next.token) }));
+                work.push(Work::Lock(LockEvent::Granted {
+                    scope: f.scope.clone(),
+                    seq: next.seq,
+                    token: Some(next.token),
+                    lease_ms: Some(next.lease_ms),
+                }));
                 if f.unlocked {
                     return;
                 }
@@ -2450,7 +2469,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     }
                     if let Some(next) = f.next {
                         // Held: the app hears of it, so it can give it back.
-                        work.push(Work::Lock(LockEvent::Granted { scope: f.scope, seq: next.seq, token: Some(next.token) }));
+                        work.push(Work::Lock(LockEvent::Granted {
+                            scope: f.scope,
+                            seq: next.seq,
+                            token: Some(next.token),
+                            lease_ms: Some(next.lease_ms),
+                        }));
                     }
                 }
                 if document.is_null() {
@@ -2468,7 +2492,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 self.asked_locks.remove(&scope);
                 match token {
                     Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
-                    None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token })),
+                    None => work.push(Work::Lock(LockEvent::Granted { scope, seq, token, lease_ms })),
                 }
             }
             Effect::LockLost { scope, token } => self.lose_fence(&scope, token, work),
@@ -2691,7 +2715,7 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                LockEvent::Granted { scope: b2(), seq: Some(7), token: None },
+                LockEvent::Granted { scope: b2(), seq: Some(7), token: None, lease_ms: None },
                 LockEvent::Denied { scope: "C3".to_owned(), holder: "bob".to_owned() },
                 LockEvent::Released { scope: b2(), reason: None, seq: None },
                 LockEvent::HeldByOther { scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
@@ -2709,7 +2733,7 @@ mod tests {
         assert_eq!(
             sent,
             vec![
-                ClientMsg::Lock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), kind: None },
+                ClientMsg::Lock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), kind: None, slow: false },
                 ClientMsg::Unlock { doc: "d".to_owned(), scope: "grid/struct".to_owned(), token: None },
             ]
         );
@@ -2786,7 +2810,10 @@ mod tests {
         let scope = || "grid/struct".to_owned();
         let grant = |token: u64| ServerMsg::LockGranted { doc: d(), scope: scope(), seq: Some(0), token: Some(token), lease_ms: Some(1000) };
         hub.0.borrow_mut().1.push(grant(1));
-        assert_eq!(lock_events::<LiveDoc>(live.pump()), vec![LockEvent::Granted { scope: scope(), seq: Some(0), token: Some(1) }]);
+        assert_eq!(
+            lock_events::<LiveDoc>(live.pump()),
+            vec![LockEvent::Granted { scope: scope(), seq: Some(0), token: Some(1), lease_ms: Some(1000) }]
+        );
         live.edit(|doc| doc.insert_text(1, 0, "x", &Map::new())).unwrap();
         let local = hub
             .0
@@ -2825,7 +2852,7 @@ mod tests {
         });
         let work = live.pump();
         assert!(work.iter().any(|w| matches!(w, Work::Reset)));
-        assert_eq!(lock_events::<LiveDoc>(work), vec![LockEvent::Granted { scope: scope(), seq: Some(0), token: Some(2) }]);
+        assert_eq!(lock_events::<LiveDoc>(work), vec![LockEvent::Granted { scope: scope(), seq: Some(0), token: Some(2), lease_ms: Some(1000) }]);
         assert_eq!(live.fence().map(|f| f.token), Some(2));
         assert_eq!(live.doc().unwrap().block(1).unwrap().text, "hello");
     }
