@@ -1082,6 +1082,7 @@ fn a_catch_up_that_never_ends_does_not_hold_a_sent_step() {
         roster: Vec::new(),
         caps: Some(&caps),
         caught_up,
+        backlog_bytes: 0,
     };
     let mut s = Steps::new();
     s.tick(vec![Feed::Joined { step_lock: None }], &ctx(0.0, true));
@@ -1286,5 +1287,60 @@ fn typing_behind_an_ordered_step_whose_echo_was_lost_goes_free() {
     assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
     assert!(!a.engine.seen.iter().any(|n| matches!(n, super::Noted::Reset | super::Noted::Unmerged(..))), "{:?}", a.engine.seen);
     assert_eq!((b.line(1), b.line(2)), ("in", "typed after the run"));
+    same(&[&a, &b, &room.saver]);
+}
+
+/// S-1: a step that only deletes, then fails, is seen as having changed the replica.
+#[test]
+fn a_step_that_only_deletes_then_fails_gives_the_replica_up() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let failed = a.le.step_with(&mut a.engine, StepUndo::Edit, |r| {
+        r.delete_text(1, 0, 1)?;
+        Err(craft_collab::LiveError::BadExtra)
+    });
+    assert_eq!(failed, Err(SendError::NotSent(StepFailure::ReplicaBroken)));
+    a.pump();
+    assert!(matches!(a.le.status(), LiveStatus::Broken(_)), "{:?}", a.le.status());
+}
+
+/// S-2: own edits still waiting for the room (refused for now) would push a small step past a
+/// room's `max_bytes`: the drain waits for them to be confirmed, then the step goes whole.
+#[test]
+fn the_drain_waits_for_the_own_backlog_before_the_step() {
+    let mut room = Room::new();
+    room.relay.set_step_terms(300, false);
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    room.relay.refuse_next_submits(1);
+    a.set(2, &"x".repeat(250));
+    a.le.step_request("layout", false);
+    for _ in 0..4 {
+        a.pump();
+        b.pump();
+    }
+    assert!(a.le.live().backlog_bytes() > 0, "the free edit was confirmed at once");
+    assert_eq!(a.le.holding().map(|h| h.phase), Some(HolderPhase::Draining), "ran on a backlog that does not fit");
+    let mut token = None;
+    for _ in 0..80 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        a.pump();
+        b.pump();
+        if let Some(LockAnswer::Drained { token: t }) = std::iter::from_fn(|| a.le.step_poll()).find(|x| matches!(x, LockAnswer::Drained { .. })) {
+            token = Some(t);
+            break;
+        }
+    }
+    let token = token.expect("never drained");
+    assert_eq!(a.le.live().backlog_bytes(), 0);
+    run_step(&mut a, 1, "stepped").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    assert!(failures(&a.le.take_step_events()).is_empty());
     same(&[&a, &b, &room.saver]);
 }
