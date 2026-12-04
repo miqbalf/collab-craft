@@ -34,6 +34,7 @@
 //! The order of 2 and 3 does not matter, which is the point of holding. An app that seeds
 //! on first paint and a relay that replays immediately both work.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use base64::Engine;
@@ -1465,6 +1466,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// grouping is greedy and judged on the parts' summed size and blocks, not on the merged
     /// update, so it is not the fewest chunks possible: near the caps a chunk can be smaller
     /// than it needs to be, never larger.
+    ///
+    /// A group never spans a hole in its own clocks (D0 divergence): an update joins only when
+    /// each of its clients' blocks starts where the group's blocks of that client end, and each
+    /// of its deletes of such a client ends there at the latest. The hole is an edit sent apart
+    /// (ordered alone, or fenced) that a peer may hold until the group's first part lands;
+    /// merged across it, the group would wait on that edit while the edit waits on the group,
+    /// and the peer would stay behind for good with nothing to tell it so.
     fn chunked(&self, updates: impl IntoIterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
         // The params a submit of `bytes` of update would serialize to, about: base64, the
         // quotes, and the scope around it. Merged updates are no larger than the parts summed,
@@ -1477,21 +1485,47 @@ impl<H: Hub, R: Replica> Live<H, R> {
         // block: so twice the parts' summed count bounds the merged count, and a group whose
         // summed count is under half the cap surely fits. An update the walk cannot read counts
         // as past the cap, so it goes alone.
-        let blocks_of = |update: &[u8]| crate::update_blocks(update).unwrap_or(usize::MAX / 4);
+        let shape_of = |update: &[u8]| std::panic::catch_unwind(|| crate::walk::read(update)).ok().flatten();
         let blocks_fit = |summed: usize| summed.saturating_mul(2) <= crate::MAX_OP_BLOCKS;
-        // Each group, with the summed size and block count of the updates in it.
-        let mut groups: Vec<(Vec<Vec<u8>>, usize, usize)> = Vec::new();
+        // Whether an update follows on from a group whose blocks end at `ends`, per client.
+        let follows_on = |ends: &BTreeMap<u64, u32>, shape: &crate::walk::Shape| {
+            let blocks =
+                shape.blocks.iter().all(|(client, ranges)| ranges.first().is_none_or(|(start, _)| ends.get(client).is_none_or(|end| start == end)));
+            let deletes = shape.deletes.iter().all(|(client, ranges)| ends.get(client).is_none_or(|end| ranges.iter().all(|(_, e)| e <= end)));
+            blocks && deletes
+        };
+        let extend = |ends: &mut BTreeMap<u64, u32>, shape: &crate::walk::Shape| {
+            for (client, ranges) in &shape.blocks {
+                if let Some((_, last)) = ranges.last() {
+                    let end = ends.entry(*client).or_insert(*last);
+                    *end = (*end).max(*last);
+                }
+            }
+        };
+        // Each group, with the summed size and block count of the updates in it, and where its
+        // blocks end per client. An update the walk cannot read goes alone.
+        type Group = (Vec<Vec<u8>>, usize, usize, Option<BTreeMap<u64, u32>>);
+        let mut groups: Vec<Group> = Vec::new();
         for update in updates {
-            let blocks = blocks_of(&update);
-            match groups.last_mut() {
-                Some((group, summed, summed_blocks)) if fits(*summed + update.len()) && blocks_fit(summed_blocks.saturating_add(blocks)) => {
+            let shape = shape_of(&update);
+            let blocks = shape.as_ref().map_or(usize::MAX / 4, |s| s.count);
+            match (groups.last_mut(), &shape) {
+                (Some((group, summed, summed_blocks, Some(ends))), Some(shape))
+                    if fits(*summed + update.len()) && blocks_fit(summed_blocks.saturating_add(blocks)) && follows_on(ends, shape) =>
+                {
                     *summed += update.len();
                     *summed_blocks = summed_blocks.saturating_add(blocks);
+                    extend(ends, shape);
                     group.push(update);
                 }
                 _ => {
                     let size = update.len();
-                    groups.push((vec![update], size, blocks));
+                    let ends = shape.as_ref().map(|shape| {
+                        let mut ends = BTreeMap::new();
+                        extend(&mut ends, shape);
+                        ends
+                    });
+                    groups.push((vec![update], size, blocks, ends));
                 }
             }
         }
@@ -3074,5 +3108,159 @@ mod tests {
         assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the text ops did not restart the replica: {work:?}");
         assert_eq!(STATE_APPLIES.with(std::cell::Cell::get), 2, "the checkpoint kept since the join was replayed under the op cap");
         assert_eq!(live.doc().map(Note::read).as_deref(), Some("hi there"));
+    }
+
+    fn refusal(local: u64, code: &str) -> ServerMsg {
+        ServerMsg::Error { doc: "d".to_owned(), detail: "refused".to_owned(), local: Some(local), code: Some(code.to_owned()) }
+    }
+
+    // D0 divergence: a resend must never merge two edits across one the room ordered alone.
+    // A peer holds that ordered edit until the earlier one lands, and holds the merge (which
+    // has a hole where the ordered edit sits) until the ordered one lands: each waits on the
+    // other, and the peer never shows the sender's later edits, with no resync raised.
+
+    fn updates_of(params: &Value) -> Vec<Vec<u8>> {
+        let p: TextPayload = serde_json::from_value(params.clone()).unwrap();
+        p.ops.iter().map(|o| update_from_wire(o).unwrap()).collect()
+    }
+
+    fn text_of(d: &LiveDoc) -> String {
+        d.block(1).map(|b| b.text).unwrap_or_default()
+    }
+
+    /// A fresh peer applies every op the room ordered, in order, and must show `a`'s text.
+    fn assert_a_peer_catches_up(ordered: &[Value], a: &Live<Flaky>) {
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(2).unwrap();
+        for params in ordered {
+            for u in updates_of(params) {
+                b.apply(&u).unwrap();
+            }
+        }
+        let want = a.doc().map(text_of).unwrap();
+        assert_eq!(want, "hello one two three");
+        assert!(!b.needs_resync());
+        assert_eq!(text_of(&b), want, "a peer that applied every ordered op is behind, silently");
+    }
+
+    /// The room orders every submit `a` sent after the first `skip`, in order, from `seq` on.
+    fn order_the_rest(hub: &Flaky, skip: usize, mut seq: u64, ordered: &mut Vec<Value>) {
+        for (local, params) in hub.submits().into_iter().skip(skip) {
+            seq += 1;
+            ordered.push(params.clone());
+            hub.deliver(ServerMsg::Op {
+                doc: "d".to_owned(),
+                seq,
+                origin: "p1".to_owned(),
+                local: Some(local),
+                command: CRDT_TEXT.to_owned(),
+                params,
+                scope: None,
+            });
+        }
+    }
+
+    /// Three edits in flight; the second is ordered, the first and third refused for now. The
+    /// retry sends the first and third again: never as one merged update.
+    #[test]
+    fn two_retry_refusals_around_an_ordered_edit_leave_no_peer_behind() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 9, " two", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 13, " three", &Map::new())).unwrap();
+        let sent = hub.submits();
+        let mut ordered = vec![sent[1].1.clone()];
+        hub.deliver(refusal(sent[0].0, RETRY));
+        hub.deliver(ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq: 1,
+            origin: "p1".to_owned(),
+            local: Some(sent[1].0),
+            command: CRDT_TEXT.to_owned(),
+            params: sent[1].1.clone(),
+            scope: None,
+        });
+        hub.deliver(refusal(sent[2].0, RETRY));
+        a.pump();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(25));
+            a.pump();
+            if hub.submits().len() > 3 {
+                break;
+            }
+        }
+        assert!(hub.submits().len() > 3, "the refused edits were never sent again");
+        order_the_rest(&hub, 3, 1, &mut ordered);
+        a.pump();
+        assert_eq!(a.unconfirmed_edits(), 0);
+        assert_a_peer_catches_up(&ordered, &a);
+    }
+
+    /// Three edits in flight; the first is refused for now and the second ordered; the link
+    /// drops before the retry and takes the third with it. The rejoin sends the first and third
+    /// again: never as one merged update.
+    #[test]
+    fn a_retry_refusal_then_a_rejoin_leaves_no_peer_behind() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 9, " two", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 13, " three", &Map::new())).unwrap();
+        let sent = hub.submits();
+        assert_eq!(sent.len(), 3);
+        let op1 = ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq: 1,
+            origin: "p1".to_owned(),
+            local: Some(sent[1].0),
+            command: CRDT_TEXT.to_owned(),
+            params: sent[1].1.clone(),
+            scope: None,
+        };
+        let mut ordered = vec![sent[1].1.clone()];
+        hub.deliver(refusal(sent[0].0, RETRY));
+        hub.deliver(op1.clone());
+        a.pump();
+        hub.up(false);
+        a.pump();
+        hub.up(true);
+        hub.deliver(join_at(1, 1, 1, false));
+        hub.deliver(op1);
+        a.pump();
+        std::thread::sleep(Duration::from_millis(300));
+        a.pump();
+        order_the_rest(&hub, 3, 1, &mut ordered);
+        a.pump();
+        assert_eq!(a.unconfirmed_edits(), 0, "edits are still owed");
+        assert_a_peer_catches_up(&ordered, &a);
+    }
+
+    /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of
+    /// what sits in the hole, starts a new chunk; edits that follow on directly still merge.
+    #[test]
+    fn a_resend_never_merges_across_a_hole_in_its_own_clocks() {
+        let mut d = LiveDoc::seeded(&[block()]).unwrap();
+        d.set_client(1).unwrap();
+        let u1 = d.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let u2 = d.insert_text(1, 9, " two", &Map::new()).unwrap();
+        let u3 = d.insert_text(1, 13, " three", &Map::new()).unwrap();
+        let u4 = d.insert_text(1, 19, " four", &Map::new()).unwrap();
+        let cut = d.delete_text(1, 9, 4).unwrap();
+        let live = Live::new(Hub0::default(), "d");
+        assert_eq!(live.chunked(vec![u1.clone(), u2.clone(), u3.clone()]).len(), 1, "edits that follow on directly merge");
+        assert_eq!(
+            live.chunked(vec![u1.clone(), u3.clone(), u4.clone()]),
+            vec![u1.clone(), yrs::merge_updates_v1([u3.as_slice(), u4.as_slice()]).unwrap()]
+        );
+        assert_eq!(live.chunked(vec![u1.clone(), cut.clone()]), vec![u1, cut], "a delete of what sits in the hole");
     }
 }
