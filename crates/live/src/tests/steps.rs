@@ -1134,10 +1134,10 @@ fn step_undo_takes_exactly_the_top_entry() {
 }
 
 /// R2 ruling: the relay takes the first fenced submit under a step grant as the step. Typing
-/// from the grant on is held back: exactly one fenced submit goes out (the step), and the
-/// typing lands, unfenced, after the release.
+/// during the drain goes in the step's one fenced op, so a peer shows it all on `Landed` with
+/// nothing pending; typing after the run waits and lands, unfenced, after the release.
 #[test]
-fn typing_during_the_drain_and_the_run_leaves_one_fenced_submit() {
+fn typing_during_a_step_leaves_one_fenced_op_and_the_step_whole() {
     let mut room = Room::new();
     let mut a = editor(&room.relay, &room.clock, "alice");
     let mut b = editor(&room.relay, &room.clock, "bob");
@@ -1150,20 +1150,27 @@ fn typing_during_the_drain_and_the_run_leaves_one_fenced_submit() {
     a.set(2, "typed in the drain");
     a.pump();
     let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
-    // During the run, flushed before the command.
-    a.set(2, "typed in the run");
     run_step(&mut a, 1, "stepped").unwrap();
+    // Typing after the run, before the release.
+    a.set(2, "typed after the run");
+    // Bob takes the step alone (Alice has not pumped since): all of it shows on `Landed`.
+    b.pump();
+    b.pump();
+    assert_eq!((b.line(1), b.line(2)), ("stepped", "typed in the drain"), "the step was not whole");
+    assert!(b.le.take_step_events().iter().any(|e| matches!(e, StepEvent::Resumed { why: Resume::Landed, .. })));
+    assert!(!b.le.live().doc().is_some_and(craft_collab::Replica::needs_resync));
+    let ops: Vec<ServerMsg> = room.relay.ops().into_iter().skip(seq as usize).collect();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert!(matches!(&ops[0], ServerMsg::Op { step: Some(t), .. } if *t == token));
     pump_all(&mut [&mut a, &mut b, &mut room.saver]);
     let ops: Vec<ServerMsg> = room.relay.ops().into_iter().skip(seq as usize).collect();
     let steps: Vec<u64> = ops.iter().filter_map(|m| if let ServerMsg::Op { step, .. } = m { *step } else { None }).collect();
     assert_eq!(steps, [token], "{ops:?}");
-    let at_step = ops.iter().position(|m| matches!(m, ServerMsg::Op { step: Some(_), .. })).unwrap();
-    assert!(ops.len() > at_step + 1, "the typing never went out: {ops:?}");
-    assert!(ops[..at_step].is_empty(), "typing went out before the step");
+    assert_eq!(ops.len(), 2, "the later typing did not go out once, after the step: {ops:?}");
     assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
     assert!(failures(&a.le.take_step_events()).is_empty());
     assert!(a.le.take_notices().is_empty());
-    assert_eq!((b.line(1), b.line(2)), ("stepped", "typed in the run"));
+    assert_eq!(b.line(2), "typed after the run");
     same(&[&a, &b, &room.saver]);
 }
 
