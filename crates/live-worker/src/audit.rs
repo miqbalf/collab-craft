@@ -39,8 +39,8 @@
 //! * Every field is untrusted text: escape it. The app resolves `user` to a display name.
 //! * **Best effort.** The trail has no disk spool: records still waiting when the worker is killed
 //!   (not stopped by SIGTERM), or after the retries were given up, are lost. The worker flushes
-//!   what it holds before it closes a room (up to [`FLUSH_MS`]) and on SIGTERM (up to
-//!   [`SHUTDOWN_FLUSH_MS`] for all rooms). Gaps the worker knows of are reported in `dropped`
+//!   what it holds before it closes a room (up to [`FLUSH_MS`]) and on SIGTERM or SIGINT (up to
+//!   [`SHUTDOWN_FLUSH_MS`] for all rooms; the container needs a stop grace period of at least 20 s). Gaps the worker knows of are reported in `dropped`
 //!   (queue overflow, batches the app refused or had no route for); show them in the trail.
 //!
 //! Answers: any 2xx accepts the batch. The worker sends the same batch again (same bytes) after a
@@ -91,8 +91,8 @@ const FINAL_WAIT_MS: u64 = 1_000;
 const USER_MAX: usize = 128;
 /// A room's audit is flushed this long at most before the room is closed at the app.
 pub const FLUSH_MS: u64 = 10_000;
-/// All rooms' audits are flushed this long at most on SIGTERM.
-pub const SHUTDOWN_FLUSH_MS: u64 = 15_000;
+/// All rooms' audits are flushed this long at most on SIGTERM or SIGINT.
+pub const SHUTDOWN_FLUSH_MS: u64 = 8_000;
 
 /// One step, as the audit trail records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

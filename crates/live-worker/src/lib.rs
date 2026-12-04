@@ -1114,10 +1114,25 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
                 // Edits the file does not hold yet wait for blobs that are not here: closing the
                 // room at the app would end the room and lose them. Leave it open at the app
                 // (its stale job notifies again and a later worker saves it once they resolve).
-                log::error!(
+                // Error the first time for this room in this process, a warning after (the stale job
+                // brings a worker back to the room every few minutes while the store is down).
+                let first = {
+                    let mut seen = BLOB_GIVE_UPS.lock().unwrap_or_else(PoisonError::into_inner);
+                    let first = !seen.contains(&self.doc_id);
+                    if first {
+                        seen.push(self.doc_id.clone());
+                    }
+                    first
+                };
+                let msg = format!(
                     "live-worker {}: {unresolved} blob reference(s) are still unresolved and the room has unsaved edits; leaving without closing it",
                     self.doc_id
                 );
+                if first {
+                    log::error!("{msg}");
+                } else {
+                    log::warn!("{msg}");
+                }
                 self.leave(LEFT_REASON, false);
                 return Flow::Done;
             }
@@ -1819,6 +1834,8 @@ pub fn blob_waiting_rooms() -> u64 {
     BLOB_WAITING.load(Ordering::Relaxed)
 }
 
+/// Rooms that gave up on unresolved blobs in this process (for the log level).
+static BLOB_GIVE_UPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static BLOB_WAITING: AtomicU64 = AtomicU64::new(0);
 /// 0 unknown (no `serve` yet), 1 on, 2 off.
 static STEPS_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2161,14 +2178,19 @@ where
         eprintln!("live-worker: listening on {}, relay {}, nextcloud {}", cfg.listen, cfg.relay, cfg.nextcloud);
         STEPS_STATE.store(if cfg.steps.enabled { 1 } else { 2 }, Ordering::Relaxed);
         #[cfg(unix)]
-        tokio::spawn(async {
+        {
             use tokio::signal::unix::{SignalKind, signal};
-            let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else { return };
-            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
-            eprintln!("live-worker: stopping; flushing step audits");
-            flush_audits(Duration::from_millis(SHUTDOWN_FLUSH_MS)).await;
-            std::process::exit(0);
-        });
+            // A worker that cannot catch the stop signals would lose its audit on every deploy:
+            // refuse to run rather than go without.
+            let mut term = signal(SignalKind::terminate()).map_err(|e| format!("cannot handle SIGTERM: {e}"))?;
+            let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("cannot handle SIGINT: {e}"))?;
+            tokio::spawn(async move {
+                tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+                eprintln!("live-worker: stopping; flushing step audits");
+                flush_audits(Duration::from_millis(SHUTDOWN_FLUSH_MS)).await;
+                std::process::exit(0);
+            });
+        }
         eprintln!(
             "live-worker: exclusive steps {}; step audit {}",
             if cfg.steps.enabled { "on" } else { "off (no step capability is announced)" },
