@@ -1192,3 +1192,99 @@ fn typing_held_behind_a_grant_that_ends_before_the_step_goes_free() {
     assert_eq!(b.line(2), "typed in the drain");
     same(&[&a, &b, &room.saver]);
 }
+
+/// R-2: `extra` failing in `step_undo` changes nothing: the replica's undo has not run, the
+/// history keeps its entry, and the window stays live.
+#[test]
+fn a_failing_extra_in_step_undo_changes_nothing() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, "made").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let failed = a.le.step_undo(&mut a.engine, false, |_| Err(craft_collab::LiveError::BadExtra));
+    assert_eq!(failed, Err(SendError::NotSent(StepFailure::NotShared)));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(matches!(a.le.status(), LiveStatus::Live { .. }), "{:?}", a.le.status());
+    assert_eq!(a.line(1), "made", "the undo ran though the step failed");
+    same(&[&a, &b, &room.saver]);
+    // The history still holds the step: an undo takes it back.
+    let mut undo = a.le.queue().history_hook();
+    assert!(undo(false));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.line(1), "one");
+}
+
+/// R-2: a step that changed the replica and then failed never leaves those ops in a live
+/// replica: the replica is given up and its state handed over.
+#[test]
+fn a_step_that_fails_after_changing_the_replica_gives_it_up() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let failed = a.le.step_with(&mut a.engine, StepUndo::Edit, |r| {
+        r.insert_text(1, 0, "half", &serde_json::Map::new())?;
+        Err(craft_collab::LiveError::BadExtra)
+    });
+    assert_eq!(failed, Err(SendError::NotSent(StepFailure::ReplicaBroken)));
+    a.pump();
+    assert!(matches!(a.le.status(), LiveStatus::Broken(_)), "{:?}", a.le.status());
+    assert!(a.engine.seen.iter().any(|n| matches!(n, super::Noted::Unmerged(..))), "the state was not handed over");
+}
+
+/// R-4: drain typing goes in the step's op; when the link fails as the op goes out, the outcome
+/// is unknown (the room settles it), not a broken replica.
+#[test]
+fn drain_typing_and_a_link_failing_mid_send_is_unknown_not_broken() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("layout", false);
+    a.pump();
+    a.set(2, "typed in the drain");
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    room.relay.fail_sends(a.le.hub(), true);
+    let sent = run_step(&mut a, 1, "stepped");
+    assert!(matches!(sent, Err(SendError::Unknown { why: StepFailure::LinkLost, .. })), "{sent:?}");
+    assert!(!matches!(a.le.status(), LiveStatus::Broken(_)), "{:?}", a.le.status());
+    room.relay.drop_link(a.le.hub());
+    room.relay.fail_sends(a.le.hub(), false);
+    a.pump();
+    room.relay.restore_link(a.le.hub());
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(failures(&a.le.take_step_events()).len(), 1, "the room did not settle it once");
+    assert!(!matches!(a.le.status(), LiveStatus::Broken(_)), "{:?}", a.le.status());
+    same(&[&a, &b, &room.saver]);
+}
+
+/// R-3: the step was ordered but its echo was lost with the link; the typing held behind it is
+/// sent free on the rejoin, not taken back.
+#[test]
+fn typing_behind_an_ordered_step_whose_echo_was_lost_goes_free() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("layout", false);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, "in").unwrap();
+    // Typed while the link is still up, then the link drops before the echo is read.
+    a.set(2, "typed after the run");
+    room.relay.drop_link(a.le.hub());
+    a.pump();
+    room.relay.restore_link(a.le.hub());
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    assert!(!a.engine.seen.iter().any(|n| matches!(n, super::Noted::Reset | super::Noted::Unmerged(..))), "{:?}", a.engine.seen);
+    assert_eq!((b.line(1), b.line(2)), ("in", "typed after the run"));
+    same(&[&a, &b, &room.saver]);
+}
