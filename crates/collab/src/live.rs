@@ -1762,8 +1762,15 @@ impl<H: Hub, R: Replica> Live<H, R> {
 
     /// Send free `updates` (by their old counters) again, merged where they fit. Edits made under
     /// a fence are never in here: [`Live::resend_fenced`] sends those, under their own fence.
+    /// The old counters are no longer awaited ([`Session::forget`]): the new ones are. An order
+    /// of an old one that still arrives is confirmed all the same.
     fn resend(&mut self, updates: Vec<(u64, Own)>, why: &str) {
-        for (chunk, at) in self.chunked_own(updates.into_iter().map(|(_, own)| own)) {
+        let mut parts = Vec::with_capacity(updates.len());
+        for (local, own) in updates {
+            self.wire.forget(local);
+            parts.push(own);
+        }
+        for (chunk, at) in self.chunked_own(parts) {
             if self.broken {
                 return;
             }
@@ -4701,6 +4708,29 @@ mod tests {
         drop(old);
         assert!(!r.needs_resync());
         assert_eq!(text_of(&r), "hello one two", "an old receiver is behind, silently");
+    }
+
+    /// A free edit sent again on each rejoin leaves one counter awaiting confirmation: the old
+    /// ones are forgotten ([`Session::forget`]).
+    #[test]
+    fn a_free_resend_forgets_the_old_counter() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        assert_eq!(a.wire.inflight(), 1);
+        for _ in 0..3 {
+            hub.up(false);
+            a.pump();
+            hub.up(true);
+            hub.deliver(joined(1));
+            a.pump();
+        }
+        assert_eq!(hub.submits().len(), 4, "the edit was not sent again on each rejoin");
+        assert_eq!(a.wire.inflight(), 1, "old counters still count as awaiting confirmation");
     }
 
     /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of
