@@ -382,9 +382,14 @@ struct Fenced {
     /// The app gave the lock back. The unlock goes out once every edit under the fence is
     /// answered, and the fence ends then.
     unlocked: bool,
-    /// Edits made after [`Live::unlock`] while the fence drains. Sent free once it ends cleanly;
-    /// dropped with the run if it is taken back (they were made on state the room may not have).
+    /// Edits made after [`Live::unlock`] while the fence drains, or after a step under the step
+    /// lock ([`Fenced::stepped`]). Sent free once it ends cleanly; dropped with the run if it is
+    /// taken back (they were made on state the room may not have).
     held_back: Vec<Vec<u8>>,
+    /// A step was queued under this fence ([`Live::step_edit`]). The relay orders one op per
+    /// step grant and refuses any other submit under it, so plain edits made after the step
+    /// wait in [`Fenced::held_back`] instead of going under the fence.
+    stepped: bool,
     /// [`LockEvent::Lost`] went out for this fence.
     told: bool,
     /// The relay refused the run with a step code ([`LockEvent::Failed`] went out): the app
@@ -447,6 +452,7 @@ impl Fenced {
             dead: false,
             unlocked: false,
             held_back: Vec::new(),
+            stepped: false,
             told: false,
             refused: false,
             lease_ms,
@@ -922,6 +928,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// grant's token) and the run taken back ([`Work::Reset`]) at the next [`pump`](Self::pump),
     /// and this returns [`Error::Refused`].
     ///
+    /// Plain edits made under the lock after the step ([`Live::edit`], the holder typing on)
+    /// never go under the fence: the relay orders one op per step grant and would refuse them,
+    /// taking the run back with them. They are held, unsent, until the lock is given back
+    /// ([`Live::unlock`]) and the step is answered, then go free, merged where they fit. Should
+    /// the run be taken back instead (the step refused, or the grant lost), they go with it:
+    /// their clocks follow the step's, so no peer could apply them without it.
+    ///
     /// Refused before `edit` runs, with nothing changed, unless this replica holds a live step
     /// grant ([`fence`](Self::fence) on [`STEP_SCOPE`]).
     pub fn step_edit<F>(&mut self, edit: F) -> Result<()>
@@ -958,6 +971,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         };
         if let Some(f) = self.fence.as_mut() {
             f.queue.push((step, kind));
+            f.stepped = true;
         }
         self.send_fenced()
     }
@@ -1541,9 +1555,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn send_update(&mut self, update: &[u8]) -> Result<()> {
         match self.fence.as_mut() {
             None => self.send_with(update, None).map(|_| ()),
-            Some(f) if f.unlocked => {
-                // The lock is given back and edits under it are still unanswered: this one
-                // waits, unsent, for the fence to end (see `Fenced::held_back`).
+            Some(f) if f.unlocked || (f.stepped && !f.dead) => {
+                // The lock is given back and edits under it are still unanswered, or a step went
+                // under it, which is the one op its grant orders: this one waits, unsent, for the
+                // fence to end (see `Fenced::held_back`).
                 f.held_back.push(update.to_vec());
                 Ok(())
             }
@@ -2218,7 +2233,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
                 return;
             }
-            if f.owed_back || !f.queue.is_empty() || (f.unlocked && !f.held_back.is_empty()) {
+            if f.owed_back || !f.queue.is_empty() || !f.held_back.is_empty() {
                 // What is taken back is in the replica now and nowhere else. A refused edit is
                 // no longer in flight or queued, so `owed_back` counts it.
                 let owed = usize::from(f.owed_back);
@@ -4271,6 +4286,45 @@ mod tests {
         hub.deliver(ordered_op(1, commit, params, Some(4)));
         live.pump();
         assert_eq!(live.wire.inflight(), 0);
+    }
+
+    /// Review K: the relay orders one op per step grant, so typing under the lock after the
+    /// step never goes under the fence (it would be refused, and the run taken back with it). It
+    /// waits, typed while the step is in flight or after it is ordered, and goes free once the
+    /// lock is given back. Nothing of it is taken back.
+    #[test]
+    fn typing_after_a_step_waits_for_the_release_and_is_not_taken_back() {
+        let (hub, mut live) = stepping(1 << 20, false);
+        live.step_edit(two_part_step).unwrap();
+        live.edit(|d| d.insert_text(1, 7, " a", &Map::new())).unwrap();
+        let step = sent_submits(&hub);
+        assert_eq!(step.len(), 1, "{step:?}");
+        let mut ordered = vec![step[0].1.clone()];
+        hub.deliver(ordered_op(1, step[0].0, step[0].1.clone(), Some(4)));
+        let mut work = live.pump();
+        live.edit(|d| d.insert_text(1, 9, " b", &Map::new())).unwrap();
+        work.extend(live.pump());
+        assert_eq!(sent_submits(&hub).len(), 1, "typing went out under the step's grant");
+        live.unlock(STEP_SCOPE).unwrap();
+        work.extend(live.pump());
+        let sent = hub.0.borrow().sent.clone();
+        let unlock = sent.iter().position(|m| matches!(m, ClientMsg::Unlock { token: Some(4), .. })).expect("no unlock");
+        let typed = sent.iter().position(|m| matches!(m, ClientMsg::Submit { fence: None, .. })).expect("the typing was not sent");
+        assert!(unlock < typed, "the typing went out before the lock was given back");
+        let free = sent_submits(&hub);
+        assert!(free[1..].iter().all(|s| s.2.is_none()), "{free:?}");
+        let mut seq = 1;
+        for (local, params, _) in &free[1..] {
+            seq += 1;
+            ordered.push(params.clone());
+            hub.deliver(ordered_op(seq, *local, params.clone(), None));
+        }
+        work.extend(live.pump());
+        assert!(!work.iter().any(|w| matches!(w, Work::Reset)), "the typing was taken back: {work:?}");
+        assert_eq!(live.unconfirmed_edits(), 0);
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("> hello a b"));
+        assert_eq!(text_of(&peer_after(&ordered)), "> hello a b");
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
     }
 
     fn op_for(seq: u64, local: u64, params: Value) -> ServerMsg {
