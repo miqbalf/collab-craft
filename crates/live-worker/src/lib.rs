@@ -86,6 +86,11 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
+mod audit;
+pub use audit::{
+    AUDIT_ROUTE, AuditHandle, AuditTiming, FLUSH_MS, SHUTDOWN_FLUSH_MS, StepRecord, StepWatch, backoff_ms, checked_route, flush_audits, jittered,
+};
+
 /// The ephemeral kinds the worker tells the editors something with (`{text}`) and ends their
 /// session with (`{reason}`).
 pub use craft_live::{ENDED_KIND, NOTICE_KIND};
@@ -124,6 +129,14 @@ pub trait LiveDocument<H: Hub> {
     fn last_save_complete(&self) -> bool {
         true
     }
+    /// How many blob references the shared document holds whose bytes this worker has not
+    /// fetched and checked yet (a [`craft_collab::BlobRef`] in `extras` or a block attribute).
+    /// While any is unresolved the worker sends no checkpoint (step design section 13): the file
+    /// would otherwise be written with a hole where the value goes. Checked at each save attempt;
+    /// resolving is the app's, and it must go on while this is positive. Zero by default.
+    fn unresolved_blobs(&self) -> usize {
+        0
+    }
 }
 
 /// One app's document service: which files it saves, and how it opens one into a live session.
@@ -153,11 +166,75 @@ pub trait DocumentService: Send + Sync + 'static {
     /// with an older model. Required: a worker that names none could join any room. A name the
     /// relay would refuse (see `craft_collab::is_schema_name`) serves no room.
     fn schema(&self) -> &str;
-    /// The handshake capabilities this service names besides its schema: `["step"]`
-    /// (`craft_collab::CAP_STEP`) once it saves a room's steps. None by default.
+    /// The handshake capabilities this service names besides its schema. Never `step`
+    /// (`craft_collab::CAP_STEP`): the worker strips it (with a warning), because only
+    /// [`saves_steps`](DocumentService::saves_steps) announces it. None by default.
     fn caps(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Whether this service saves a room's exclusive steps: its document takes the step ops
+    /// (the `extras` root included) into the file it writes, and it resolves blob references
+    /// ([`LiveDocument::unresolved_blobs`]). Only then does the worker announce the `step`
+    /// capability ([`craft_collab::CAP_STEP`]), and only while [`StepSettings::enabled`]. A
+    /// service that answers false (the default) never announces it, so its rooms report no saver.
+    fn saves_steps(&self) -> bool {
+        false
+    }
+}
+
+/// The step settings of a worker: the `exclusive_steps` kill switch and the audit route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepSettings {
+    /// `CRAFT_EXCLUSIVE_STEPS` (`on` by default). Off: the worker announces no `step`
+    /// capability, so the relay reports steps unavailable in its rooms (`no_saver`), and no audit
+    /// is posted. Takes effect when a room is next joined (a worker restart for rooms already
+    /// served).
+    pub enabled: bool,
+    /// The app route step batches go to (see [`audit`](crate::AUDIT_ROUTE)); `None`: no audit.
+    pub audit_route: Option<String>,
+    pub audit_timing: AuditTiming,
+}
+
+impl Default for StepSettings {
+    fn default() -> Self {
+        StepSettings { enabled: true, audit_route: Some(AUDIT_ROUTE.to_owned()), audit_timing: AuditTiming::default() }
+    }
+}
+
+impl StepSettings {
+    /// From the environment's values: `exclusive` is `CRAFT_EXCLUSIVE_STEPS` (`on`/`1`/`true`/`yes`,
+    /// `off`/`0`/`false`/`no`, unset: on), `audit_route` is `CRAFT_STEP_AUDIT_ROUTE` (unset: the
+    /// default route; `off` or `0`: no audit; else a path, see [`checked_route`]). A value that is
+    /// none of these is refused, so a typo in a kill switch is not read as on.
+    pub fn from_values(exclusive: Option<&str>, audit_route: Option<&str>) -> Result<StepSettings, String> {
+        let enabled = match exclusive.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("" | "1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            Some(other) => return Err(format!("CRAFT_EXCLUSIVE_STEPS must be on or off, got `{other}`")),
+        };
+        let audit_route = match audit_route.map(str::trim) {
+            None | Some("") => Some(AUDIT_ROUTE.to_owned()),
+            Some(v) if v.eq_ignore_ascii_case("off") || v == "0" => None,
+            Some(v) => Some(checked_route(v)?),
+        };
+        Ok(StepSettings { enabled, audit_route, audit_timing: AuditTiming::default() })
+    }
+}
+
+/// The capabilities a worker names for `service` under `steps`: the service's own (never
+/// `step`), with [`craft_collab::CAP_STEP`] added exactly when the service saves steps
+/// ([`DocumentService::saves_steps`]) and they are on.
+#[must_use]
+pub fn announced_caps<S: DocumentService>(service: &S, steps: &StepSettings) -> Vec<String> {
+    let mut caps = service.caps();
+    if caps.iter().any(|c| c == craft_collab::CAP_STEP) {
+        log::warn!("live-worker: a service named the `step` capability in caps(); ignored, only saves_steps() announces it");
+        caps.retain(|c| c != craft_collab::CAP_STEP);
+    }
+    if steps.enabled && service.saves_steps() {
+        caps.push(craft_collab::CAP_STEP.to_owned());
+    }
+    caps
 }
 
 /// What a worker connection names in its handshake, besides the ticket: the service's
@@ -343,6 +420,12 @@ pub fn worker_signature(secret: &Secret, room: &str, token: &str) -> Result<Stri
     Ok(hex(&secret.sign(format!("{room}:{token}").as_bytes())?))
 }
 
+/// The signature that binds a step audit batch: `hex HMAC(secret, "steps:" room ":" token ":"
+/// hex(SHA256(body)))`, sent as `X-Craft-Body-Sig` next to the usual [`worker_signature`].
+pub fn steps_signature(secret: &Secret, room: &str, token: &str, body: &[u8]) -> Result<String, String> {
+    Ok(hex(&secret.sign(format!("steps:{room}:{token}:{}", hex(&Sha256::digest(body))).as_bytes())?))
+}
+
 /// A relay ticket for the service peer in `room`: `base64url(claims).base64url(HMAC_SHA256)`,
 /// uid [`SERVICE_UID`], read and write, [`TICKET_SECS`] from `unix_secs`.
 pub fn service_ticket(relay_secret: &Secret, room: &str, unix_secs: i64) -> Result<String, String> {
@@ -390,6 +473,8 @@ pub struct Config {
     pub worker_secret: Arc<Secret>,
     /// Rooms served at once (`CRAFT_WORKER_MAX_ROOMS`); a notify past it is answered 503.
     pub max_rooms: usize,
+    /// The step kill switch and audit route ([`StepSettings`]).
+    pub steps: StepSettings,
 }
 
 impl Config {
@@ -411,7 +496,20 @@ impl Config {
             relay_secret: Arc::new(Secret::new("CRAFT_RELAY_SECRET", relay_secret)?),
             worker_secret: Arc::new(Secret::new("CRAFT_WORKER_SECRET", worker_secret)?),
             max_rooms: DEFAULT_MAX_ROOMS,
+            // The kill switch is read here, so no app can forget it. A bad value refuses to start.
+            steps: StepSettings::from_values(
+                std::env::var("CRAFT_EXCLUSIVE_STEPS").ok().as_deref(),
+                std::env::var("CRAFT_STEP_AUDIT_ROUTE").ok().as_deref(),
+            )?,
         })
+    }
+
+    /// Set the step settings from values (a command-line flag, say) instead of the environment
+    /// variables `Config::new` read: `CRAFT_EXCLUSIVE_STEPS` and `CRAFT_STEP_AUDIT_ROUTE` (see
+    /// [`StepSettings::from_values`]).
+    pub fn with_steps(mut self, exclusive: Option<&str>, audit_route: Option<&str>) -> Result<Config, String> {
+        self.steps = StepSettings::from_values(exclusive, audit_route)?;
+        Ok(self)
     }
 
     /// The room cap from `CRAFT_WORKER_MAX_ROOMS` (unset: [`DEFAULT_MAX_ROOMS`]).
@@ -573,6 +671,33 @@ impl RoomFiles {
         Ok(v.get("name").and_then(|n| n.as_str()).unwrap_or(name).to_owned())
     }
 
+    /// Post a step audit batch to the app's `route` (`{room}` replaced), signed as the worker's
+    /// other calls plus the body ([`steps_signature`]).
+    pub(crate) async fn post_signed(&self, route: &str, body: Vec<u8>) -> Result<(), PostFail> {
+        let token = self.token.borrow().clone();
+        let sign = |r: Result<String, String>| r.map_err(PostFail::Drop);
+        let sig = sign(worker_signature(&self.nc.secret, &self.room, &token))?;
+        let body_sig = sign(steps_signature(&self.nc.secret, &self.room, &token, &body))?;
+        let url = format!("{}{APP_PATH}/{}", self.nc.base, route.replace("{room}", &self.room));
+        let resp = self
+            .nc
+            .http
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("X-Craft-Worker", sig)
+            .header("X-Craft-Body-Sig", body_sig)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| PostFail::Retry(e.without_url().to_string()))?;
+        match resp.status().as_u16() {
+            200..=299 => Ok(()),
+            404 | 405 | 501 => Err(PostFail::Unsupported),
+            s @ (408 | 429 | 500..=599) => Err(PostFail::Retry(format!("the server answered {s}"))),
+            s => Err(PostFail::Drop(format!("the server answered {s}"))),
+        }
+    }
+
     pub async fn heartbeat(&self) -> Result<(), FileError> {
         self.send(self.nc.http.post(self.url("room", "/heartbeat"))).await.map(drop)
     }
@@ -596,6 +721,17 @@ impl RoomFiles {
         }
         changed
     }
+}
+
+/// Why a step audit post did not land, by what the poster does next.
+#[derive(Debug)]
+pub(crate) enum PostFail {
+    /// Send the same batch again after a backoff.
+    Retry(String),
+    /// The app has no such route (yet).
+    Unsupported,
+    /// The app refused this batch for good.
+    Drop(String),
 }
 
 /// What the app said to a room's close.
@@ -757,6 +893,14 @@ pub struct Room<H: Hub, S: DocumentService> {
     opened_at: u64,
     seen_editor: bool,
     empty_since: Option<u64>,
+    /// Joins the relay's step grants and ops into audit records; the poster they go to, if any.
+    watch: StepWatch,
+    audit: Option<AuditHandle>,
+    /// Checkpoints held back because a blob reference was unresolved.
+    blob_waits: u64,
+    blob_wait_told: bool,
+    /// This room counts in [`blob_waiting_rooms`].
+    blob_counted: bool,
     /// The windows announced (a notify, or a close refused as reopened) that have not joined
     /// yet, by when, oldest first: the room is not closed for being empty while there is one.
     /// Each editor joining takes the oldest; each is dropped [`ALONE_MS`] after it came.
@@ -775,6 +919,12 @@ impl<H: Hub, S: DocumentService + Default> Room<H, S> {
     /// [`Room::start_with`] for a service that needs no setup.
     pub fn start(hub: H, files: RoomFiles, got: FileGot, clock: Arc<dyn Clock>) -> Result<Room<H, S>, OpenError> {
         Room::start_with(Arc::new(S::default()), hub, files, got, clock)
+    }
+}
+
+impl<H: Hub, S: DocumentService> Drop for Room<H, S> {
+    fn drop(&mut self) {
+        self.count_blob_wait(false);
     }
 }
 
@@ -837,7 +987,27 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
             empty_since: None,
             expected: Vec::new(),
             editors_before: 0,
+            watch: StepWatch::default(),
+            audit: None,
+            blob_waits: 0,
+            blob_wait_told: false,
+            blob_counted: false,
         })
+    }
+
+    /// Post this room's step audit to the app: batches of every step the relay orders from now
+    /// on, to `settings`' route, on a task of its own. Nothing happens when steps are off or
+    /// the route is none, or outside a tokio runtime.
+    pub fn with_step_audit(&mut self, settings: &StepSettings) {
+        self.audit = match (&settings.audit_route, settings.enabled) {
+            (Some(route), true) => AuditHandle::start(self.files.clone(), route.clone(), self.file_name.clone(), settings.audit_timing),
+            _ => None,
+        };
+    }
+
+    /// How many times a checkpoint was held back for an unresolved blob reference.
+    pub fn blob_waits(&self) -> u64 {
+        self.blob_waits
     }
 
     /// Heartbeat the room every `every` from now on (its own task, [`HEARTBEAT_MS`] unless
@@ -887,6 +1057,7 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         for n in self.doc.live_mut().take_notices() {
             say(&self.doc_id, format_args!("live: {n}"));
         }
+        self.note_steps();
         self.note_edits(now);
         if let LiveStatus::Broken(why) = self.doc.live().status().clone() {
             self.stop(&why);
@@ -938,6 +1109,33 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
 
         if let Some(d) = closing_for {
             let settled = self.inflight.is_none() && (self.dirty_since.is_none() || self.stopped.is_some());
+            let unresolved = self.doc.unresolved_blobs();
+            if !settled && unresolved > 0 && d >= EMPTY_GRACE_MS + CLOSE_GIVE_UP_MS {
+                // Edits the file does not hold yet wait for blobs that are not here: closing the
+                // room at the app would end the room and lose them. Leave it open at the app
+                // (its stale job notifies again and a later worker saves it once they resolve).
+                // Error the first time for this room in this process, a warning after (the stale job
+                // brings a worker back to the room every few minutes while the store is down).
+                let first = {
+                    let mut seen = BLOB_GIVE_UPS.lock().unwrap_or_else(PoisonError::into_inner);
+                    let first = !seen.contains(&self.doc_id);
+                    if first {
+                        seen.push(self.doc_id.clone());
+                    }
+                    first
+                };
+                let msg = format!(
+                    "live-worker {}: {unresolved} blob reference(s) are still unresolved and the room has unsaved edits; leaving without closing it",
+                    self.doc_id
+                );
+                if first {
+                    log::error!("{msg}");
+                } else {
+                    log::warn!("{msg}");
+                }
+                self.leave(LEFT_REASON, false);
+                return Flow::Done;
+            }
             if settled || d >= EMPTY_GRACE_MS + CLOSE_GIVE_UP_MS {
                 if !settled {
                     say(&self.doc_id, "the last save did not get through; closing anyway");
@@ -948,6 +1146,11 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
                 // Only a room the app closed is marked closed: one it still holds may get a
                 // worker again (its stale job re-notifies), and an editor rejoining it waits.
                 let idle_secs = now.saturating_sub(self.empty_since.unwrap_or(now)) / 1000;
+                // The step audit goes out while the grant still holds: after the close the app
+                // refuses every batch.
+                if let Some(audit) = &self.audit {
+                    audit.flush(Duration::from_millis(FLUSH_MS)).await;
+                }
                 let closed = match self.files.close(idle_secs).await {
                     Ok(Closed::Closed) => {
                         say(&self.doc_id, "no editors left; room closed");
@@ -988,6 +1191,34 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         }
         self.expected.push(now);
         self.empty_since = None;
+    }
+
+    fn count_blob_wait(&mut self, waiting: bool) {
+        if waiting && !self.blob_counted {
+            BLOB_WAITING.fetch_add(1, Ordering::Relaxed);
+        } else if !waiting && self.blob_counted {
+            BLOB_WAITING.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.blob_counted = waiting;
+    }
+
+    /// Take the relay's lock answers: a step's op ordered is an audit record. They are drained
+    /// every turn, so a room whose audit is off does not keep them.
+    fn note_steps(&mut self) {
+        let at = self.clock.unix_ms();
+        // A step already granted when the worker joined was never announced to it.
+        if let Some(l) = self.doc.live().live().remote_lock(craft_collab::STEP_SCOPE)
+            && let Some(token) = l.token
+        {
+            self.watch.seed(&l.holder, l.kind.as_deref(), token);
+        }
+        for event in self.doc.live_mut().take_lock_events() {
+            if let Some(rec) = self.watch.see(&event, at)
+                && let Some(audit) = &self.audit
+            {
+                audit.record(rec);
+            }
+        }
     }
 
     /// Mark the document dirty when its body is no longer the one the file holds, however it
@@ -1068,6 +1299,19 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         if !due {
             return;
         }
+        // A reference to a blob not fetched yet: the file written from this checkpoint would hold
+        // a hole. The room is not checkpointed until the app has resolved every one (section 13).
+        let unresolved = self.doc.unresolved_blobs();
+        self.count_blob_wait(unresolved > 0);
+        if unresolved > 0 {
+            self.blob_waits += 1;
+            self.retry_at = now + RETRY_MS;
+            if !std::mem::replace(&mut self.blob_wait_told, true) {
+                say(&self.doc_id, format_args!("not saving yet: {unresolved} blob reference(s) are not resolved"));
+            }
+            return;
+        }
+        self.blob_wait_told = false;
         // Outcomes of an earlier checkpoint were all taken in `answers`; none is pending.
         match self.doc.live_mut().checkpoint() {
             Ok(state) => {
@@ -1562,6 +1806,41 @@ pub fn schema_refusals() -> u64 {
 /// replica schema, a second line `schema_refused <count>`, so a skewed deploy shows on the
 /// health check. The status stays 200: the worker itself is up.
 fn health() -> String {
+    let mut out = health_core();
+    out.push_str(match STEPS_STATE.load(Ordering::Relaxed) {
+        1 => {
+            "
+steps on"
+        }
+        2 => {
+            "
+steps off"
+        }
+        _ => "",
+    });
+    let waiting = blob_waiting_rooms();
+    if waiting > 0 {
+        out.push_str(&format!(
+            "
+blob_waiting {waiting}"
+        ));
+    }
+    out
+}
+
+/// Rooms holding a save back now because a blob reference is unresolved (`blob_waiting` on
+/// `/healthz`).
+pub fn blob_waiting_rooms() -> u64 {
+    BLOB_WAITING.load(Ordering::Relaxed)
+}
+
+/// Rooms that gave up on unresolved blobs in this process (for the log level).
+static BLOB_GIVE_UPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static BLOB_WAITING: AtomicU64 = AtomicU64::new(0);
+/// 0 unknown (no `serve` yet), 1 on, 2 off.
+static STEPS_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn health_core() -> String {
     match schema_refusals() {
         0 => "ok".to_owned(),
         n => format!("ok\nschema_refused {n}"),
@@ -1706,8 +1985,26 @@ pub async fn pinned_source<S: DocumentService>(service: &S, files: &RoomFiles, g
 /// through `connect` (given a fresh service ticket, and the schema and capabilities to name),
 /// heartbeating while it is tried, and step the room. A service whose schema the relay would
 /// refuse serves nothing: the relay is never reached.
-pub async fn serve_grant<S, H, C, F>(service: Arc<S>, relay_secret: &Secret, files: RoomFiles, clock: Arc<dyn Clock>, mut connect: C)
+pub async fn serve_grant<S, H, C, F>(service: Arc<S>, relay_secret: &Secret, files: RoomFiles, clock: Arc<dyn Clock>, connect: C)
 where
+    S: DocumentService,
+    H: Hub,
+    C: FnMut(Join) -> F,
+    F: Future<Output = Result<H, String>>,
+{
+    serve_grant_with(service, relay_secret, files, clock, StepSettings::default(), connect).await;
+}
+
+/// [`serve_grant`] under `steps`: the capabilities it names are [`announced_caps`], and the
+/// room's step audit goes where `steps` says.
+pub async fn serve_grant_with<S, H, C, F>(
+    service: Arc<S>,
+    relay_secret: &Secret,
+    files: RoomFiles,
+    clock: Arc<dyn Clock>,
+    steps: StepSettings,
+    mut connect: C,
+) where
     S: DocumentService,
     H: Hub,
     C: FnMut(Join) -> F,
@@ -1718,7 +2015,7 @@ where
     if !craft_collab::is_schema_name(&schema) {
         return say(&room, "not served: the service names no valid replica schema");
     }
-    let caps = service.caps();
+    let caps = announced_caps(service.as_ref(), &steps);
     let got = match files.get().await {
         Ok(got) => got,
         Err(e) => return say(&room, format_args!("not served: the file could not be read ({e}); the grant may be over")),
@@ -1763,6 +2060,7 @@ where
         Err(OpenError::Format(name)) => return say(&room, service.refusal(&name)),
         Err(e) => return say(&room, e),
     };
+    w.with_step_audit(&steps);
     let mut told_schema = false;
     loop {
         if w.step().await == Flow::Done {
@@ -1804,7 +2102,7 @@ where
             NativeHub::connect_with_caps(&relay, &join.ticket, None, Some(&join.schema), &caps).await.map_err(|e| e.to_string())
         }
     };
-    serve_grant(service, &cfg.relay_secret, files, clock, connect).await;
+    serve_grant_with(service, &cfg.relay_secret, files, clock, cfg.steps.clone(), connect).await;
     rooms.finished(&grant);
 }
 
@@ -1878,6 +2176,26 @@ where
         };
         let listener = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
         eprintln!("live-worker: listening on {}, relay {}, nextcloud {}", cfg.listen, cfg.relay, cfg.nextcloud);
+        STEPS_STATE.store(if cfg.steps.enabled { 1 } else { 2 }, Ordering::Relaxed);
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            // A worker that cannot catch the stop signals would lose its audit on every deploy:
+            // refuse to run rather than go without.
+            let mut term = signal(SignalKind::terminate()).map_err(|e| format!("cannot handle SIGTERM: {e}"))?;
+            let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("cannot handle SIGINT: {e}"))?;
+            tokio::spawn(async move {
+                tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+                eprintln!("live-worker: stopping; flushing step audits");
+                flush_audits(Duration::from_millis(SHUTDOWN_FLUSH_MS)).await;
+                std::process::exit(0);
+            });
+        }
+        eprintln!(
+            "live-worker: exclusive steps {}; step audit {}",
+            if cfg.steps.enabled { "on" } else { "off (no step capability is announced)" },
+            if cfg.steps.enabled && cfg.steps.audit_route.is_some() { "on" } else { "off" }
+        );
         listen(listener, router(cfg.worker_secret.clone(), rooms, spawn)).await;
         Ok(())
     })
@@ -1886,6 +2204,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn healthz_says_steps_and_blob_waits() {
+        STEPS_STATE.store(2, Ordering::Relaxed);
+        assert!(health().lines().any(|l| l == "steps off"));
+        STEPS_STATE.store(1, Ordering::Relaxed);
+        assert!(health().lines().any(|l| l == "steps on"));
+        assert!(health().starts_with("ok"));
+    }
 
     #[test]
     fn conflict_names() {
