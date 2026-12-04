@@ -1468,8 +1468,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// than it needs to be, never larger.
     ///
     /// A group never spans a hole in its own clocks (D0 divergence): an update joins only when
-    /// each of its clients' blocks starts where the group's blocks of that client end, and each
-    /// of its deletes of such a client ends there at the latest. The hole is an edit sent apart
+    /// each of its clients' blocks starts where the group's blocks of that client end; a group
+    /// with no blocks yet takes no update that has some; and, with the update in, every delete of
+    /// a client the group writes ends at or before that client's block end (a delete of what
+    /// sits in a hole would wait on the hole just as a block past it does). The hole is an edit sent apart
     /// (ordered alone, or fenced) that a peer may hold until the group's first part lands;
     /// merged across it, the group would wait on that edit while the edit waits on the group,
     /// and the peer would stay behind for good with nothing to tell it so.
@@ -1487,45 +1489,76 @@ impl<H: Hub, R: Replica> Live<H, R> {
         // as past the cap, so it goes alone.
         let shape_of = |update: &[u8]| std::panic::catch_unwind(|| crate::walk::read(update)).ok().flatten();
         let blocks_fit = |summed: usize| summed.saturating_mul(2) <= crate::MAX_OP_BLOCKS;
-        // Whether an update follows on from a group whose blocks end at `ends`, per client.
-        let follows_on = |ends: &BTreeMap<u64, u32>, shape: &crate::walk::Shape| {
-            let blocks =
-                shape.blocks.iter().all(|(client, ranges)| ranges.first().is_none_or(|(start, _)| ends.get(client).is_none_or(|end| start == end)));
-            let deletes = shape.deletes.iter().all(|(client, ranges)| ends.get(client).is_none_or(|end| ranges.iter().all(|(_, e)| e <= end)));
-            blocks && deletes
-        };
-        let extend = |ends: &mut BTreeMap<u64, u32>, shape: &crate::walk::Shape| {
+        // Where a group's blocks end and its deletes end, per client.
+        #[derive(Clone, Default)]
+        struct Reach {
+            blocks: BTreeMap<u64, u32>,
+            deletes: BTreeMap<u64, u32>,
+        }
+        let extend = |reach: &mut Reach, shape: &crate::walk::Shape| {
             for (client, ranges) in &shape.blocks {
                 if let Some((_, last)) = ranges.last() {
-                    let end = ends.entry(*client).or_insert(*last);
+                    let end = reach.blocks.entry(*client).or_insert(*last);
                     *end = (*end).max(*last);
                 }
             }
+            for (client, ranges) in &shape.deletes {
+                if let Some(last) = ranges.iter().map(|(_, e)| *e).max() {
+                    let end = reach.deletes.entry(*client).or_insert(last);
+                    *end = (*end).max(last);
+                }
+            }
         };
-        // Each group, with the summed size and block count of the updates in it, and where its
-        // blocks end per client. An update the walk cannot read goes alone.
-        type Group = (Vec<Vec<u8>>, usize, usize, Option<BTreeMap<u64, u32>>);
+        // The group `reach` extended by `shape`, when the update follows on from the group: its
+        // blocks start where the group's end for every client the group writes; a group with no
+        // blocks takes no update that has some; and once extended, every delete of a client the
+        // group writes ends at or before that client's block end.
+        let joined = |reach: &Reach, shape: &crate::walk::Shape| {
+            if reach.blocks.is_empty() && !shape.blocks.is_empty() {
+                return None;
+            }
+            let follows = shape
+                .blocks
+                .iter()
+                .all(|(client, ranges)| ranges.first().is_none_or(|(start, _)| reach.blocks.get(client).is_none_or(|end| start == end)));
+            if !follows {
+                return None;
+            }
+            let mut next = reach.clone();
+            extend(&mut next, shape);
+            let inside = next.deletes.iter().all(|(client, end)| next.blocks.get(client).is_none_or(|blocks| end <= blocks));
+            inside.then_some(next)
+        };
+        // Each group, with the summed size and block count of the updates in it, and how far its
+        // blocks and deletes reach. An update the walk cannot read goes alone.
+        type Group = (Vec<Vec<u8>>, usize, usize, Option<Reach>);
         let mut groups: Vec<Group> = Vec::new();
         for update in updates {
             let shape = shape_of(&update);
             let blocks = shape.as_ref().map_or(usize::MAX / 4, |s| s.count);
-            match (groups.last_mut(), &shape) {
-                (Some((group, summed, summed_blocks, Some(ends))), Some(shape))
-                    if fits(*summed + update.len()) && blocks_fit(summed_blocks.saturating_add(blocks)) && follows_on(ends, shape) =>
+            let next = match (groups.last(), &shape) {
+                (Some((_, summed, summed_blocks, Some(reach))), Some(shape))
+                    if fits(*summed + update.len()) && blocks_fit(summed_blocks.saturating_add(blocks)) =>
                 {
+                    joined(reach, shape)
+                }
+                _ => None,
+            };
+            match (next, groups.last_mut()) {
+                (Some(next), Some((group, summed, summed_blocks, reach))) => {
                     *summed += update.len();
                     *summed_blocks = summed_blocks.saturating_add(blocks);
-                    extend(ends, shape);
+                    *reach = Some(next);
                     group.push(update);
                 }
                 _ => {
                     let size = update.len();
-                    let ends = shape.as_ref().map(|shape| {
-                        let mut ends = BTreeMap::new();
-                        extend(&mut ends, shape);
-                        ends
+                    let reach = shape.as_ref().map(|shape| {
+                        let mut reach = Reach::default();
+                        extend(&mut reach, shape);
+                        reach
                     });
-                    groups.push((vec![update], size, blocks, ends));
+                    groups.push((vec![update], size, blocks, reach));
                 }
             }
         }
@@ -3130,6 +3163,12 @@ mod tests {
 
     /// A fresh peer applies every op the room ordered, in order, and must show `a`'s text.
     fn assert_a_peer_catches_up(ordered: &[Value], a: &Live<Flaky>) {
+        assert_eq!(a.doc().map(text_of).unwrap(), "hello one two three");
+        assert_a_peer_has(ordered, a);
+    }
+
+    /// A fresh peer that applies `ordered` in order ends with `a`'s text, with nothing raised.
+    fn assert_a_peer_has(ordered: &[Value], a: &Live<Flaky>) {
         let mut b = LiveDoc::seeded(&[block()]).unwrap();
         b.set_client(2).unwrap();
         for params in ordered {
@@ -3137,15 +3176,31 @@ mod tests {
                 b.apply(&u).unwrap();
             }
         }
-        let want = a.doc().map(text_of).unwrap();
-        assert_eq!(want, "hello one two three");
         assert!(!b.needs_resync());
-        assert_eq!(text_of(&b), want, "a peer that applied every ordered op is behind, silently");
+        assert_eq!(text_of(&b), a.doc().map(text_of).unwrap(), "a peer that applied every ordered op is behind, silently");
+    }
+
+    /// The sender's own guard (review I3): an update it sends has no hole. Each client's blocks
+    /// are one range, and no delete of a client it writes ends past that client's block end. A
+    /// peer from before the receiver fix would wait for good on a hole.
+    fn assert_no_hole(params: &Value) {
+        for u in updates_of(params) {
+            let shape = crate::walk::read(&u).expect("an update the walk cannot read");
+            for (client, ranges) in &shape.blocks {
+                assert_eq!(ranges.len(), 1, "a resend with a hole in client {client}'s blocks: {ranges:?}");
+                let end = ranges[0].1;
+                for (_, e) in shape.deletes.get(client).into_iter().flatten() {
+                    assert!(*e <= end, "a resend deletes client {client}'s clocks up to {e}, past its blocks' end {end}");
+                }
+            }
+        }
     }
 
     /// The room orders every submit `a` sent after the first `skip`, in order, from `seq` on.
+    /// Each must have no hole ([`assert_no_hole`]).
     fn order_the_rest(hub: &Flaky, skip: usize, mut seq: u64, ordered: &mut Vec<Value>) {
         for (local, params) in hub.submits().into_iter().skip(skip) {
+            assert_no_hole(&params);
             seq += 1;
             ordered.push(params.clone());
             hub.deliver(ServerMsg::Op {
@@ -3266,6 +3321,147 @@ mod tests {
             assert!(!b.needs_resync());
             assert_eq!(text_of(&b), text_of(&a), "the peer is stuck behind updates it holds");
         }
+    }
+
+    fn op_for(seq: u64, local: u64, params: Value) -> ServerMsg {
+        ServerMsg::Op { doc: "d".to_owned(), seq, origin: "p1".to_owned(), local: Some(local), command: CRDT_TEXT.to_owned(), params, scope: None }
+    }
+
+    /// Pump on the real clock until more than `n` submits went out (the backoff ran out).
+    fn pump_until_sent(hub: &Flaky, a: &mut Live<Flaky>, n: usize) {
+        for _ in 0..80 {
+            std::thread::sleep(Duration::from_millis(25));
+            a.pump();
+            if hub.submits().len() > n {
+                return;
+            }
+        }
+        panic!("nothing was sent again");
+    }
+
+    /// Review C1: a delete-only edit that sorts before an earlier insert in a resend. B inserts,
+    /// H inserts after it, D deletes H's text. The relay refuses B for now and orders H; B goes
+    /// again under a new counter; then D and the resent B are both refused for now. The next
+    /// resend holds D (lower counter) then B: merged, it would be B's blocks with a delete of H's
+    /// clocks past them, and an old peer holding H would wait for good.
+    #[test]
+    fn a_delete_resent_before_an_earlier_insert_leaves_no_peer_behind() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 9, " two", &Map::new())).unwrap();
+        a.edit(|d| d.delete_text(1, 9, 4)).unwrap();
+        let sent = hub.submits();
+        assert_eq!(sent.len(), 3);
+        hub.deliver(refusal(sent[0].0, RETRY));
+        hub.deliver(op_for(1, sent[1].0, sent[1].1.clone()));
+        a.pump();
+        pump_until_sent(&hub, &mut a, 3);
+        let resent_b = hub.submits()[3].0;
+        hub.deliver(refusal(sent[2].0, RETRY));
+        hub.deliver(refusal(resent_b, RETRY));
+        a.pump();
+        pump_until_sent(&hub, &mut a, 4);
+        let mut ordered = vec![sent[1].1.clone()];
+        order_the_rest(&hub, 4, 1, &mut ordered);
+        a.pump();
+        assert_eq!(a.unconfirmed_edits(), 0);
+        assert_eq!(a.doc().map(text_of).as_deref(), Some("hello one"));
+        assert_a_peer_has(&ordered, &a);
+    }
+
+    /// Review M5: a hole, then the resend refused again. U1 and U3 are refused, U2 ordered; the
+    /// retry sends U1 and U3 apart; U3 is refused again and U4 is typed and refused too; the
+    /// next retry sends U3 and U4, which follow on, merged.
+    #[test]
+    fn a_hole_then_a_second_refusal_of_the_resend_leaves_no_peer_behind() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 9, " two", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 13, " three", &Map::new())).unwrap();
+        let sent = hub.submits();
+        hub.deliver(refusal(sent[0].0, RETRY));
+        hub.deliver(op_for(1, sent[1].0, sent[1].1.clone()));
+        hub.deliver(refusal(sent[2].0, RETRY));
+        a.pump();
+        pump_until_sent(&hub, &mut a, 4);
+        let again = hub.submits();
+        assert_eq!(again.len(), 5, "U1 and U3 did not go again apart: {again:?}");
+        let mut ordered = vec![sent[1].1.clone()];
+        for (_, params) in &again[3..] {
+            assert_no_hole(params);
+        }
+        ordered.push(again[3].1.clone());
+        hub.deliver(op_for(2, again[3].0, again[3].1.clone()));
+        hub.deliver(refusal(again[4].0, RETRY));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 19, " four", &Map::new())).unwrap();
+        let u4 = hub.submits().last().cloned().unwrap();
+        hub.deliver(refusal(u4.0, RETRY));
+        a.pump();
+        let n = hub.submits().len();
+        pump_until_sent(&hub, &mut a, n);
+        let last = hub.submits();
+        assert_eq!(last.len(), n + 1, "U3 and U4 did not go again merged: {last:?}");
+        order_the_rest(&hub, n, 2, &mut ordered);
+        a.pump();
+        assert_eq!(a.unconfirmed_edits(), 0);
+        assert_eq!(a.doc().map(text_of).as_deref(), Some("hello one two three four"));
+        assert_a_peer_has(&ordered, &a);
+    }
+
+    /// Review C1 and M1 in the grouping: a delete-only head takes no insert; an update that
+    /// deletes inside its own new blocks still joins.
+    #[test]
+    fn a_resend_group_checks_deletes_against_its_blocks_after_each_join() {
+        let mut d = LiveDoc::seeded(&[block()]).unwrap();
+        d.set_client(1).unwrap();
+        let u1 = d.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let u2 = d.insert_text(1, 9, " two", &Map::new()).unwrap();
+        let cut = d.delete_text(1, 9, 4).unwrap();
+        let live = Live::new(Hub0::default(), "d");
+        assert_eq!(live.chunked(vec![cut.clone(), u1.clone()]), vec![cut, u1.clone()], "a delete-only head took an insert");
+        let mut e = LiveDoc::seeded(&[block()]).unwrap();
+        e.set_client(1).unwrap();
+        let v1 = e.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let v2 = e.insert_text(1, 9, " two", &Map::new()).unwrap();
+        let trim = e.delete_text(1, 10, 1).unwrap();
+        let typed_and_trimmed = yrs::merge_updates_v1([v2.as_slice(), trim.as_slice()]).unwrap();
+        assert_eq!(live.chunked(vec![v1, typed_and_trimmed]).len(), 1, "a delete inside the update's own new blocks split the group");
+        let _ = u2;
+    }
+
+    /// Review M5: an undo in a resend group. Undoing the group's own edit merges; undoing an edit
+    /// the room ordered alone (a delete of the hole) does not.
+    #[test]
+    fn an_undo_in_a_resend_group_never_reaches_into_a_hole() {
+        let mut d = LiveDoc::seeded(&[block()]).unwrap();
+        d.set_client(1).unwrap();
+        let u1 = d.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let undo_u1 = d.undo().unwrap();
+        let live = Live::new(Hub0::default(), "d");
+        let merged = live.chunked(vec![u1.clone(), undo_u1.clone()]);
+        assert_eq!(merged.len(), 1);
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(2).unwrap();
+        b.apply(&merged[0]).unwrap();
+        assert_eq!(text_of(&b), "hello");
+        let mut e = LiveDoc::seeded(&[block()]).unwrap();
+        e.set_client(1).unwrap();
+        let v1 = e.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let v2 = e.insert_text(1, 9, " two", &Map::new()).unwrap();
+        let undo_v2 = e.undo().unwrap();
+        assert_eq!(live.chunked(vec![v1.clone(), undo_v2.clone()]), vec![v1, undo_v2], "an undo of the hole joined the group");
+        let _ = v2;
     }
 
     /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of
