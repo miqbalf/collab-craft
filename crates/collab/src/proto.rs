@@ -398,13 +398,18 @@ pub struct LockState {
     /// How long the lease lasts from the grant, in milliseconds. Absent from an older relay.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
     pub lease_ms: Option<u64>,
+    /// For a step's grant: what was left of its lease when the relay told this joiner, in
+    /// milliseconds. A joiner times its pause by it, not by the whole lease. Absent from an
+    /// older relay and for any other lock.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub lease_left_ms: Option<u64>,
 }
 
 impl LockState {
     /// A held lock with nothing but its scope and holder, as an older relay reports it.
     #[must_use]
     pub fn new(scope: impl Into<Scope>, holder: impl Into<PeerId>) -> LockState {
-        LockState { scope: scope.into(), holder: holder.into(), kind: None, token: None, lease_ms: None }
+        LockState { scope: scope.into(), holder: holder.into(), kind: None, token: None, lease_ms: None, lease_left_ms: None }
     }
 }
 
@@ -656,11 +661,19 @@ pub enum ServerMsg {
     ///
     /// For [`STEP_SCOPE`], steps go in order (step design 12.2): while no step runs, `holder` may
     /// name the next waiter rather than a holder, and the step goes to that waiter first. Such a
-    /// refusal may also carry `retry_ms` (optional; not read by this type yet), how long until
-    /// that waiter's claim on the step lapses: a client asks again then, since no
-    /// [`ServerMsg::LockReleased`] follows when the waiter never claims it. `holder` naming the
+    /// refusal may also carry `retry_ms`, how long until that waiter's claim on the step lapses
+    /// (or, for a step done whose lease the relay still holds, until that lease ends): a client
+    /// asks again then, since no [`ServerMsg::LockReleased`] may follow. `holder` naming the
     /// asker itself means a step of its own is still ending: ask again on its release.
-    LockDenied { doc: DocId, scope: Scope, holder: PeerId },
+    LockDenied {
+        doc: DocId,
+        scope: Scope,
+        holder: PeerId,
+        /// When to ask again, in milliseconds, if nothing is heard first. Absent from an older
+        /// relay, and while a step runs (its release follows then).
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        retry_ms: Option<u64>,
+    },
     LockReleased {
         doc: DocId,
         scope: Scope,
@@ -670,6 +683,11 @@ pub enum ServerMsg {
         /// With [`ReleaseReason::Done`]: the sequence of the step's op.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
         seq: Option<u64>,
+        /// For a step: the fencing token of the grant that ended. A late release (a `timeout`
+        /// for a step already `done`) names an older grant than the one a client waits on, and
+        /// is ignored. Absent from an older relay and for a step's holder leaving.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+        token: Option<u64>,
     },
     /// This peer no longer holds `scope` under `token`: a [`ClientMsg::Refresh`] found the
     /// lease lapsed or granted again. Sent to that peer alone.

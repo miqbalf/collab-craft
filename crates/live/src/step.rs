@@ -24,7 +24,9 @@
 //!    [`craft_collab::step_kind`]) and whether it is on the slow list.
 //! 2. Each frame, after [`crate::LiveEditing::pump`], take [`crate::LiveEditing::step_poll`]:
 //!    [`LockAnswer::Busy`] (another editor's step runs: show "Waiting for {holder}'s change…";
-//!    this machine asks again by itself when that step ends), [`LockAnswer::Granted`],
+//!    this machine asks again by itself when that step ends, or when the relay said to ask
+//!    again, its `retry_ms`; a refusal naming this window itself is its own older step still
+//!    ending, which is waited for the same way and never told as `Busy`), [`LockAnswer::Granted`],
 //!    [`LockAnswer::Drained`] (run the command now, once), [`LockAnswer::Ordered`] (the room
 //!    took it; the lock is already given back) or [`LockAnswer::Failed`].
 //! 3. On `Drained`: run the command, then send its edits as the step with
@@ -32,6 +34,13 @@
 //!    [`crate::LiveApp::local`]) or [`crate::LiveEditing::step_with`] (edits made on the
 //!    replica directly). A command that changed nothing gives the lock back with
 //!    [`crate::LiveEditing::step_release`].
+//!
+//! A step that gives up waiting for its grant ([`StepFailure::GaveUp`]) tells the relay with an
+//! unlock, so the relay drops its place in the queue. A step is never sent with less than the
+//! relay's fence margin (min([`FENCE_MARGIN_MS`], lease / 4)) plus a round trip of its lease
+//! left: the relay would refuse it, so it ends as [`StepFailure::Timeout`], unsent. A command
+//! that may run long asks for the slow lease. A `lock_released` naming a grant older than the
+//! newest this window heard of is a late word on a step already over, and is ignored.
 //!
 //! Exactly one terminal word per step: `Ordered`, or `Failed` from `step_poll`, or an `Err` from
 //! the send. A send that returned `Err` is never followed by a `Failed` answer for the same step.
@@ -81,6 +90,14 @@ pub const STEP_LEASE_MS: u64 = 10_000;
 /// The lease a relay grants a step on the slow list (the holder times its step by the grant's
 /// own lease, never by this).
 pub const STEP_SLOW_LEASE_MS: u64 = 30_000;
+/// The relay refuses a step op that reaches it with less than min(this, lease / 4) of the lease
+/// left (`fenced`): its fence margin.
+pub const FENCE_MARGIN_MS: f64 = 1_000.0;
+/// The least round trip a holder allows for its op to reach the relay, whatever it measured.
+pub const MIN_ROUND_TRIP_MS: f64 = 250.0;
+/// The most a measured round trip counts for (a grant held up behind a long catch-up is not
+/// the link's speed).
+pub const MAX_ROUND_TRIP_MS: f64 = 2_000.0;
 
 /// Why this editor's own step did not happen, as the transport sees it. An app adds its own
 /// reasons (a change it cannot carry, an undo conflict) on top.
@@ -279,7 +296,9 @@ pub struct Pause {
     pub holder: String,
     /// The step's kind code (`layout`, `table`); empty when the relay gave none.
     pub kind: String,
-    /// How long the lock lasts at most, in milliseconds.
+    /// How long the lock lasts at most from when this pause began, in milliseconds: the whole
+    /// lease for a step heard of at its grant, what was left of it for one found running at a
+    /// join (`Joined.locks[].lease_left_ms`).
     pub lease_ms: u64,
 }
 
@@ -437,6 +456,19 @@ pub(crate) struct Steps {
     timed_out: bool,
     /// The peer id the last `Denied` named.
     denied_by: Option<String>,
+    /// The last `Denied` named this window itself: a step of its own is still ending (the
+    /// relay holds an older grant of this peer's). It waits for that release, or for the
+    /// denial's `retry_ms`, and never says "waiting for" its own name.
+    own_step_ending: bool,
+    /// When to ask again after a denial that said `retry_ms` (no release may follow it).
+    retry_at: Option<f64>,
+    /// The newest step grant this window has heard of (its own, a `presence_lock`, a join's,
+    /// an op's, a release's): a release naming an older one is a late word on a step already
+    /// over, and is ignored.
+    newest_token: u64,
+    /// When the last lock request went out, and the round trip its grant took.
+    asked_at: f64,
+    round_trip: Option<f64>,
     answers: VecDeque<LockAnswer>,
     events: Vec<StepEvent>,
     out: Vec<Out>,
@@ -464,6 +496,11 @@ impl Steps {
             granted_at: 0.0,
             timed_out: false,
             denied_by: None,
+            own_step_ending: false,
+            retry_at: None,
+            newest_token: 0,
+            asked_at: 0.0,
+            round_trip: None,
             answers: VecDeque::new(),
             events: Vec::new(),
             out: Vec::new(),
@@ -505,8 +542,10 @@ impl Steps {
         self.token = None;
         self.timed_out = false;
         self.denied_by = None;
+        self.own_step_ending = false;
+        self.retry_at = None;
         match self.ordered.request((), ctx.now) {
-            Ok(actions) => self.act(actions),
+            Ok(actions) => self.act(actions, ctx.now),
             // The queue still runs an old item (it cannot: `open` guards it). Start over.
             Err(_) => {
                 self.ordered = Ordered::new(STEP_SCOPE);
@@ -527,7 +566,7 @@ impl Steps {
             token: None,
         };
         let actions = self.ordered.on_lock(&refusal, now);
-        self.act(actions);
+        self.act(actions, now);
     }
 
     /// The lock request did not go out (the link is down): a rejoin asks again.
@@ -604,7 +643,7 @@ impl Steps {
             return;
         }
         let actions = self.ordered.replica_broken();
-        self.act(actions);
+        self.act(actions, now);
         self.fail(StepFailure::ReplicaBroken, now);
         self.finish();
     }
@@ -615,6 +654,8 @@ impl Steps {
         }
         let phase = match &self.own {
             Own::Waiting => match (self.ordered.waiting_for(), self.token) {
+                // Its own older step is still ending: not "waiting for" itself.
+                (Some(_), _) if self.own_step_ending => HolderPhase::Asking,
                 (Some(holder), _) => HolderPhase::Denied { holder: ctx_display(holder) },
                 (None, Some(_)) => HolderPhase::Granted,
                 (None, None) => HolderPhase::Asking,
@@ -683,6 +724,7 @@ impl Steps {
                 Feed::Joined { step_lock } => self.on_join(step_lock, ctx),
             }
         }
+        self.ask_again(ctx.now);
         self.poll_ordered(ctx);
         self.drain(ctx);
         self.timers(ctx);
@@ -693,6 +735,10 @@ impl Steps {
         let now = ctx.now;
         match event {
             LockEvent::Granted { token: Some(token), lease_ms, .. } if self.open && self.token.is_none() => {
+                self.newest_token = self.newest_token.max(*token);
+                self.round_trip = Some((now - self.asked_at).clamp(MIN_ROUND_TRIP_MS, MAX_ROUND_TRIP_MS));
+                self.retry_at = None;
+                self.own_step_ending = false;
                 self.token = Some(*token);
                 self.lease_ms = *lease_ms;
                 self.granted_at = now;
@@ -700,14 +746,28 @@ impl Steps {
                 self.answers.push_back(LockAnswer::Granted { token: *token });
                 self.events.push(StepEvent::Granted { at_ms: now, token: *token });
             }
-            LockEvent::Denied { holder, .. } if self.open && matches!(self.own, Own::Waiting) && self.token.is_none() => {
+            LockEvent::Denied { holder, retry_ms, .. } if self.open && matches!(self.own, Own::Waiting) && self.token.is_none() => {
+                // No release may follow (the step goes to a waiter that never claims it, or a
+                // done step's lease still holds it): ask again then, if nothing comes first.
+                self.retry_at = retry_ms.map(|ms| now + ms as f64);
                 self.denied_by = Some(holder.clone());
-                let name = ctx.display(holder);
-                self.answers.push_back(LockAnswer::Busy { holder: name.clone() });
-                self.events.push(StepEvent::Denied { at_ms: now, holder: name });
+                self.own_step_ending = Some(holder.as_str()) == ctx.me;
+                if self.own_step_ending {
+                    // A step of this window's own is still ending (an older link's, or one
+                    // whose lease the relay still holds): ask again on its release.
+                    log::debug!("live: a step request waits for this window's own last step to end");
+                } else {
+                    let name = ctx.display(holder);
+                    self.answers.push_back(LockAnswer::Busy { holder: name.clone() });
+                    self.events.push(StepEvent::Denied { at_ms: now, holder: name });
+                }
             }
             LockEvent::HeldByOther { holder, token, kind, lease_ms, .. } => {
-                if self.open && self.ordered.waiting_for().is_some() && self.denied_by.as_deref() != Some(holder) {
+                if let Some(token) = token {
+                    self.newest_token = self.newest_token.max(*token);
+                }
+                if self.open && self.ordered.waiting_for().is_some() && self.denied_by.as_deref() != Some(holder) && Some(holder.as_str()) != ctx.me {
+                    self.own_step_ending = false;
                     // The step this one waits for changed hands.
                     self.denied_by = Some(holder.clone());
                     let name = ctx.display(holder);
@@ -718,6 +778,7 @@ impl Steps {
                 self.pause(holder, ctx.display(holder), token.unwrap_or(0), kind.clone().unwrap_or_default(), lease, ctx);
             }
             LockEvent::StepOrdered { token, .. } => {
+                self.newest_token = self.newest_token.max(*token);
                 if let Own::Sent { token: mine, .. } = self.own
                     && mine == *token
                 {
@@ -730,7 +791,16 @@ impl Steps {
                     self.resume(Resume::Landed, now);
                 }
             }
-            LockEvent::Released { reason, seq, .. } => {
+            LockEvent::Released { reason, seq, token, .. } => {
+                if let Some(token) = *token {
+                    if token < self.newest_token {
+                        // A late word on a step already over (a `timeout` after its `done`, the
+                        // lease of a step the relay's bus kept): nothing this window waits on.
+                        log::debug!("live: ignored the release of step {token}, older than {}", self.newest_token);
+                        return;
+                    }
+                    self.newest_token = token;
+                }
                 match (reason, seq, self.paused.as_mut()) {
                     // Done, but the op is not in this replica yet (a catch-up, a gap): the
                     // pause lasts until it is, bounded by the watchdog.
@@ -738,7 +808,7 @@ impl Steps {
                     (_, _, Some(_)) => self.resume(Resume::Released(Release::of(*reason)), now),
                     _ => {}
                 }
-                if self.token.is_some() && *reason == Some(ReleaseReason::Timeout) {
+                if self.token.is_some() && token.is_none_or(|t| Some(t) == self.token) && *reason == Some(ReleaseReason::Timeout) {
                     self.timed_out = true;
                 }
             }
@@ -746,7 +816,7 @@ impl Steps {
         }
         // Fed whatever the state: an idle queue gives back a grant nobody waits for any more.
         let actions = self.ordered.on_lock(event, now);
-        self.act(actions);
+        self.act(actions, now);
     }
 
     fn on_join(&mut self, step_lock: Option<LockState>, ctx: &Ctx<'_>) {
@@ -759,8 +829,11 @@ impl Steps {
         {
             self.resume(Resume::LinkDropped, now);
         }
+        // Tokens start over with the join (a relay restarted with a new bus counts afresh).
+        self.newest_token = step_lock.as_ref().and_then(|l| l.token).unwrap_or(0);
         if let Some(lock) = step_lock {
-            let lease = lock.lease_ms.unwrap_or_else(|| ctx.lease());
+            // A step already running: its watchdog counts what is left of its lease, not all of it.
+            let lease = lock.lease_left_ms.or(lock.lease_ms).unwrap_or_else(|| ctx.lease());
             self.pause(&lock.holder, ctx.display(&lock.holder), lock.token.unwrap_or(0), lock.kind.unwrap_or_default(), lease, ctx);
         }
         // Holder.
@@ -768,7 +841,7 @@ impl Steps {
             return;
         }
         let actions = self.ordered.rejoined(now);
-        self.act(actions);
+        self.act(actions, now);
         match self.own {
             Own::Draining { .. } | Own::Running { .. } => {
                 // The grant went with the old link before anything was sent.
@@ -803,7 +876,10 @@ impl Steps {
                 }
             },
             Polled::GaveUp { .. } => {
+                // Tell the relay this window no longer waits, so it holds nobody up behind it.
+                self.out.push(Out::Unlock);
                 self.open = false;
+                self.retry_at = None;
                 self.fail(StepFailure::GaveUp, now);
             }
             Polled::Refused { code, .. } => {
@@ -877,7 +953,11 @@ impl Steps {
             *since = Some(now);
         }
         match self.own {
-            Own::Waiting | Own::Draining { .. } | Own::Running { .. } if self.timed_out || now - self.granted_at >= lease => {
+            // Too little of the lease is left for the op to reach the relay in time: it would be
+            // refused (`fenced`), so the step ends here, unsent.
+            Own::Waiting | Own::Draining { .. } | Own::Running { .. }
+                if self.timed_out || now - self.granted_at >= lease - self.send_guard(lease) =>
+            {
                 self.fail(StepFailure::Timeout, now);
                 self.finish();
             }
@@ -963,9 +1043,43 @@ impl Steps {
         }
     }
 
+    /// A denial said when to ask again (`retry_ms`) and that time came with no release: ask
+    /// again. The give-up still counts from the first request.
+    fn ask_again(&mut self, now: f64) {
+        if !self.open || self.retry_at.is_none_or(|at| now < at) {
+            return;
+        }
+        self.retry_at = None;
+        let actions = self.ordered.ask_again();
+        self.act(actions, now);
+    }
+
+    /// How much of the lease must be left for a step op to be sent: the relay's fence margin,
+    /// min([`FENCE_MARGIN_MS`], lease / 4), plus one round trip (the grant's, at least
+    /// [`MIN_ROUND_TRIP_MS`]).
+    fn send_guard(&self, lease: f64) -> f64 {
+        FENCE_MARGIN_MS.min(lease / 4.0) + self.round_trip.unwrap_or(MIN_ROUND_TRIP_MS)
+    }
+
+    /// Whether the drained step is too late to send now: less than [`Steps::send_guard`] of
+    /// its lease is left, so the relay would refuse its op.
+    pub fn too_late(&self, ctx: &Ctx<'_>) -> bool {
+        let lease = self.lease_ms.unwrap_or_else(|| ctx.lease()) as f64;
+        self.token.is_some() && (self.timed_out || ctx.now - self.granted_at >= lease - self.send_guard(lease))
+    }
+
     // ---- helpers -----------------------------------------------------------------------------
 
-    fn act(&mut self, actions: Vec<Action>) {
+    /// Carry out `actions` at `now` (a lock request starts the round trip its grant measures).
+    fn act(&mut self, actions: Vec<Action>, now: f64) {
+        if actions.contains(&Action::SendLock) {
+            self.asked_at = now;
+            self.retry_at = None;
+        }
+        self.do_actions(actions);
+    }
+
+    fn do_actions(&mut self, actions: Vec<Action>) {
         for a in actions {
             self.out.push(match a {
                 Action::SendLock => Out::Lock { kind: self.kind.clone(), slow: self.slow },
@@ -989,7 +1103,9 @@ impl Steps {
             self.ordered = Ordered::new(STEP_SCOPE);
             self.out.push(Out::Unlock);
         }
-        self.act(actions);
+        self.do_actions(actions);
+        self.retry_at = None;
+        self.own_step_ending = false;
         self.own = Own::Waiting;
         self.open = false;
         self.token = None;

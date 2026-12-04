@@ -102,8 +102,8 @@ pub mod ordered;
 pub mod step;
 
 pub use step::{
-    DRAIN_MS, HolderPhase, Holding, LockAnswer, ORDER_SLACK_MS, Pause, Release, Resume, STEP_LEASE_MS, STEP_SLOW_LEASE_MS, SendError, StepEvent,
-    StepFailure, StepSent, StepUndo, WATCHDOG_EXTRA_MS,
+    DRAIN_MS, FENCE_MARGIN_MS, HolderPhase, Holding, LockAnswer, MAX_ROUND_TRIP_MS, MIN_ROUND_TRIP_MS, ORDER_SLACK_MS, Pause, Release, Resume,
+    STEP_LEASE_MS, STEP_SLOW_LEASE_MS, SendError, StepEvent, StepFailure, StepSent, StepUndo, WATCHDOG_EXTRA_MS,
 };
 
 /// An in-memory relay for host tests; feature `test-util`, never in a release build.
@@ -433,7 +433,9 @@ impl Seen {
             ServerMsg::LockGranted { scope, seq, token: None, .. } => {
                 self.push_lock(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None, lease_ms: None });
             }
-            ServerMsg::LockDenied { scope, holder, .. } => self.push_lock(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
+            ServerMsg::LockDenied { scope, holder, retry_ms, .. } => {
+                self.push_lock(LockEvent::Denied { scope: scope.clone(), holder: holder.clone(), retry_ms: *retry_ms });
+            }
             // A request refused outright (a step the room cannot take now), named by its scope.
             // One refused for now (`retry`) is not: `Live` asks again, and tells the app only
             // when it gives up (taken from its work, below).
@@ -469,8 +471,8 @@ impl Seen {
                 self.push_lock(LockEvent::StepOrdered { token: *token, seq: *seq });
             }
             ServerMsg::RoomCaps { step, .. } => self.room_caps(step.clone()),
-            ServerMsg::LockReleased { scope, reason, seq, .. } => {
-                self.push_lock(LockEvent::Released { scope: scope.clone(), reason: *reason, seq: *seq });
+            ServerMsg::LockReleased { scope, reason, seq, token, .. } => {
+                self.push_lock(LockEvent::Released { scope: scope.clone(), reason: *reason, seq: *seq, token: *token });
             }
             // This peer's own take is not somebody else's.
             ServerMsg::PresenceLock { scope, holder, kind, token, lease_ms, .. } if self.me.as_ref() != Some(holder) => {
@@ -1839,6 +1841,19 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 self.put_back(app, group);
             }
             return Err(SendError::NotSent(StepFailure::LockLost));
+        }
+        if self.with_steps(|s, ctx| s.too_late(ctx)) {
+            // Less of the lease is left than the relay's fence margin plus a round trip: the op
+            // would be refused (`fenced`) on arrival. Give the lock back instead, unsent. A long
+            // command asks for the slow lease ([`step_request`](Self::step_request), `slow`).
+            log::info!("live: a step ran too close to the end of its lease to be sent");
+            if !group.is_empty() {
+                self.put_back(app, group);
+            }
+            let late = SendError::NotSent(StepFailure::Timeout);
+            self.steps.sent(Err(late), now);
+            self.step_outs();
+            return Err(late);
         }
         self.steps.ran(now);
         let outcome = self.send_step_now(app, group, via_local, undo, make);

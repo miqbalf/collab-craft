@@ -348,8 +348,8 @@ fn lock_granted_without_seq_still_parses() {
 #[test]
 fn a_denied_lock_records_the_holder() {
     let mut s = session();
-    let out = s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() });
-    assert_eq!(out, vec![Effect::LockRefused { scope: "B2".to_owned(), holder: "bob".to_owned() }]);
+    let out = s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned(), retry_ms: None });
+    assert_eq!(out, vec![Effect::LockRefused { scope: "B2".to_owned(), holder: "bob".to_owned(), retry_ms: None }]);
     assert!(!s.holds("B2"));
     assert_eq!(s.blocked_by("B2"), Some("bob"));
     assert!(!s.may_edit("B2"), "a scope another peer holds is not editable");
@@ -367,10 +367,10 @@ fn releasing_a_lock_drops_it_locally_at_once() {
 #[test]
 fn a_remote_release_clears_the_block() {
     let mut s = session();
-    s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() });
+    s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned(), retry_ms: None });
     assert!(!s.may_edit("B2"));
-    let out = s.handle(ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None });
-    assert_eq!(out, vec![Effect::LockDropped { scope: "B2".to_owned(), reason: None, seq: None }]);
+    let out = s.handle(ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None, token: None });
+    assert_eq!(out, vec![Effect::LockDropped { scope: "B2".to_owned(), reason: None, seq: None, token: None }]);
     assert!(s.may_edit("B2"));
 }
 
@@ -466,8 +466,8 @@ fn server_messages_round_trip() {
         joined(3),
         op(4, "bob", Some(1), "B2"),
         ServerMsg::LockGranted { doc: DOC.to_owned(), scope: "B2".to_owned(), seq: None, token: None, lease_ms: None },
-        ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() },
-        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None },
+        ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned(), retry_ms: None },
+        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None, token: None },
         ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned(), kind: None, token: None, lease_ms: None },
         ServerMsg::Presence { doc: DOC.to_owned(), roster: Vec::new() },
         ServerMsg::Snapshot { doc: DOC.to_owned(), seq: 9, document: json!({}) },
@@ -566,8 +566,8 @@ fn every_event_name_carries_exactly_one_server_message() {
         joined(0),
         op(1, "other", None, "B2"),
         ServerMsg::LockGranted { doc: DOC.to_owned(), scope: "B2".to_owned(), seq: None, token: None, lease_ms: None },
-        ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned() },
-        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None },
+        ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned(), retry_ms: None },
+        ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "B2".to_owned(), reason: None, seq: None, token: None },
         ServerMsg::LockLost { doc: DOC.to_owned(), scope: "B2".to_owned(), token: 3 },
         ServerMsg::PresenceLock { doc: DOC.to_owned(), scope: "B2".to_owned(), holder: "other".to_owned(), kind: None, token: None, lease_ms: None },
         ServerMsg::Presence { doc: DOC.to_owned(), roster: Vec::new() },

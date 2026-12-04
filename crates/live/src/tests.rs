@@ -375,11 +375,11 @@ fn granted(seq: u64) -> LockEvent {
 }
 
 fn denied(holder: &str) -> LockEvent {
-    LockEvent::Denied { scope: SCOPE.into(), holder: holder.into() }
+    LockEvent::Denied { scope: SCOPE.into(), holder: holder.into(), retry_ms: None }
 }
 
 fn released() -> LockEvent {
-    LockEvent::Released { scope: SCOPE.into(), reason: None, seq: None }
+    LockEvent::Released { scope: SCOPE.into(), reason: None, seq: None, token: None }
 }
 
 /// With a grant at seq 5 the item waits for the replica to apply up to it.
@@ -425,7 +425,7 @@ fn held_by_other_updates_the_holder_and_other_scopes_are_ignored() {
     q.on_lock(&LockEvent::HeldByOther { scope: SCOPE.into(), holder: "carol~3".into(), kind: None, token: None, lease_ms: None }, 2.0);
     assert_eq!(q.waiting_for(), Some("carol~3"));
     let other = "grid/other".to_owned();
-    assert!(q.on_lock(&LockEvent::Released { scope: other.clone(), reason: None, seq: None }, 3.0).is_empty());
+    assert!(q.on_lock(&LockEvent::Released { scope: other.clone(), reason: None, seq: None, token: None }, 3.0).is_empty());
     assert!(q.on_lock(&LockEvent::Granted { scope: other, seq: Some(1), token: None, lease_ms: None }, 3.0).is_empty());
     assert_eq!(q.waiting_for(), Some("carol~3"));
     assert_eq!(q.poll(99, 4.0), Polled::Nothing);
@@ -811,7 +811,7 @@ fn a_grant_before_the_join_in_one_poll_is_dropped() {
     // The new link's grant comes after its join and is kept, in order with what follows.
     relay.restore_link(a.le.hub());
     relay.inject(a.le.hub(), ServerMsg::LockGranted { doc: ROOM.into(), scope: SCOPE.into(), seq: Some(2), token: None, lease_ms: None });
-    relay.inject(a.le.hub(), ServerMsg::LockReleased { doc: ROOM.into(), scope: SCOPE.into(), reason: None, seq: None });
+    relay.inject(a.le.hub(), ServerMsg::LockReleased { doc: ROOM.into(), scope: SCOPE.into(), reason: None, seq: None, token: None });
     a.pump();
     assert_eq!(a.le.take_lock_events(), vec![granted(2), released()]);
 }
@@ -1203,7 +1203,7 @@ fn a_lost_grant_asks_again_or_loses_the_run() {
     q.request("z", 9.5).unwrap();
     q.on_lock(&fenced(6, 9), 9.6);
     assert_eq!(q.rejoined(9.7), vec![Action::SendUnlock, Action::SendLock]);
-    q.on_lock(&LockEvent::Denied { scope: SCOPE.into(), holder: "bob".into() }, 9.8);
+    q.on_lock(&LockEvent::Denied { scope: SCOPE.into(), holder: "bob".into(), retry_ms: None }, 9.8);
     assert!(q.on_lock(&lost(9), 9.9).is_empty(), "the grant was already given back");
     assert!(matches!(q.poll(6, 9.9 + GIVE_UP_MS + 1.0), Polled::GaveUp { .. }));
     // A fenced run that was not lost gives its lock back as before.
@@ -2229,7 +2229,13 @@ fn step_events_reach_the_app_in_wire_order() {
             scope: None,
             step: Some(9),
         },
-        ServerMsg::LockReleased { doc: ROOM.into(), scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq) },
+        ServerMsg::LockReleased {
+            doc: ROOM.into(),
+            scope: step.into(),
+            reason: Some(craft_collab::ReleaseReason::Done),
+            seq: Some(seq),
+            token: None,
+        },
     ] {
         relay.inject(a.le.hub(), msg);
     }
@@ -2255,7 +2261,7 @@ fn step_events_reach_the_app_in_wire_order() {
                 token: None,
             },
             LockEvent::StepOrdered { token: 9, seq },
-            LockEvent::Released { scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq) },
+            LockEvent::Released { scope: step.into(), reason: Some(craft_collab::ReleaseReason::Done), seq: Some(seq), token: None },
         ]
     );
     // Told once: the same terms again say nothing.

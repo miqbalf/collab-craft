@@ -42,11 +42,12 @@ pub enum Effect {
     LockHeld { scope: Scope, seq: Option<u64>, token: Option<u64>, lease_ms: Option<u64> },
     /// This client no longer holds `scope` under `token` (a refresh found the lease gone).
     LockLost { scope: Scope, token: u64 },
-    /// A lock request failed. `holder` is who has it.
-    LockRefused { scope: Scope, holder: PeerId },
-    /// A scope this client held is no longer held. `reason` and `seq` are the relay's, when it
-    /// says ([`ServerMsg::LockReleased`]).
-    LockDropped { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64> },
+    /// A lock request failed. `holder` is who has it; `retry_ms`, when the relay says, when to
+    /// ask again ([`ServerMsg::LockDenied`]).
+    LockRefused { scope: Scope, holder: PeerId, retry_ms: Option<u64> },
+    /// A scope this client held is no longer held. `reason`, `seq` and `token` are the relay's,
+    /// when it says ([`ServerMsg::LockReleased`]).
+    LockDropped { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64>, token: Option<u64> },
     /// Somebody else's lock changed. Useful for showing a region as busy.
     RemoteLocks { locks: Vec<LockState> },
     /// Somebody else just took `scope`. Raised with the [`Effect::RemoteLocks`] it belongs to.
@@ -111,6 +112,8 @@ pub struct Session {
     inflight: HashSet<u64>,
     /// Scopes this client holds.
     held: HashSet<Scope>,
+    /// The fencing token of each held scope's grant, when the relay fences.
+    held_tokens: HashMap<Scope, u64>,
     /// Scopes other peers hold, as the relay described each.
     remote_locks: HashMap<Scope, LockState>,
     roster: Vec<Presence>,
@@ -138,6 +141,7 @@ impl Session {
             local: 0,
             inflight: HashSet::new(),
             held: HashSet::new(),
+            held_tokens: HashMap::new(),
             remote_locks: HashMap::new(),
             roster: Vec::new(),
             space: None,
@@ -244,6 +248,7 @@ impl Session {
     pub fn release_grant(&mut self, scope: impl Into<Scope>, token: Option<u64>) -> ClientMsg {
         let scope = scope.into();
         self.held.remove(&scope);
+        self.held_tokens.remove(&scope);
         ClientMsg::Unlock { doc: self.doc.clone(), scope, token }
     }
 
@@ -336,10 +341,14 @@ impl Session {
                 self.roster = roster.clone();
                 self.remote_locks.clear();
                 self.held.clear();
+                self.held_tokens.clear();
                 let me = self.me.clone().unwrap_or_default();
                 for l in &locks {
                     if l.holder == me {
                         self.held.insert(l.scope.clone());
+                        if let Some(token) = l.token {
+                            self.held_tokens.insert(l.scope.clone(), token);
+                        }
                     } else {
                         self.remote_locks.insert(l.scope.clone(), l.clone());
                     }
@@ -376,16 +385,22 @@ impl Session {
             ServerMsg::LockGranted { scope, seq, token, lease_ms, .. } => {
                 self.remote_locks.remove(&scope);
                 self.held.insert(scope.clone());
+                match token {
+                    Some(token) => self.held_tokens.insert(scope.clone(), token),
+                    None => self.held_tokens.remove(&scope),
+                };
                 vec![Effect::LockHeld { scope, seq, token, lease_ms }]
             }
 
             ServerMsg::LockLost { scope, token, .. } => {
                 self.held.remove(&scope);
+                self.held_tokens.remove(&scope);
                 vec![Effect::LockLost { scope, token }]
             }
 
-            ServerMsg::LockDenied { scope, holder, .. } => {
+            ServerMsg::LockDenied { scope, holder, retry_ms, .. } => {
                 self.held.remove(&scope);
+                self.held_tokens.remove(&scope);
                 // A denial names the holder only; what a presence message said of that grant
                 // is kept when it is the same holder's.
                 match self.remote_locks.get_mut(&scope) {
@@ -394,13 +409,21 @@ impl Session {
                         self.remote_locks.insert(scope.clone(), LockState::new(scope.clone(), holder.clone()));
                     }
                 }
-                vec![Effect::LockRefused { scope, holder }]
+                vec![Effect::LockRefused { scope, holder, retry_ms }]
             }
 
-            ServerMsg::LockReleased { scope, reason, seq, .. } => {
-                self.held.remove(&scope);
-                self.remote_locks.remove(&scope);
-                vec![Effect::LockDropped { scope, reason, seq }]
+            ServerMsg::LockReleased { scope, reason, seq, token, .. } => {
+                // A release naming a grant this client does not know as the scope's now (a late
+                // `timeout` for a step already done, while a newer one is held) ends nothing
+                // here; it is still told, so a caller that waits on that grant can tell.
+                if token.is_none_or(|t| self.held_tokens.get(&scope).is_none_or(|h| *h == t)) {
+                    self.held.remove(&scope);
+                    self.held_tokens.remove(&scope);
+                }
+                if token.is_none_or(|t| self.remote_locks.get(&scope).and_then(|l| l.token).is_none_or(|r| r == t)) {
+                    self.remote_locks.remove(&scope);
+                }
+                vec![Effect::LockDropped { scope, reason, seq, token }]
             }
 
             ServerMsg::PresenceLock { scope, holder, kind, token, lease_ms, .. } => {
@@ -411,7 +434,8 @@ impl Session {
                     return Vec::new();
                 }
                 self.held.remove(&scope);
-                let state = LockState { scope: scope.clone(), holder: holder.clone(), kind: kind.clone(), token, lease_ms };
+                self.held_tokens.remove(&scope);
+                let state = LockState { scope: scope.clone(), holder: holder.clone(), kind: kind.clone(), token, lease_ms, lease_left_ms: None };
                 self.remote_locks.insert(scope.clone(), state);
                 let mut locks: Vec<LockState> = self.remote_locks.values().cloned().collect();
                 locks.sort_by(|a, b| a.scope.cmp(&b.scope));

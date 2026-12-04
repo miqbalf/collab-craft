@@ -48,7 +48,8 @@ fn without_new_fields(msg: ServerMsg) -> ServerMsg {
         ServerMsg::Op { step: _, doc, seq, origin, local, command, params, scope } => {
             ServerMsg::Op { doc, seq, origin, local, command, params, scope, step: None }
         }
-        ServerMsg::LockReleased { doc, scope, .. } => ServerMsg::LockReleased { doc, scope, reason: None, seq: None },
+        ServerMsg::LockReleased { doc, scope, .. } => ServerMsg::LockReleased { doc, scope, reason: None, seq: None, token: None },
+        ServerMsg::LockDenied { doc, scope, holder, .. } => ServerMsg::LockDenied { doc, scope, holder, retry_ms: None },
         ServerMsg::PresenceLock { doc, scope, holder, .. } => ServerMsg::PresenceLock { doc, scope, holder, kind: None, token: None, lease_ms: None },
         ServerMsg::Error { doc, detail, local, code, .. } => ServerMsg::Error { doc, detail, local, code, scope: None, reason: None, retry_ms: None },
         other => other,
@@ -189,7 +190,7 @@ fn unset_new_fields_leave_the_wire_as_it_was() {
             json!({ "t": "op", "doc": DOC, "seq": 4, "origin": "bob", "command": "c", "params": {} }),
         ),
         (
-            serde_json::to_value(ServerMsg::LockReleased { doc: d(), scope: "B2".to_owned(), reason: None, seq: None }).unwrap(),
+            serde_json::to_value(ServerMsg::LockReleased { doc: d(), scope: "B2".to_owned(), reason: None, seq: None, token: None }).unwrap(),
             json!({ "t": "lock_released", "doc": DOC, "scope": "B2" }),
         ),
         (
@@ -360,10 +361,13 @@ fn a_step_presence_reaches_the_app_with_its_kind_token_and_lease() {
     let held = s.remote_lock("doc/step").expect("recorded");
     assert_eq!((held.kind.as_deref(), held.token, held.lease_ms), (Some("layout"), Some(9), Some(10_000)));
     // A denial by the same holder keeps what the presence said.
-    s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "doc/step".to_owned(), holder: "bob~1".to_owned() });
+    s.handle(ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "doc/step".to_owned(), holder: "bob~1".to_owned(), retry_ms: None });
     assert_eq!(s.remote_lock("doc/step").and_then(|l| l.token), Some(9));
     let released = receive("lock_released", json!({ "doc": DOC, "scope": "doc/step", "reason": "done", "seq": 12 })).unwrap();
-    assert_eq!(s.handle(released), vec![Effect::LockDropped { scope: "doc/step".to_owned(), reason: Some(ReleaseReason::Done), seq: Some(12) }]);
+    assert_eq!(
+        s.handle(released),
+        vec![Effect::LockDropped { scope: "doc/step".to_owned(), reason: Some(ReleaseReason::Done), seq: Some(12), token: None }]
+    );
     assert!(s.remote_lock("doc/step").is_none());
 }
 
@@ -648,4 +652,47 @@ fn step_ready_and_standby_count_only_for_their_own_step() {
     assert_eq!(crate::Standby::for_step(&json!({ "on": true }), 9), Some(true));
     assert_eq!(crate::Standby::for_step(&json!({ "on": "yes" }), 9), None);
     assert_eq!(serde_json::to_value(crate::Standby { on: true, token: None }).unwrap(), json!({ "on": true }));
+}
+
+/// The relay's step wire as R2 sends it: a denial's `retry_ms`, a release's `token` and a running
+/// step's `lease_left_ms` at a join are read (leniently) and passed on; unset, they leave the
+/// wire as it was; and a release naming an older grant (a late `timeout` for a step already
+/// done) does not drop the step held now.
+#[test]
+fn a_denial_s_retry_a_release_s_token_and_the_lease_left_are_read_and_passed_on() {
+    let denied = receive("lock_denied", json!({ "doc": DOC, "scope": "doc/step", "holder": "bob~1", "retry_ms": 1500 })).unwrap();
+    assert_eq!(denied, ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "doc/step".to_owned(), holder: "bob~1".to_owned(), retry_ms: Some(1500) });
+    let odd = receive("lock_denied", json!({ "doc": DOC, "scope": "doc/step", "holder": "bob~1", "retry_ms": "soon" })).expect("read leniently");
+    assert!(matches!(odd, ServerMsg::LockDenied { retry_ms: None, .. }));
+    let plain = ServerMsg::LockDenied { doc: DOC.to_owned(), scope: "doc/step".to_owned(), holder: "bob~1".to_owned(), retry_ms: None };
+    assert_eq!(split(&plain), json!({ "event": "lock_denied", "body": { "doc": DOC, "scope": "doc/step", "holder": "bob~1" } }));
+    let released = ServerMsg::LockReleased { doc: DOC.to_owned(), scope: "doc/step".to_owned(), reason: None, seq: None, token: None };
+    assert_eq!(split(&released), json!({ "event": "lock_released", "body": { "doc": DOC, "scope": "doc/step" } }));
+
+    let mut s = crate::Session::new(DOC);
+    let msg = receive(
+        "joined",
+        json!({ "doc": DOC, "peer": "me", "seq": 3, "space": 7, "roster": [],
+                "locks": [{ "scope": "doc/step", "holder": "bob~1", "kind": "table", "token": 4, "lease_ms": 10000, "lease_left_ms": 3500 }] }),
+    )
+    .unwrap();
+    assert!(matches!(&msg, ServerMsg::Joined { locks, .. } if locks[0].lease_left_ms == Some(3500)));
+    s.handle(msg);
+    assert_eq!(s.remote_lock("doc/step").and_then(|l| l.lease_left_ms), Some(3500));
+    // Bob's step ends; carol's starts under token 5.
+    s.handle(receive("lock_released", json!({ "doc": DOC, "scope": "doc/step", "reason": "done", "seq": 4, "token": 4 })).unwrap());
+    s.handle(receive("presence_lock", json!({ "doc": DOC, "scope": "doc/step", "holder": "carol~2", "token": 5, "lease_ms": 10000 })).unwrap());
+    // A late `timeout` for bob's step: passed on with its token, carol's step stays recorded.
+    let late = receive("lock_released", json!({ "doc": DOC, "scope": "doc/step", "reason": "timeout", "token": 4 })).unwrap();
+    assert_eq!(
+        s.handle(late),
+        vec![Effect::LockDropped { scope: "doc/step".to_owned(), reason: Some(ReleaseReason::Timeout), seq: None, token: Some(4) }]
+    );
+    assert_eq!(s.remote_lock("doc/step").and_then(|l| l.token), Some(5), "a late release dropped the step held now");
+    // A denial passes its retry on.
+    let denied = receive("lock_denied", json!({ "doc": DOC, "scope": "doc/step", "holder": "carol~2", "retry_ms": 700 })).unwrap();
+    assert_eq!(s.handle(denied), vec![Effect::LockRefused { scope: "doc/step".to_owned(), holder: "carol~2".to_owned(), retry_ms: Some(700) }]);
+    // Carol's own release ends it.
+    s.handle(receive("lock_released", json!({ "doc": DOC, "scope": "doc/step", "reason": "done", "seq": 5, "token": 5 })).unwrap());
+    assert!(s.remote_lock("doc/step").is_none());
 }

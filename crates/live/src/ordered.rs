@@ -164,7 +164,7 @@ impl<P> Ordered<P> {
                 State::Idle => vec![Action::SendUnlock],
                 State::Granted { .. } | State::Running { .. } | State::Refused(_) => Vec::new(),
             },
-            LockEvent::Denied { scope, holder } if *scope == self.scope => {
+            LockEvent::Denied { scope, holder, .. } if *scope == self.scope => {
                 if matches!(self.state, State::Asking) && std::mem::take(&mut self.released_early) {
                     // The holder let go before the relay's refusal reached us: ask again.
                     return vec![Action::SendLock];
@@ -302,6 +302,21 @@ impl<P> Ordered<P> {
             State::Running { held, told, token, .. } => {
                 self.state = State::Running { held: false, lost: true, told, token };
                 if held { vec![Action::SendUnlock] } else { Vec::new() }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Ask again now, while refused: the refusal said when (`retry_ms`) and that time came with
+    /// no release (the step goes to a waiter that may never claim it, or a done step's lease
+    /// still holds it). The wait for the lock still counts from the request.
+    pub fn ask_again(&mut self) -> Vec<Action> {
+        match self.state {
+            State::Denied { .. } => {
+                self.state = State::Asking;
+                self.released_early = false;
+                self.asked = true;
+                vec![Action::SendLock]
             }
             _ => Vec::new(),
         }

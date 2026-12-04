@@ -33,7 +33,20 @@
 //!   They are discarded at every end of the grant (unlock, the lease, the holder's link), and a
 //!   commit under a grant that ended is refused `stage_grant_ended` (step design 15).
 //! - **Ends.** [`MemRelay::expire_step`] runs the lease out (`timeout`); a dropped link releases
-//!   (`left`); an unlock releases (`unlocked`).
+//!   (`left`); an unlock releases (`unlocked`). Every release but `left` names the grant's token.
+//!   [`MemRelay::keep_next_done`] makes the bus keep a step after its op (its release failed):
+//!   the `done` release still goes out, the grant lingers until [`MemRelay::expire_step`], which
+//!   then announces `timeout` with the same token, and meanwhile a request is denied naming its
+//!   holder (the asker itself, for the holder) with `retry_ms` the lease left.
+//! - **In order** (step design 12.2). A denied request keeps its place in a queue. While no step
+//!   runs, a request from behind a waiter is denied naming that waiter, with `retry_ms` until the
+//!   waiter's claim lapses: [`STEP_CLAIM_WINDOW_MS`] from the release or from the waiter's last
+//!   request, whichever is later, on the clock given with [`MemRelay::set_clock`] (with none,
+//!   a claim never lapses). A waiter leaves the queue when granted, when it unlocks the step
+//!   scope without holding it (it gave up) and when its link drops.
+//! - `Joined.locks` names a running step's `lease_left_ms` on that clock.
+//! - [`MemRelay::set_step_max_total`] bounds what a staged step's parts may add up to
+//!   (`StepCaps.max_total`); a larger commit is refused `step_too_large`.
 //! - `step_ready` is not retained for joiners.
 
 use std::cell::RefCell;
@@ -57,6 +70,10 @@ pub const STEP_SLOW_LEASE_MS: u64 = 30_000;
 
 /// The largest step op a [`MemRelay::with_steps`] relay orders by default (step design 12).
 pub const STEP_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// How long a step waiter keeps its place once no step runs, as the relay's
+/// `STEP_CLAIM_WINDOW`.
+pub const STEP_CLAIM_WINDOW_MS: f64 = 2_000.0;
 
 struct Conn {
     pid: String,
@@ -106,6 +123,18 @@ struct StepRules {
     /// Parts staged so far, and parts discarded uncommitted.
     parts_staged: usize,
     parts_discarded: usize,
+    /// The most a staged step's parts may add up to ([`StepCaps::max_total`]).
+    max_total: Option<u64>,
+    /// When the step grant held now was granted, on the relay's clock.
+    granted_at: f64,
+    /// The bus keeps the next step after its op ([`MemRelay::keep_next_done`]).
+    keep_done: bool,
+    /// A step done whose grant the bus kept: `(holder, token)`, until its lease ends.
+    done_kept: Option<(usize, u64)>,
+    /// Step waiters, oldest first: `(connection, first refused, last asked)`.
+    waits: Vec<(usize, f64, f64)>,
+    /// When the last step grant ended.
+    released_at: Option<f64>,
 }
 
 #[derive(Default)]
@@ -130,6 +159,8 @@ struct Relay {
     refuse_locks: usize,
     /// The step rules, when this relay keeps them ([`MemRelay::with_steps`]).
     steps: Option<StepRules>,
+    /// The relay's clock ([`MemRelay::set_clock`]), in milliseconds.
+    clock: Option<Rc<dyn Fn() -> f64>>,
 }
 
 /// The relay, shared by its hubs.
@@ -350,6 +381,38 @@ impl MemRelay {
         r.announce_caps();
     }
 
+    /// The most a staged step's parts may add up to, told as `StepCaps.max_total` (`None`: not
+    /// said). A larger commit is refused `step_too_large`.
+    pub fn set_step_max_total(&self, total: Option<u64>) {
+        let mut r = self.0.borrow_mut();
+        if let Some(st) = r.steps.as_mut() {
+            st.max_total = total;
+        }
+        r.announce_caps();
+    }
+
+    /// The relay's clock, in milliseconds: step waiters' claims lapse on it, and a step's lease
+    /// left is measured on it. Give it the clock the windows of a test run on.
+    pub fn set_clock(&self, clock: impl Fn() -> f64 + 'static) {
+        self.0.borrow_mut().clock = Some(Rc::new(clock));
+    }
+
+    /// The bus keeps the next step after its op is ordered (its release fails): `done` is still
+    /// announced, but the grant lingers until [`MemRelay::expire_step`] ends its lease, which
+    /// announces `timeout` with the same token. Meanwhile a step request is denied naming the
+    /// holder, with `retry_ms` the lease left.
+    pub fn keep_next_done(&self) {
+        if let Some(st) = self.0.borrow_mut().steps.as_mut() {
+            st.keep_done = true;
+        }
+    }
+
+    /// The connections waiting for a step, oldest first, as peer ids.
+    pub fn step_waiters(&self) -> Vec<String> {
+        let r = self.0.borrow();
+        r.steps.as_ref().map_or_else(Vec::new, |st| st.waits.iter().filter_map(|(at, _, _)| r.conns.get(*at).map(|c| c.pid.clone())).collect())
+    }
+
     /// Steps are switched off (`on` false) or on again: unavailable with reason `off`.
     pub fn steps_off(&self, off: bool) {
         let mut r = self.0.borrow_mut();
@@ -388,6 +451,11 @@ impl MemRelay {
         if r.locks.iter().any(|(s, _, _)| s == STEP_SCOPE) {
             r.end_step(ReleaseReason::Timeout);
         }
+    }
+
+    /// When a step grant last ended, on the relay's clock.
+    pub fn step_released_at(&self) -> Option<f64> {
+        self.0.borrow().steps.as_ref().and_then(|st| st.released_at)
     }
 
     /// The link of `hub` drops after the relay has handled `sends` more of its messages (a link
@@ -509,17 +577,21 @@ impl Relay {
         let roster = self.roster();
         let step_kind = self.steps.as_ref().and_then(|st| st.kind.clone());
         let step_lease = self.steps.as_ref().map_or(STEP_LEASE_MS, |st| st.lease_ms);
+        let step_left = self.steps.as_ref().map_or(STEP_LEASE_MS, |st| (st.granted_at + st.lease_ms as f64 - self.now()).max(0.0) as u64);
+        let kept = self.steps.as_ref().and_then(|st| st.done_kept).map(|(_, t)| t);
         let stepping = self.steps.is_some();
         let locks: Vec<LockState> = self
             .locks
             .iter()
             .filter(|(_, h, _)| *h != at)
+            .filter(|(scope, _, token)| !(scope == STEP_SCOPE && Some(*token) == kept))
             .filter_map(|(scope, h, token)| {
                 let mut state = LockState::new(scope.clone(), self.conns.get(*h)?.pid.clone());
                 if stepping && scope == STEP_SCOPE {
                     state.kind.clone_from(&step_kind);
                     state.token = Some(*token);
                     state.lease_ms = Some(step_lease);
+                    state.lease_left_ms = Some(step_left);
                 }
                 Some(state)
             })
@@ -566,13 +638,16 @@ impl Relay {
 
     /// A connection's locks end with its link (or its unlock): everyone is told.
     fn release_locks_of(&mut self, at: usize) {
+        if let Some(st) = self.steps.as_mut() {
+            st.waits.retain(|(w, _, _)| *w != at);
+        }
         if self.steps.is_some() && self.locks.iter().any(|(s, h, _)| s == STEP_SCOPE && *h == at) {
             self.end_step(ReleaseReason::Left);
         }
         let held: Vec<String> = self.locks.iter().filter(|(_, h, _)| *h == at).map(|(s, _, _)| s.clone()).collect();
         self.locks.retain(|(_, h, _)| *h != at);
         for scope in held {
-            self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope, reason: None, seq: None }, Some(at));
+            self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope, reason: None, seq: None, token: None }, Some(at));
         }
     }
 
@@ -602,7 +677,7 @@ impl Relay {
             max_bytes: st.max_bytes,
             reason: reason.map(str::to_owned),
             multipart: st.multipart,
-            max_total: None,
+            max_total: st.max_total.filter(|_| st.multipart),
         })
     }
 
@@ -639,15 +714,73 @@ impl Relay {
     /// room is told (the releaser too).
     fn end_step(&mut self, reason: ReleaseReason) {
         let seq = (reason == ReleaseReason::Done).then_some(self.seq);
+        // The release names the grant, but for a holder that left (as the relay's `left`).
+        let token = self.locks.iter().find(|(s, _, _)| s == STEP_SCOPE).map(|(_, _, t)| *t).filter(|_| reason != ReleaseReason::Left);
+        let now = self.now();
+        let kept = self.steps.as_mut().is_some_and(|st| reason == ReleaseReason::Done && std::mem::take(&mut st.keep_done));
+        if kept {
+            // The bus kept the step: announced `done`, held until its lease ends.
+            let holder = self.locks.iter().find(|(s, _, _)| s == STEP_SCOPE).map(|(_, h, t)| (*h, *t));
+            if let Some(st) = self.steps.as_mut() {
+                st.done_kept = holder;
+                st.kind = None;
+            }
+            self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope: STEP_SCOPE.into(), reason: Some(reason), seq, token }, None);
+            return;
+        }
         self.locks.retain(|(s, _, _)| s != STEP_SCOPE);
         if let Some(st) = self.steps.as_mut() {
+            st.done_kept = None;
+            st.released_at = Some(now);
             st.kind = None;
             if let Some((_, _, _, parts)) = st.staged.take() {
                 st.parts_discarded += parts.len();
             }
         }
         // A holder whose link went is not told (it is gone); everyone else is.
-        self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope: STEP_SCOPE.into(), reason: Some(reason), seq }, None);
+        self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope: STEP_SCOPE.into(), reason: Some(reason), seq, token }, None);
+    }
+
+    /// Now on the relay's clock (0 without one).
+    fn now(&self) -> f64 {
+        self.clock.as_ref().map_or(0.0, |c| c())
+    }
+
+    /// `at` was refused a step: its wait began at the first refusal in a row, and it asked now.
+    fn note_step_wait(&mut self, at: usize, now: f64) {
+        let Some(st) = self.steps.as_mut() else { return };
+        match st.waits.iter_mut().find(|(w, _, _)| *w == at) {
+            Some(wait) => wait.2 = now,
+            None => st.waits.push((at, now, now)),
+        }
+    }
+
+    /// The waiter a step request from `at` must let go first, and while no step runs how long
+    /// until its claim lapses (as the relay's `step_queue_ahead`).
+    fn step_queue_ahead(&mut self, at: usize, now: f64) -> Option<(usize, Option<f64>)> {
+        let running = self.steps.as_ref().is_some_and(|st| st.done_kept.is_none()) && self.locks.iter().any(|(s, _, _)| s == STEP_SCOPE);
+        let st = self.steps.as_mut()?;
+        let released = st.released_at;
+        let closes = |last: f64| released.map_or(last, |r| r.max(last)) + STEP_CLAIM_WINDOW_MS;
+        if !running {
+            st.waits.retain(|(_, _, last)| now <= closes(*last));
+        }
+        let mine = st.waits.iter().find(|(w, _, _)| *w == at).map(|(_, first, _)| *first);
+        st.waits
+            .iter()
+            .filter(|(w, first, _)| *w != at && mine.is_none_or(|mine| *first < mine))
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .map(|(w, _, last)| (*w, (!running).then(|| (closes(*last) - now).max(0.0))))
+    }
+
+    /// A step denial to `at`, naming `holder` (a connection), with `retry_ms` when given.
+    fn deny_step(&mut self, at: usize, holder: usize, retry_ms: Option<f64>) {
+        let holder = self.conns.get(holder).map(|c| c.pid.clone()).unwrap_or_default();
+        // As the relay: at least 1 ms.
+        let retry_ms = retry_ms.map(|ms| (ms.ceil() as u64).max(1));
+        if let Some(c) = self.conns.get_mut(at) {
+            c.inbox.push_back(ServerMsg::LockDenied { doc: ROOM.into(), scope: STEP_SCOPE.into(), holder, retry_ms });
+        }
     }
 
     /// The step grant `token` held by `at`, if it is current and has not ordered its op.
@@ -738,11 +871,33 @@ impl Relay {
             self.step_error(at, craft_collab::STEP_UNAVAILABLE, None, Some(scope), caps.reason, None);
             return;
         }
-        if let Some(h) = self.locks.iter().find(|(s, _, _)| *s == scope).map(|(_, h, _)| *h) {
-            let holder = self.conns.get(h).map(|c| c.pid.clone()).unwrap_or_default();
-            if let Some(c) = self.conns.get_mut(at) {
-                c.inbox.push_back(ServerMsg::LockDenied { doc: ROOM.into(), scope, holder });
+        let now = self.now();
+        let held = self.locks.iter().find(|(s, _, _)| *s == scope).map(|(_, h, _)| *h);
+        if let Some((h, _)) = self.steps.as_ref().and_then(|st| st.done_kept) {
+            // Done, but the bus kept it: say when its lease ends; a waiter keeps its place.
+            let left = self.steps.as_ref().map_or(0.0, |st| st.granted_at + st.lease_ms as f64 - now);
+            if h != at {
+                self.note_step_wait(at, now);
             }
+            self.deny_step(at, h, Some(left));
+            return;
+        }
+        if held == Some(at) {
+            // Never granted again to its holder: told it holds it, it waits for the release.
+            self.deny_step(at, at, None);
+            return;
+        }
+        if let Some((waiter, retry)) = self.step_queue_ahead(at, now) {
+            self.note_step_wait(at, now);
+            match held {
+                Some(h) => self.deny_step(at, h, None),
+                None => self.deny_step(at, waiter, retry),
+            }
+            return;
+        }
+        if let Some(h) = held {
+            self.note_step_wait(at, now);
+            self.deny_step(at, h, None);
             return;
         }
         let token = {
@@ -753,6 +908,8 @@ impl Relay {
         if let Some(st) = self.steps.as_mut() {
             st.kind.clone_from(&kind);
             st.lease_ms = lease;
+            st.granted_at = now;
+            st.waits.retain(|(w, _, _)| *w != at);
         }
         self.broadcast(
             &ServerMsg::PresenceLock { doc: ROOM.into(), scope: scope.clone(), holder: me, kind, token: Some(token), lease_ms: Some(lease) },
@@ -836,6 +993,11 @@ impl Relay {
                 return;
             }
         };
+        if self.steps.as_ref().and_then(|st| st.max_total).is_some_and(|total| whole.len() as u64 > total) {
+            self.discard_staged();
+            self.step_error(at, craft_collab::STEP_TOO_LARGE, local, None, None, None);
+            return;
+        }
         if !self.step_op_allowed(at, local, 0) {
             self.discard_staged();
             return;
@@ -986,7 +1148,7 @@ impl Relay {
                     Some(h) if h != at => {
                         let holder = self.conns.get(h).map(|c| c.pid.clone()).unwrap_or_default();
                         if let Some(c) = self.conns.get_mut(at) {
-                            c.inbox.push_back(ServerMsg::LockDenied { doc: ROOM.into(), scope, holder });
+                            c.inbox.push_back(ServerMsg::LockDenied { doc: ROOM.into(), scope, holder, retry_ms: None });
                         }
                     }
                     _ => {
@@ -1031,18 +1193,22 @@ impl Relay {
             // The whole room hears the release, the releaser too, as the real relay does. A peer
             // that does not hold the scope, or holds it under another grant than the token
             // names, releases nothing.
-            ClientMsg::Unlock { scope, token, .. }
-                if self.steps.is_some()
-                    && scope == STEP_SCOPE
-                    && self.locks.iter().any(|(s, h, t)| *s == scope && *h == at && token.is_none_or(|token| token == *t)) =>
-            {
-                self.end_step(ReleaseReason::Unlocked);
+            ClientMsg::Unlock { scope, token, .. } if self.steps.is_some() && scope == STEP_SCOPE => {
+                let holds = self.locks.iter().any(|(s, h, t)| *s == scope && *h == at && token.is_none_or(|token| token == *t));
+                let kept = self.steps.as_ref().is_some_and(|st| st.done_kept.is_some());
+                if holds && !kept {
+                    self.end_step(ReleaseReason::Unlocked);
+                } else if !holds && let Some(st) = self.steps.as_mut() {
+                    // A waiter that gives the step up leaves the queue (relay review N-1). A
+                    // kept grant's holder releases nothing: the bus holds it to its lease end.
+                    st.waits.retain(|(w, _, _)| *w != at);
+                }
             }
             ClientMsg::Unlock { scope, token, .. }
                 if self.locks.iter().any(|(s, h, t)| *s == scope && *h == at && token.is_none_or(|token| token == *t)) =>
             {
                 self.locks.retain(|(s, _, _)| *s != scope);
-                self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope, reason: None, seq: None }, None);
+                self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope, reason: None, seq: None, token: None }, None);
             }
             // A step's lease is never extended: a refresh of a step held is not answered.
             ClientMsg::Refresh { scope, token, .. }

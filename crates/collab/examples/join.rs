@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Effect::Confirmed { local, seq } => println!("OK      local {local} ordered at seq {seq}"),
                     Effect::Replace { seq, .. } => println!("REPLACE from seq {seq}"),
                     Effect::LockHeld { scope, .. } => println!("LOCK    held {scope}"),
-                    Effect::LockRefused { scope, holder } => println!("LOCK    {scope} refused, {holder} has it"),
+                    Effect::LockRefused { scope, holder, .. } => println!("LOCK    {scope} refused, {holder} has it"),
                     Effect::LockDropped { scope, .. } => println!("LOCK    dropped {scope}"),
                     Effect::LockLost { scope, token } => println!("LOCK    lost {scope} (grant {token})"),
                     Effect::RemoteLocks { locks } => println!("LOCKS   {locks:?}"),

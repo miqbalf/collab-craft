@@ -102,12 +102,16 @@ pub enum LockEvent {
     /// `lease_ms` is the lease the relay granted, when it says (a step's: the long one for a
     /// slow step). A holder times its step by it, never by its own guess.
     Granted { scope: Scope, seq: Option<u64>, token: Option<u64>, lease_ms: Option<u64> },
-    /// The request was refused; `holder` has the scope.
-    Denied { scope: Scope, holder: PeerId },
+    /// The request was refused; `holder` has the scope. For [`STEP_SCOPE`] it may be the next
+    /// waiter instead, or this client itself (a step of its own is still ending), and
+    /// `retry_ms`, when the relay says, is when to ask again if no release comes first.
+    Denied { scope: Scope, holder: PeerId, retry_ms: Option<u64> },
     /// A scope this client held, or was refused, is free or no longer held. `reason` says why
     /// and `seq` is the step op's sequence when the reason is [`ReleaseReason::Done`], when the
-    /// relay says (an older relay says neither).
-    Released { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64> },
+    /// relay says (an older relay says neither). `token` names the step grant that ended, when
+    /// the relay says: one older than the grant a client waits on is a late word on a step
+    /// already over.
+    Released { scope: Scope, reason: Option<ReleaseReason>, seq: Option<u64>, token: Option<u64> },
     /// Somebody else took `scope`. For a step, `kind` is what it is for (a short code, see
     /// [`crate::proto::step_kind`]), `token` the grant's fencing token that the step's op will
     /// carry ([`LockEvent::StepOrdered`]) and `lease_ms` how long the lock lasts at most; an
@@ -965,8 +969,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
     ///
     /// Past the room's [`StepCaps::max_bytes`] (the decoded update), a room that stages
     /// ([`StepCaps::multipart`]) gets it as [`ClientMsg::StagePart`]s and one
-    /// [`ClientMsg::Commit`]; any other room never sees it: the step is refused here as the
-    /// relay would refuse it, with [`LockEvent::Failed`] (code [`crate::STEP_TOO_LARGE`], the
+    /// [`ClientMsg::Commit`], up to [`StepCaps::max_total`] when the room names one. Any other
+    /// step, a room that does not stage, or past that total, never goes out: it is refused here
+    /// as the relay would refuse it, with [`LockEvent::Failed`] (code [`crate::STEP_TOO_LARGE`], the
     /// grant's token) and the run taken back ([`Work::Reset`]) at the next [`pump`](Self::pump),
     /// and this returns [`Error::Refused`].
     ///
@@ -989,7 +994,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
         else {
             return Err(Error::Refused("no step lock is held".to_owned()));
         };
-        let (max_bytes, multipart) = self.step_caps().map_or((0, false), |c| (usize::try_from(c.max_bytes).unwrap_or(usize::MAX), c.multipart));
+        let (max_bytes, multipart, max_total) = self.step_caps().map_or((0, false, None), |c| {
+            let bytes = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+            (bytes(c.max_bytes), c.multipart, c.max_total.map(bytes))
+        });
         let doc = self.sound_doc()?;
         let updates = edit(doc).map_err(refusal)?;
         if updates.is_empty() {
@@ -1017,10 +1025,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
         let kind = match (max_bytes, multipart) {
             (0, _) => Queued::Step,
             (max, _) if step.len() <= max => Queued::Step,
-            (max, true) => Queued::Staged { part_bytes: max },
-            (max, false) => {
+            // In parts, up to the most the room's parts may add up to (the one op a commit
+            // becomes); past it the relay would refuse the commit, so nothing is staged at all.
+            (max, true) if max_total.is_none_or(|total| step.len() <= total) => Queued::Staged { part_bytes: max },
+            (max, multipart) => {
                 // Never sent: the run is taken back as for the relay's own refusal.
-                let detail = format!("the step is {} bytes, more than the {max} this room takes", step.len());
+                let most = if multipart { max_total.unwrap_or(max) } else { max };
+                let detail = format!("the step is {} bytes, more than the {most} this room takes", step.len());
                 self.refuse_step(&scope, token, detail.clone());
                 return Err(Error::Refused(detail));
             }
@@ -1229,12 +1240,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// The relay refused the lock request for `scope` for now. Schedules it again and says so,
     /// or says it has been refused for now too often (or was never asked) and is refused.
     fn retry_lock(&mut self, scope: &str, retry_ms: Option<u64>) -> bool {
+        let now = now_ms();
         let Some(asked) = self.asked_locks.get_mut(scope) else { return false };
         if asked.tries >= LOCK_RETRIES || self.broken {
             return false;
         }
         let wait = retry_ms.map_or_else(|| (RETRY_FIRST * 2u32.pow(asked.tries)).min(RETRY_MOST), Duration::from_millis);
-        let now = now_ms();
         let at = now.map(|now| now + wait.as_secs_f64() * 1000.0);
         if let (Some(at), Some(first)) = (at, asked.first_at)
             && at - first > LOCK_RETRY_MOST_MS
@@ -2636,7 +2647,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
             }
             Effect::LockLost { scope, token } => self.lose_fence(&scope, token, work),
-            Effect::LockDropped { scope, reason, seq } => work.push(Work::Lock(LockEvent::Released { scope, reason, seq })),
+            Effect::LockDropped { scope, reason, seq, token } => work.push(Work::Lock(LockEvent::Released { scope, reason, seq, token })),
             Effect::RemoteLocks { .. } => {}
             Effect::LockBusy { scope, holder, kind, token, lease_ms } => {
                 work.push(Work::Lock(LockEvent::HeldByOther { scope, holder, kind, token, lease_ms }));
@@ -2652,9 +2663,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
             }
             Effect::StepOrdered { token, seq } => work.push(Work::Lock(LockEvent::StepOrdered { token, seq })),
             Effect::RoomCaps { step } => work.push(Work::RoomCaps { step }),
-            Effect::LockRefused { scope, holder } => {
+            Effect::LockRefused { scope, holder, retry_ms } => {
                 self.asked_locks.remove(&scope);
-                work.push(Work::Lock(LockEvent::Denied { scope, holder }));
+                work.push(Work::Lock(LockEvent::Denied { scope, holder, retry_ms }));
             }
             Effect::Roster { roster } => {
                 let me = self.wire.me().cloned();
@@ -2840,8 +2851,8 @@ mod tests {
         let b2 = || "B2".to_owned();
         hub.0.borrow_mut().1.extend([
             ServerMsg::LockGranted { doc: d(), scope: b2(), seq: Some(7), token: None, lease_ms: None },
-            ServerMsg::LockDenied { doc: d(), scope: "C3".to_owned(), holder: "bob".to_owned() },
-            ServerMsg::LockReleased { doc: d(), scope: b2(), reason: None, seq: None },
+            ServerMsg::LockDenied { doc: d(), scope: "C3".to_owned(), holder: "bob".to_owned(), retry_ms: None },
+            ServerMsg::LockReleased { doc: d(), scope: b2(), reason: None, seq: None, token: None },
             ServerMsg::PresenceLock { doc: d(), scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
         ]);
         let events: Vec<LockEvent> = live
@@ -2856,8 +2867,8 @@ mod tests {
             events,
             vec![
                 LockEvent::Granted { scope: b2(), seq: Some(7), token: None, lease_ms: None },
-                LockEvent::Denied { scope: "C3".to_owned(), holder: "bob".to_owned() },
-                LockEvent::Released { scope: b2(), reason: None, seq: None },
+                LockEvent::Denied { scope: "C3".to_owned(), holder: "bob".to_owned(), retry_ms: None },
+                LockEvent::Released { scope: b2(), reason: None, seq: None, token: None },
                 LockEvent::HeldByOther { scope: "D4".to_owned(), holder: "carol".to_owned(), kind: None, token: None, lease_ms: None },
             ]
         );
@@ -2886,7 +2897,7 @@ mod tests {
         hub.0.borrow_mut().1.push(joined_msg());
         live.pump();
         let before = live.notices.clone();
-        hub.0.borrow_mut().1.push(ServerMsg::LockDenied { doc: "d".to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned() });
+        hub.0.borrow_mut().1.push(ServerMsg::LockDenied { doc: "d".to_owned(), scope: "B2".to_owned(), holder: "bob".to_owned(), retry_ms: None });
         live.pump();
         assert_eq!(live.notices, before);
     }
@@ -4211,7 +4222,13 @@ mod tests {
         hub.deliver(ordered_op(1, local, step.clone(), Some(4)));
         live.pump();
         assert_eq!(sent_submits(&hub).len(), 1, "the later edit went out before the release");
-        hub.deliver(ServerMsg::LockReleased { doc: "d".to_owned(), scope: STEP_SCOPE.to_owned(), reason: Some(ReleaseReason::Done), seq: Some(1) });
+        hub.deliver(ServerMsg::LockReleased {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            reason: Some(ReleaseReason::Done),
+            seq: Some(1),
+            token: None,
+        });
         live.pump();
         // The app gives the lock back on the step answer (craft-live does it at `Ordered`).
         live.unlock(STEP_SCOPE).unwrap();

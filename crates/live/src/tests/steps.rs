@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use craft_collab::{ClientMsg, Fence, Hub, ServerMsg, TextPayload};
 
 use super::{Engine, Window, seed};
-use crate::step::{DRAIN_MS, HolderPhase, ORDER_SLACK_MS, WATCHDOG_EXTRA_MS};
-use crate::testing::STEP_SLOW_LEASE_MS;
+use crate::step::{DRAIN_MS, FENCE_MARGIN_MS, GIVE_UP_MS, HolderPhase, MIN_ROUND_TRIP_MS, ORDER_SLACK_MS, WATCHDOG_EXTRA_MS};
+use crate::testing::{MemHub, STEP_CLAIM_WINDOW_MS, STEP_SLOW_LEASE_MS};
 use crate::testing::{MemRelay, ROOM, STEP_LEASE_MS};
 use crate::{Access, LiveEditing, LiveStatus, LockAnswer, Release, Resume, SERVICE_UID, SendError, StepEvent, StepFailure, StepSent, StepUndo};
 
@@ -21,6 +21,9 @@ impl Clock {
     fn advance(&self, ms: f64) {
         *self.0.lock().unwrap() += ms;
     }
+    fn now(&self) -> f64 {
+        *self.0.lock().unwrap()
+    }
     fn boxed(&self) -> Box<dyn FnMut() -> f64 + Send> {
         let at = self.0.clone();
         Box::new(move || *at.lock().unwrap())
@@ -29,11 +32,16 @@ impl Clock {
 
 /// A window whose handshake named `caps`, on the shared clock.
 fn join_caps(relay: &MemRelay, clock: &Clock, uid: &str, access: Access, caps: &[&str]) -> Window {
+    join_with_hub(relay, clock, uid, access, caps).0
+}
+
+/// [`join_caps`], with a handle on the window's link (to put a message in it).
+fn join_with_hub(relay: &MemRelay, clock: &Clock, uid: &str, access: Access, caps: &[&str]) -> (Window, MemHub) {
     let hub = relay.connect_with_caps(uid, &format!("{uid} name"), access == Access::Edit, caps);
-    let mut le = LiveEditing::start(hub, ROOM, seed().as_slice(), access).unwrap();
+    let mut le = LiveEditing::start(hub.clone(), ROOM, seed().as_slice(), access).unwrap();
     le.set_clock(clock.boxed());
     let engine = Engine { doc: seed().into_iter().map(|b| (b.id, b.text)).collect(), ..Engine::default() };
-    Window { engine, le }
+    (Window { engine, le }, hub)
 }
 
 /// An editor that takes part in steps.
@@ -128,6 +136,8 @@ impl Room {
     fn new() -> Room {
         let relay = MemRelay::with_steps();
         let clock = Clock::default();
+        let read = clock.clone();
+        relay.set_clock(move || read.now());
         let saver = saver(&relay, &clock);
         Room { relay, clock, saver }
     }
@@ -1016,6 +1026,7 @@ fn a_peer_resumes_only_once_the_released_step_is_applied() {
             scope: craft_collab::STEP_SCOPE.into(),
             reason: Some(craft_collab::ReleaseReason::Done),
             seq: Some(seq),
+            token: None,
         },
     );
     b.pump();
@@ -1070,7 +1081,8 @@ fn a_rejoin_after_the_send_waits_a_lease_for_the_resend() {
 #[test]
 fn a_catch_up_that_never_ends_does_not_hold_a_sent_step() {
     use crate::step::{Ctx, Feed, Out, Steps};
-    let caps = craft_collab::StepCaps { available: true, lease_ms: STEP_LEASE_MS, max_bytes: 1 << 20, reason: None, multipart: false, max_total: None };
+    let caps =
+        craft_collab::StepCaps { available: true, lease_ms: STEP_LEASE_MS, max_bytes: 1 << 20, reason: None, multipart: false, max_total: None };
     let ctx = |now: f64, caught_up: bool| Ctx {
         now,
         applied: 0,
@@ -1342,5 +1354,277 @@ fn the_drain_waits_for_the_own_backlog_before_the_step() {
     pump_all(&mut [&mut a, &mut b, &mut room.saver]);
     assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
     assert!(failures(&a.le.take_step_events()).is_empty());
+    same(&[&a, &b, &room.saver]);
+}
+
+// ---- the relay's step wire (R2), on the holder's and the peers' side ---------------------------
+
+/// Pump until `w` answers `Drained`, letting the clock run (an editor that never readies is
+/// waited for at most `DRAIN_MS`); its token.
+fn until_drained_in_time(clock: &Clock, w: &mut Window, others: &mut [&mut Window]) -> u64 {
+    for _ in 0..40 {
+        w.pump();
+        for o in others.iter_mut() {
+            o.pump();
+        }
+        while let Some(a) = w.le.step_poll() {
+            if let LockAnswer::Drained { token } = a {
+                return token;
+            }
+            assert!(!matches!(a, LockAnswer::Failed(_)), "the step failed: {a:?}");
+        }
+        clock.advance(100.0);
+    }
+    panic!("never drained: {:?}", w.le.holding());
+}
+
+fn denials(events: &[StepEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StepEvent::Denied { holder, .. } => Some(holder.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Duty (a), with (e): a step request denied naming the asker itself (the relay's bus kept its
+/// last step past its op) waits for that step to end: no "waiting for" its own name, no
+/// `Busy`, no `Denied` event. The kept step's `timeout` (the same token as its `done`) is the
+/// release it waits for; then it asks again and runs.
+#[test]
+fn a_denial_naming_itself_waits_for_its_own_step_to_end() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    room.relay.keep_next_done();
+    a.le.step_request("layout", false);
+    let t1 = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, "A").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token: t1 }));
+    assert_eq!(room.relay.holder(craft_collab::STEP_SCOPE).map(|(_, t)| t), Some(t1), "the bus did not keep the step");
+    assert_eq!(resumes(&b.le.take_step_events()), [Resume::Landed]);
+    a.le.take_step_events();
+
+    room.clock.advance(1_000.0);
+    a.le.step_request("table", false);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(!answers(&mut a).iter().any(|x| matches!(x, LockAnswer::Busy { .. })), "told to wait for itself");
+    assert_eq!(a.le.holding().map(|h| h.phase), Some(HolderPhase::Asking));
+    assert!(denials(&a.le.take_step_events()).is_empty(), "a Denied event named itself");
+
+    // The kept step's lease ends: `timeout` with its token. Alice asks again and runs.
+    room.relay.expire_step();
+    let t2 = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert!(t2 > t1);
+    run_step(&mut a, 2, "B").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token: t2 }));
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    // Bob, resumed on the first `done`, ignored its late `timeout`, paused once more and resumed.
+    assert_eq!(resumes(&b.le.take_step_events()), [Resume::Landed]);
+    same(&[&a, &b, &room.saver]);
+}
+
+/// Duty (b): a holder that gives up waiting for a grant says so with `unlock`, and the relay
+/// drops its place in the queue: the next asker after the release is granted at once instead of
+/// being told to wait for the one that gave up.
+#[test]
+fn giving_up_on_a_step_leaves_the_queue_so_nobody_waits_behind_it() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    let mut c = editor(&room.relay, &room.clock, "carol");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b, &mut c]);
+    // A slow step, so it outlasts bob's ten seconds.
+    a.le.step_request("refs", true);
+    let ta = until_drained(&mut a, &mut [&mut b, &mut c, &mut room.saver]);
+    b.le.step_request("table", false);
+    pump_all(&mut [&mut b]);
+    assert_eq!(answers(&mut b), [LockAnswer::Busy { holder: "alice name".to_owned() }]);
+    assert_eq!(room.relay.step_waiters().len(), 1);
+
+    room.clock.advance(GIVE_UP_MS + 1.0);
+    b.pump();
+    assert_eq!(answers(&mut b), [LockAnswer::Failed(StepFailure::GaveUp)]);
+    assert!(room.relay.step_waiters().is_empty(), "bob gave up and still holds a place");
+
+    run_step(&mut a, 1, "A").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut c, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token: ta }));
+    c.le.take_step_events();
+    c.le.step_request("table", false);
+    let tc = until_drained(&mut c, &mut [&mut a, &mut b, &mut room.saver]);
+    assert!(tc > ta);
+    assert!(denials(&c.le.take_step_events()).is_empty(), "carol was told to wait for bob, who had given up");
+}
+
+/// Duty (c): a denial with `retry_ms` (the step goes to a waiter that never claims it, so no
+/// release follows) is asked again after that time, well before the give-up.
+#[test]
+fn a_denial_with_retry_ms_is_asked_again_after_it() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut c = editor(&room.relay, &room.clock, "carol");
+    // Bob asks once, by hand, and never again (a tab that stopped asking).
+    let mut bob = room.relay.connect_with_caps("bob", "bob name", true, &[craft_collab::CAP_STEPS]);
+    pump_all(&mut [&mut room.saver, &mut a, &mut c]);
+    a.le.step_request("layout", false);
+    let ta = until_drained_in_time(&room.clock, &mut a, &mut [&mut c, &mut room.saver]);
+    bob.poll();
+    bob.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: Some("table".into()), slow: false }).unwrap();
+    assert!(bob.poll().iter().any(|m| matches!(m, ServerMsg::LockDenied { retry_ms: None, .. })), "bob was not queued");
+    run_step(&mut a, 1, "A").unwrap();
+    pump_all(&mut [&mut a, &mut c, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token: ta }));
+    let released = room.relay.step_released_at().expect("released");
+
+    room.clock.advance(500.0);
+    c.le.take_step_events();
+    c.le.step_request("table", false);
+    pump_all(&mut [&mut c, &mut a, &mut room.saver]);
+    assert_eq!(answers(&mut c), [LockAnswer::Busy { holder: "bob name".to_owned() }]);
+    assert_eq!(c.le.holding().map(|h| h.phase), Some(HolderPhase::Denied { holder: "bob name".to_owned() }));
+
+    // No release comes. Bob's claim lapses at the release plus the claim window; carol asks
+    // again then, by herself, and is granted.
+    room.clock.advance(STEP_CLAIM_WINDOW_MS - 500.0 - 1.0);
+    pump_all(&mut [&mut c, &mut a, &mut room.saver]);
+    assert!(matches!(c.le.holding().map(|h| h.phase), Some(HolderPhase::Denied { .. })), "asked again too early");
+    room.clock.advance(2.0);
+    let tc = until_drained_in_time(&room.clock, &mut c, &mut [&mut a, &mut room.saver]);
+    assert!(tc > ta);
+    assert!(room.clock.now() - released < GIVE_UP_MS / 2.0, "carol waited for her give-up");
+    assert!(room.relay.step_waiters().is_empty(), "bob's lapsed claim is still queued");
+}
+
+/// Duty (d): a window that joins while a step runs times its pause from the lease left
+/// (`Joined.locks[].lease_left_ms`), not from the whole lease.
+#[test]
+fn a_joiner_times_its_pause_from_the_lease_left() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    pump_all(&mut [&mut room.saver, &mut a]);
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut [&mut room.saver]);
+    room.clock.advance(6_000.0);
+    let mut c = editor(&room.relay, &room.clock, "carol");
+    for _ in 0..3 {
+        c.pump();
+    }
+    assert_eq!(c.le.paused().map(|p| p.lease_ms), Some(STEP_LEASE_MS - 6_000));
+    room.clock.advance(4_000.0 + WATCHDOG_EXTRA_MS - 1.0);
+    c.pump();
+    assert!(c.le.paused().is_some(), "resumed before the lease left was out");
+    room.clock.advance(1.0);
+    c.pump();
+    assert_eq!(resumes(&c.le.take_step_events()), [Resume::Watchdog]);
+}
+
+/// Duty (e): a `lock_released` naming a step already over (an older token) is ignored by a
+/// paused peer and by the holder of the step running now.
+#[test]
+fn a_late_release_of_a_step_already_over_is_ignored() {
+    let mut room = Room::new();
+    let (mut a, _) = join_with_hub(&room.relay, &room.clock, "alice", Access::Edit, &[craft_collab::CAP_STEPS]);
+    let (mut b, b_hub) = join_with_hub(&room.relay, &room.clock, "bob", Access::Edit, &[craft_collab::CAP_STEPS]);
+    let (mut c, c_hub) = join_with_hub(&room.relay, &room.clock, "carol", Access::Edit, &[craft_collab::CAP_STEPS]);
+    pump_all(&mut [&mut room.saver, &mut a, &mut b, &mut c]);
+    a.le.step_request("layout", false);
+    let t1 = until_drained(&mut a, &mut [&mut b, &mut c, &mut room.saver]);
+    run_step(&mut a, 1, "A").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut c, &mut room.saver]);
+    c.le.step_request("table", false);
+    let t2 = until_drained(&mut c, &mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.le.paused().map(|p| p.token), Some(t2));
+
+    // The relay's late word on alice's step, done long ago.
+    let late = || ServerMsg::LockReleased {
+        doc: ROOM.into(),
+        scope: craft_collab::STEP_SCOPE.into(),
+        reason: Some(craft_collab::ReleaseReason::Timeout),
+        seq: None,
+        token: Some(t1),
+    };
+    room.relay.inject(&b_hub, late());
+    room.relay.inject(&c_hub, late());
+    pump_all(&mut [&mut b, &mut c]);
+    assert_eq!(b.le.paused().map(|p| p.token), Some(t2), "bob resumed on a late release");
+    assert_eq!(c.le.holding().map(|h| h.phase), Some(HolderPhase::Running), "carol's step ended on a late release");
+
+    run_step(&mut c, 2, "C").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut c, &mut room.saver]);
+    assert!(answers(&mut c).contains(&LockAnswer::Ordered { token: t2 }));
+    assert!(failures(&c.le.take_step_events()).is_empty());
+    assert_eq!(resumes(&b.le.take_step_events()), [Resume::Landed, Resume::Landed]);
+    same(&[&a, &b, &c, &room.saver]);
+}
+
+/// Duty (f): a step whose command ran so long that less than the relay's fence margin
+/// (min(1 s, lease / 4)) plus a round trip is left is never sent: the lock goes back, the
+/// failure is `Timeout`, the engine's edit is put back. With that much left it goes.
+#[test]
+fn a_step_too_close_to_its_lease_end_is_given_back_unsent() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    let seq = room.relay.seq();
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    a.le.take_step_events();
+    room.clock.advance(STEP_LEASE_MS as f64 - FENCE_MARGIN_MS);
+    assert_eq!(run_step(&mut a, 1, "late"), Err(SendError::NotSent(StepFailure::Timeout)));
+    assert_eq!(a.line(1), "one", "the engine's edit was not put back");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq, "the late op was sent");
+    assert!(room.relay.holder(craft_collab::STEP_SCOPE).is_none(), "the lock was not given back");
+    assert!(!answers(&mut a).iter().any(|x| matches!(x, LockAnswer::Failed(_))), "told twice");
+    assert_eq!(failures(&a.le.take_step_events()), [StepFailure::Timeout]);
+    assert_eq!(resumes(&b.le.take_step_events()), [Resume::Released(Release::Unlocked)]);
+    same(&[&a, &b, &room.saver]);
+
+    // With the margin and a round trip left, the step goes and lands.
+    a.le.step_request("layout", false);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    room.clock.advance(STEP_LEASE_MS as f64 - FENCE_MARGIN_MS - MIN_ROUND_TRIP_MS - 100.0);
+    run_step(&mut a, 1, "in time").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    assert_eq!(b.line(1), "in time");
+}
+
+/// Duty (g): a room that stages names the most its parts may add up to (`max_total`); a step
+/// past it is refused here, `TooLarge`, before any part goes out.
+#[test]
+fn a_step_past_the_room_s_total_is_refused_before_any_part() {
+    let mut room = Room::new();
+    room.relay.set_step_terms(300, true);
+    room.relay.set_step_max_total(Some(600));
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    assert_eq!(a.le.live().step_caps().and_then(|c| c.max_total), Some(600));
+    let seq = room.relay.seq();
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert_eq!(run_step(&mut a, 1, &"y".repeat(1_000)), Err(SendError::Refused(StepFailure::TooLarge)));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.staged_parts(), (0, 0), "parts went out");
+    assert_eq!(room.relay.seq(), seq);
+    assert!(!answers(&mut a).iter().any(|x| matches!(x, LockAnswer::Failed(_))), "told twice");
+    assert_eq!(failures(&a.le.take_step_events()), [StepFailure::TooLarge]);
+    assert_eq!(a.line(1), "one", "not taken back");
+    same(&[&a, &b, &room.saver]);
+
+    // Within the total, a step in parts still lands.
+    a.le.step_request("table", false);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, &"z".repeat(400)).unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    assert!(room.relay.staged_parts().0 >= 2, "not staged");
     same(&[&a, &b, &room.saver]);
 }
