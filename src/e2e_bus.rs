@@ -9,9 +9,11 @@
 //! restarts. A replica that rejoins says how far it has applied, and the relay numbers the next
 //! op past that, so no replica drops it as a replay.
 //!
-//! Ignored by default; they need a throwaway Valkey in `REVIEW_VALKEY_URL`. The restart test
-//! also needs that Valkey's container name in `REVIEW_VALKEY_CONTAINER`, and stops and starts
-//! it.
+//! Ignored by default; they need a throwaway Valkey in `REVIEW_VALKEY_URL`. They share it with
+//! every other relay e2e suite run alongside, so a test here drops only its own relay's
+//! connection. The restart test stops and starts a Valkey, which no shared one survives: it
+//! runs only on a Valkey of its own, `REVIEW_VALKEY_RESTART_URL` in the container
+//! `REVIEW_VALKEY_RESTART_CONTAINER`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::time::Duration;
@@ -24,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::bus::{MAX_SEQ_CLAIM, MAX_SEQ_FLOOR, SEQ_RAISE_MARGIN};
-use crate::e2e_reconnect::{Harness, now, start, ticket, unique_room};
+use crate::e2e_reconnect::{Harness, now, start, start_at, ticket, unique_room};
 use crate::test_text::Replica;
 
 /// One socket speaking the wire directly.
@@ -148,15 +150,15 @@ async fn health_turns(h: &Harness, want: StatusCode, within: Duration) -> bool {
     }
 }
 
-/// Drop every client connection Valkey holds except the caller's, as a Valkey restart does to
-/// the relay's connection.
-async fn kill_bus_connections() {
+/// Drop this relay's own Valkey connection, as a Valkey restart does, and no other: the Valkey is
+/// shared with the other suites running alongside (review ruling b).
+async fn kill_bus_connections(h: &Harness) {
+    let id = h.relay.bus.lock().await.client_id().await;
     let url = std::env::var("REVIEW_VALKEY_URL").expect("REVIEW_VALKEY_URL");
     let client = redis::Client::open(url).expect("url");
     let mut admin = client.get_multiplexed_async_connection().await.expect("connects");
-    let killed: i64 =
-        redis::cmd("CLIENT").arg("KILL").arg("TYPE").arg("normal").arg("SKIPME").arg("yes").query_async(&mut admin).await.expect("kills");
-    assert!(killed > 0, "no connection was dropped");
+    let killed: i64 = redis::cmd("CLIENT").arg("KILL").arg("ID").arg(id).query_async(&mut admin).await.expect("kills");
+    assert!(killed > 0, "the relay's connection was not dropped");
 }
 
 fn docker(args: &[&str]) {
@@ -188,7 +190,7 @@ async fn the_bus_reconnects_after_valkey_drops_its_connection() {
     assert_eq!(crate::health(&h.relay).await.0, StatusCode::OK);
     let (_room, mut a, mut text, last) = three_edits(&h, "bus-drop").await;
 
-    kill_bus_connections().await;
+    kill_bus_connections(&h).await;
 
     assert!(health_turns(&h, StatusCode::OK, Duration::from_secs(5)).await, "health did not come back after the connection dropped");
     let seq = a.ordered(4, text.insert(0, "y")).await;
@@ -200,10 +202,10 @@ async fn the_bus_reconnects_after_valkey_drops_its_connection() {
 /// Health answers 503 while it is down and 200 within a few seconds of it coming back, and the
 /// next submit is ordered right after the last one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs REVIEW_VALKEY_URL and REVIEW_VALKEY_CONTAINER"]
+#[ignore = "needs REVIEW_VALKEY_RESTART_URL and REVIEW_VALKEY_RESTART_CONTAINER"]
 async fn health_and_ordering_survive_a_valkey_restart() {
-    let Ok(container) = std::env::var("REVIEW_VALKEY_CONTAINER") else { return };
-    let Some(h) = start().await else { return };
+    let (Ok(url), Ok(container)) = (std::env::var("REVIEW_VALKEY_RESTART_URL"), std::env::var("REVIEW_VALKEY_RESTART_CONTAINER")) else { return };
+    let h = start_at(&url, None, crate::room::TEXT_BYTES, crate::ROOM_GRACE).await;
     assert_eq!(crate::health(&h.relay).await.0, StatusCode::OK);
     let (_room, mut a, mut text, last) = three_edits(&h, "bus-restart").await;
 
