@@ -647,6 +647,13 @@ pub enum ServerMsg {
         lease_ms: Option<u64>,
     },
     /// Refused, with whoever holds it so the UI can say who.
+    ///
+    /// For [`STEP_SCOPE`], steps go in order (step design 12.2): while no step runs, `holder` may
+    /// name the next waiter rather than a holder, and the step goes to that waiter first. Such a
+    /// refusal may also carry `retry_ms` (optional; not read by this type yet), how long until
+    /// that waiter's claim on the step lapses: a client asks again then, since no
+    /// [`ServerMsg::LockReleased`] follows when the waiter never claims it. `holder` naming the
+    /// asker itself means a step of its own is still ending: ask again on its release.
     LockDenied { doc: DocId, scope: Scope, holder: PeerId },
     LockReleased {
         doc: DocId,
