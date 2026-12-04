@@ -356,8 +356,10 @@ struct Fenced {
     /// was a checkpoint snapshot, which a take-back replays under the state item cap.
     log: Vec<(Vec<u8>, bool)>,
     log_bytes: usize,
-    /// Edits made under the fence and not sent yet, oldest first.
-    queue: Vec<Vec<u8>>,
+    /// Edits made under the fence and not sent yet, oldest first, each with what it is: a
+    /// plain edit (merged with its neighbours on the way out) or a step's one update
+    /// ([`Live::step_edit`]), which goes alone.
+    queue: Vec<(Vec<u8>, Queued)>,
     /// The one fenced submit sent and not answered yet.
     inflight: Option<InFlight>,
     /// Every counter a submit under this fence went out with: a refusal of any of them as
@@ -399,9 +401,23 @@ struct Parked {
     refreshed_at: Option<f64>,
 }
 
+/// What a queued edit under a fence is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Queued {
+    /// A plain edit: merged with the plain edits next to it.
+    Edit,
+    /// A step's whole edit as one update: one fenced submit of its own.
+    Step,
+    /// A step past [`StepCaps::max_bytes`] in a room that stages: sent as
+    /// [`ClientMsg::StagePart`]s of at most `max_bytes` each, then one [`ClientMsg::Commit`].
+    Staged { part_bytes: usize },
+}
+
 /// The fenced submit in flight.
 struct InFlight {
     update: Vec<u8>,
+    /// How it went out: plain or a step as one submit, or staged.
+    kind: Queued,
     /// Every counter it was sent under, oldest first. A rejoin sends it again under a new one,
     /// and the relay's order for an old one can still arrive in the rejoin's catch-up (it was
     /// ordered just before the link dropped), which counts as its order too.
@@ -596,6 +612,8 @@ pub struct Live<H, R: Replica = LiveDoc> {
     grants: std::collections::HashMap<Scope, u64>,
     /// Unmerged local states taken before a drop, for [`Work::Unmerged`] at the next pump's front.
     unmerged: Vec<(Vec<u8>, usize)>,
+    /// Work raised outside a pump ([`Live::step_edit`] refusing a step), for the next pump.
+    deferred: Vec<Work<R::Change>>,
     /// The join being handled lost the room's history: take the space it grants, even though
     /// this replica already has one.
     adopt_space: bool,
@@ -661,6 +679,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             fence: None,
             grants: std::collections::HashMap::new(),
             unmerged: Vec::new(),
+            deferred: Vec::new(),
             adopt_space: false,
             told_damaged: false,
             notices: Vec::new(),
@@ -787,7 +806,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn past_bound(&self, times: usize) -> bool {
         let bytes = if self.hub.connected() { MAX_UNCONFIRMED_BYTES } else { OFFLINE_MAX_BYTES };
         let (fenced, fenced_bytes) = self.fence.as_ref().map_or((0, 0), |f| {
-            let parts = f.queue.iter().chain(&f.held_back).chain(f.inflight.as_ref().map(|i| &i.update));
+            let parts = f.queue.iter().map(|(u, _)| u).chain(&f.held_back).chain(f.inflight.as_ref().map(|i| &i.update));
             (f.outstanding(), parts.map(Vec::len).sum::<usize>())
         });
         self.unconfirmed.len() + fenced >= MAX_UNCONFIRMED_EDITS.saturating_mul(times)
@@ -876,6 +895,80 @@ impl<H: Hub, R: Replica> Live<H, R> {
     {
         self.backstop()?;
         self.edit_unbounded(edit)
+    }
+
+    /// Make a step under the step lock ([`STEP_SCOPE`], fenced): `edit` makes the whole step,
+    /// in as many transactions as it likes (body edits and [`LiveDoc::set_extras`] alike, made
+    /// [`untracked`](LiveDoc::untracked) by the app so undo never splits it), and every update
+    /// it returns is merged into **one** update, never chunked, which leaves as one fenced
+    /// submit: the relay orders it as the step's one op.
+    ///
+    /// Plain edits made under the lock before the step go first, merged among themselves but
+    /// never with the step, so the step's op holds the step and nothing else. The step is one
+    /// run of this replica's clocks (its transactions follow each other), so it never spans a
+    /// hole.
+    ///
+    /// Past the room's [`StepCaps::max_bytes`] (the decoded update), a room that stages
+    /// ([`StepCaps::multipart`]) gets it as [`ClientMsg::StagePart`]s and one
+    /// [`ClientMsg::Commit`]; any other room never sees it: the step is refused here as the
+    /// relay would refuse it, with [`LockEvent::Failed`] (code [`crate::STEP_TOO_LARGE`], the
+    /// grant's token) and the run taken back ([`Work::Reset`]) at the next [`pump`](Self::pump),
+    /// and this returns [`Error::Refused`].
+    ///
+    /// Refused before `edit` runs, with nothing changed, unless this replica holds a live step
+    /// grant ([`fence`](Self::fence) on [`STEP_SCOPE`]).
+    pub fn step_edit<F>(&mut self, edit: F) -> Result<()>
+    where
+        F: FnOnce(&mut R) -> std::result::Result<Vec<Vec<u8>>, LiveError>,
+    {
+        self.backstop()?;
+        let Some((scope, token)) =
+            self.fence.as_ref().filter(|f| f.scope == STEP_SCOPE && !f.dead && !f.unlocked).map(|f| (f.scope.clone(), f.token))
+        else {
+            return Err(Error::Refused("no step lock is held".to_owned()));
+        };
+        let (max_bytes, multipart) = self.step_caps().map_or((0, false), |c| (usize::try_from(c.max_bytes).unwrap_or(usize::MAX), c.multipart));
+        let doc = self.sound_doc()?;
+        let updates = edit(doc).map_err(refusal)?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.edited = true;
+        let step = match updates.as_slice() {
+            [one] => one.clone(),
+            many => yrs::merge_updates_v1(many.iter().map(Vec::as_slice)).map_err(|e| Error::malformed("client", e.to_string()))?,
+        };
+        let kind = match (max_bytes, multipart) {
+            (0, _) => Queued::Step,
+            (max, _) if step.len() <= max => Queued::Step,
+            (max, true) => Queued::Staged { part_bytes: max },
+            (max, false) => {
+                // Never sent: the run is taken back as for the relay's own refusal.
+                let detail = format!("the step is {} bytes, more than the {max} this room takes", step.len());
+                let mut work = Vec::new();
+                if let Some(f) = self.fence.as_mut() {
+                    f.owed_back = true;
+                    f.told = true;
+                    f.refused = true;
+                }
+                log::info!("collab: {detail}; taking it back");
+                work.push(Work::Lock(LockEvent::Failed {
+                    scope: scope.clone(),
+                    code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
+                    detail: detail.clone(),
+                    reason: None,
+                    retry_ms: None,
+                    token: Some(token),
+                }));
+                self.lose_fence(&scope, token, &mut work);
+                self.deferred.extend(work);
+                return Err(Error::Refused(detail));
+            }
+        };
+        if let Some(f) = self.fence.as_mut() {
+            f.queue.push((step, kind));
+        }
+        self.send_fenced()
     }
 
     /// [`Live::edit_all`] without the bound, for what the app writes in answer to remote changes
@@ -1184,7 +1277,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.was_connected = now;
         self.been_connected |= now;
 
-        let mut work = Vec::new();
+        let mut work = std::mem::take(&mut self.deferred);
         for msg in self.hub.poll() {
             if let (Some(code), ServerMsg::Error { detail, .. }) = (msg.refuses_connection(), &msg) {
                 log::warn!("collab: the relay refused the connection ({code}): {detail}");
@@ -1419,7 +1512,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Some(f) => {
                 // Under the lock: queued, and sent once the edit before it is ordered. Under a
                 // dead fence it is never sent, and is taken back with the run.
-                f.queue.push(update.to_vec());
+                f.queue.push((update.to_vec(), Queued::Edit));
                 if f.dead {
                     f.owed_back = true;
                 }
@@ -1435,20 +1528,30 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if f.dead || f.inflight.is_some() || f.queue.is_empty() || self.broken {
             return Ok(());
         }
-        let queue = std::mem::take(&mut f.queue);
+        let mut queue = std::mem::take(&mut f.queue);
         let fence = f.fence();
-        let mut chunks = self.chunked(queue).into_iter();
-        let Some(first) = chunks.next() else { return Ok(()) };
+        // A step goes alone, as it was made. The plain edits before it go first, merged where
+        // they fit, and never with the step: its op is the step and nothing else.
+        let (first, kind) = if queue[0].1 == Queued::Edit {
+            let plain = queue.iter().position(|(_, k)| *k != Queued::Edit).unwrap_or(queue.len());
+            let rest = queue.split_off(plain);
+            let mut chunks = self.chunked(queue.into_iter().map(|(u, _)| u)).into_iter();
+            let Some(first) = chunks.next() else { return Ok(()) };
+            queue = chunks.map(|c| (c, Queued::Edit)).chain(rest).collect();
+            (first, Queued::Edit)
+        } else {
+            queue.remove(0)
+        };
         if let Some(f) = self.fence.as_mut() {
-            f.queue = chunks.collect();
+            f.queue = queue;
         }
-        let local = self.send_with(&first, Some(fence));
+        let local = self.send_fenced_one(&first, kind, fence);
         // Kept unless it never left for good (too large: the replica broke, and the fence went
         // with it). One the hub could not send goes again after the backoff, or on the rejoin.
         if let Some(f) = self.fence.as_mut() {
             let locals: Vec<u64> = local.as_ref().ok().copied().flatten().into_iter().collect();
             f.sent.extend(locals.iter().copied());
-            f.inflight = Some(InFlight { update: first, locals });
+            f.inflight = Some(InFlight { update: first, kind, locals });
             if local.is_err() {
                 f.retry = true;
                 if self.retry_at.is_none() {
@@ -1464,10 +1567,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// counter: after a rejoin, or once a refusal for now has waited out its backoff.
     fn resend_fenced(&mut self) {
         let Some(f) = self.fence.as_mut() else { return };
-        let Some(update) = f.inflight.as_ref().map(|i| i.update.clone()) else { return };
+        let Some((update, kind)) = f.inflight.as_ref().map(|i| (i.update.clone(), i.kind)) else { return };
         f.retry = false;
         let fence = f.fence();
-        match self.send_with(&update, Some(fence)) {
+        match self.send_fenced_one(&update, kind, fence) {
             Ok(Some(local)) => {
                 if let Some(f) = self.fence.as_mut() {
                     f.sent.insert(local);
@@ -1488,6 +1591,22 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
             }
         }
+    }
+
+    /// Send one edit under `fence` as `kind` says: one submit, or a staged step's parts and its
+    /// commit (sent again whole on a retry or a rejoin: the relay drops parts the commit did not
+    /// order). Returns the counter the relay will echo.
+    fn send_fenced_one(&mut self, update: &[u8], kind: Queued, fence: Fence) -> Result<Option<u64>> {
+        let Queued::Staged { part_bytes } = kind else { return self.send_with(update, Some(fence)) };
+        let parts: Vec<&[u8]> = update.chunks(part_bytes.max(1)).collect();
+        let of = u32::try_from(parts.len()).map_err(|_| Error::Refused("a step in too many parts".to_owned()))?;
+        for (n, part) in (1..=of).zip(parts) {
+            let msg = ClientMsg::StagePart { doc: self.wire.doc().to_owned(), grant: fence.token, n, of, bytes: update_to_wire(part) };
+            self.hub.send(msg)?;
+        }
+        let (local, commit) = self.wire.commit(fence.token);
+        self.hub.send(commit)?;
+        Ok(Some(local))
     }
 
     /// Send one local update, fenced or free. A free one is tracked in [`Live::unconfirmed`]
@@ -3654,6 +3773,251 @@ mod tests {
             assert!(!b.needs_resync());
             assert_eq!(text_of(&b), text_of(&a), "the peer is stuck behind updates it holds");
         }
+    }
+
+    // ---- The step send path (`Live::step_edit`) ------------------------------------------------
+
+    /// A replica joined as client 1 in a room whose step terms are `max_bytes` and `multipart`,
+    /// holding the step lock under grant 4.
+    fn stepping(max_bytes: u64, multipart: bool) -> (Flaky, Live<Flaky>) {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes, multipart, ..StepCaps::default() }),
+        });
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        assert_eq!(live.fence().map(|f| f.token), Some(4));
+        (hub, live)
+    }
+
+    /// A step in two transactions: a body edit and an extras write.
+    fn two_part_step(d: &mut LiveDoc) -> std::result::Result<Vec<Vec<u8>>, LiveError> {
+        d.untracked(|d| {
+            let body = d.insert_text(1, 0, "> ", &Map::new())?;
+            let extras = d.set_extras(&[("sect", Some("{\"n\":1}"))])?;
+            Ok(vec![body, extras])
+        })
+    }
+
+    /// Every submit sent, with its fence.
+    fn sent_submits(hub: &Flaky) -> Vec<(u64, Value, Option<Fence>)> {
+        hub.0
+            .borrow()
+            .sent
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::Submit { local, params, fence, .. } => Some((*local, params.clone(), fence.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ordered_op(seq: u64, local: u64, params: Value, step: Option<u64>) -> ServerMsg {
+        ServerMsg::Op {
+            doc: "d".to_owned(),
+            seq,
+            origin: "p1".to_owned(),
+            local: Some(local),
+            command: CRDT_TEXT.to_owned(),
+            params,
+            scope: None,
+            step,
+        }
+    }
+
+    /// A fresh peer that applies `ops` in order.
+    fn peer_after(ops: &[Value]) -> LiveDoc {
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(2).unwrap();
+        for params in ops {
+            for u in updates_of(params) {
+                b.apply(&u).unwrap();
+            }
+        }
+        b
+    }
+
+    /// A step made of two transactions leaves as one fenced submit carrying one update.
+    #[test]
+    fn a_two_transaction_step_leaves_as_one_submit() {
+        let (hub, mut live) = stepping(1 << 20, false);
+        live.step_edit(two_part_step).unwrap();
+        let sent = sent_submits(&hub);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].2.as_ref().map(|f| (f.scope.as_str(), f.token)), Some((STEP_SCOPE, 4)));
+        assert_eq!(updates_of(&sent[0].1).len(), 1, "the step went as several updates");
+        let b = peer_after(&[sent[0].1.clone()]);
+        assert_eq!(text_of(&b), "> hello");
+        assert_eq!(b.extra("sect").as_deref(), Some("{\"n\":1}"));
+        // Ordered: the run is done, nothing is owed or sent again.
+        hub.deliver(ordered_op(1, sent[0].0, sent[0].1.clone(), Some(4)));
+        live.pump();
+        std::thread::sleep(Duration::from_millis(300));
+        live.pump();
+        assert_eq!(sent_submits(&hub).len(), 1);
+    }
+
+    /// Plain edits made under the lock before the step go first, and never in the step's submit.
+    #[test]
+    fn a_step_goes_alone_after_the_edits_queued_before_it() {
+        let (hub, mut live) = stepping(1 << 20, false);
+        live.edit(|d| d.insert_text(1, 5, " a", &Map::new())).unwrap();
+        live.edit(|d| d.insert_text(1, 7, " b", &Map::new())).unwrap();
+        live.step_edit(two_part_step).unwrap();
+        assert_eq!(sent_submits(&hub).len(), 1, "more than one submit in flight under the fence");
+        let mut ordered = Vec::new();
+        for seq in 1..=3 {
+            let sent = sent_submits(&hub);
+            assert_eq!(sent.len(), usize::try_from(seq).unwrap(), "{sent:?}");
+            let (local, params, _) = sent.last().cloned().unwrap();
+            ordered.push(params.clone());
+            hub.deliver(ordered_op(seq, local, params, (seq == 3).then_some(4)));
+            live.pump();
+        }
+        assert_eq!(sent_submits(&hub).len(), 3);
+        // The second submit is the plain edit alone: no step content in it.
+        let before_step = peer_after(&ordered[..2]);
+        assert_eq!(text_of(&before_step), "hello a b");
+        assert_eq!(before_step.extra("sect"), None, "the step went out with the plain edits");
+        let after = peer_after(&ordered);
+        assert_eq!(text_of(&after), "> hello a b");
+        assert_eq!(updates_of(&ordered[2]).len(), 1);
+    }
+
+    /// A free edit waiting to be sent again (refused for now before the grant) does not touch
+    /// the step: the step leaves as one submit, the edit goes again on its own, and a peer that
+    /// applies everything the room ordered ends with the author's document.
+    #[test]
+    fn a_step_is_one_submit_while_a_resend_is_pending() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps { doc: "d".to_owned(), step: Some(StepCaps { available: true, max_bytes: 1 << 20, ..StepCaps::default() }) });
+        live.pump();
+        live.edit(|d| d.insert_text(1, 5, "!", &Map::new())).unwrap();
+        let free = sent_submits(&hub);
+        hub.deliver(refusal(free[0].0, RETRY));
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        live.step_edit(two_part_step).unwrap();
+        let step: Vec<_> = sent_submits(&hub).into_iter().filter(|s| s.2.is_some()).collect();
+        assert_eq!(step.len(), 1, "{step:?}");
+        assert_eq!(updates_of(&step[0].1).len(), 1);
+        let mut ordered = vec![step[0].1.clone()];
+        hub.deliver(ordered_op(1, step[0].0, step[0].1.clone(), Some(4)));
+        live.pump();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(25));
+            live.pump();
+            if sent_submits(&hub).len() > 2 {
+                break;
+            }
+        }
+        let all = sent_submits(&hub);
+        assert_eq!(all.len(), 3, "the refused edit was not sent again on its own: {all:?}");
+        assert!(all[2].2.is_none(), "the refused free edit went under the fence");
+        ordered.push(all[2].1.clone());
+        hub.deliver(ordered_op(2, all[2].0, all[2].1.clone(), None));
+        live.pump();
+        assert_eq!(live.unconfirmed_edits(), 0);
+        assert_eq!(text_of(&peer_after(&ordered)), "> hello!");
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("> hello!"));
+    }
+
+    /// Past `max_bytes` in a room that does not stage, the step never leaves: it is refused
+    /// here as the relay would refuse it, with the grant's token, and the run is taken back.
+    #[test]
+    fn a_step_past_max_bytes_is_refused_here_where_the_room_does_not_stage() {
+        let (hub, mut live) = stepping(8, false);
+        assert!(live.step_edit(two_part_step).is_err());
+        assert!(sent_submits(&hub).is_empty(), "a step past max_bytes was sent");
+        let work = live.pump();
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+        assert_eq!(live.doc().and_then(|d| d.extra("sect")), None);
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// Past `max_bytes` where the room stages: parts of at most `max_bytes`, in order, then one
+    /// commit whose counter the relay's op echoes. The parts make the step's one update.
+    #[test]
+    fn a_step_past_max_bytes_is_staged_where_the_room_stages() {
+        let (hub, mut live) = stepping(16, true);
+        live.step_edit(two_part_step).unwrap();
+        assert!(sent_submits(&hub).is_empty(), "a staged step was also submitted");
+        let sent = hub.0.borrow().sent.clone();
+        let mut whole = Vec::new();
+        let mut commit = None;
+        let mut parts = 0;
+        for m in &sent {
+            match m {
+                ClientMsg::StagePart { grant, n, of, bytes, .. } => {
+                    assert_eq!(*grant, 4);
+                    parts += 1;
+                    assert_eq!(*n, parts);
+                    assert!(*n <= *of);
+                    let part = update_from_wire(bytes).unwrap();
+                    assert!(part.len() <= 16);
+                    whole.extend(part);
+                }
+                ClientMsg::Commit { grant, local, .. } => {
+                    assert_eq!(*grant, 4);
+                    assert_eq!(commit.replace(local.unwrap()), None, "two commits");
+                }
+                _ => {}
+            }
+        }
+        assert!(parts > 1, "{sent:?}");
+        let local = commit.expect("no commit");
+        let params = serde_json::to_value(TextPayload::new(&whole)).unwrap();
+        let b = peer_after(std::slice::from_ref(&params));
+        assert_eq!(text_of(&b), "> hello");
+        assert_eq!(b.extra("sect").as_deref(), Some("{\"n\":1}"));
+        hub.deliver(ordered_op(1, local, params, Some(4)));
+        let work = live.pump();
+        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::StepOrdered { token: 4, seq: 1 }))), "{work:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        live.pump();
+        assert_eq!(hub.0.borrow().sent.len(), sent.len(), "the step was sent again after its commit was ordered");
+    }
+
+    /// A step needs the step lock: refused with nothing changed otherwise.
+    #[test]
+    fn a_step_needs_the_step_lock() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        live.pump();
+        assert!(live.step_edit(two_part_step).is_err());
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+        assert!(hub.0.borrow().sent.is_empty());
     }
 
     /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of

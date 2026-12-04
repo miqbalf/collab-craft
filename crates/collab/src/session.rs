@@ -268,6 +268,15 @@ impl Session {
         msg
     }
 
+    /// Order a step staged in parts under `grant` (the fencing token): a [`ClientMsg::Commit`]
+    /// with a fresh `local`, tracked as a submit is, so the op it echoes is confirmed and not
+    /// applied twice.
+    pub fn commit(&mut self, grant: u64) -> (u64, ClientMsg) {
+        self.local += 1;
+        self.inflight.insert(self.local);
+        (self.local, ClientMsg::Commit { doc: self.doc.clone(), grant, local: Some(self.local) })
+    }
+
     /// Offer a CRDT operation. Always lock-free: `scope` is omitted even if the
     /// caller would have named a region. Use this for [`crate::CRDT_TEXT`] and
     /// other `crdt.*` commands.
