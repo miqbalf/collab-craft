@@ -114,8 +114,9 @@ pub struct YReplica {
     /// integrates an update past a gap in a client's clocks with a placeholder and then mixes up
     /// later updates that overlap it, and merges held updates with different content under the
     /// same clock (both panic). So yrs only ever sees an update it can integrate whole.
-    /// Each with the id it waits for: it is looked at again once the state vector passes it.
-    waiting: Vec<(Vec<u8>, (u64, u32))>,
+    /// Each with the id it waits for: it is looked at again once the state vector passes it;
+    /// and with the clock ranges its blocks write ([`YReplica::unblock`]).
+    waiting: Vec<(Vec<u8>, (u64, u32), Held)>,
     /// Parents of recently checked items, for the next check (see the `fits` module).
     seen: crate::fits::Seen,
     /// The document's state vector just after each undo whose step is still on the redo stack,
@@ -264,7 +265,7 @@ impl YReplica {
             Ready::TooLarge => return Err(LiveError::TooLarge),
             Ready::Waiting(need) => {
                 self.wait(update, need);
-                return Ok(());
+                return self.unblock(need);
             }
             Ready::Now => {}
         }
@@ -280,9 +281,53 @@ impl YReplica {
         applied
     }
 
+    /// The update just put in `waiting` needs `need`, which may sit in another waiting update
+    /// that in turn needs this one: a peer that sent its own edits again merged across a hole
+    /// (an edit of its own the room ordered alone, between them). The merge has a hole there and
+    /// waits on that edit, which waits on the merge's first part, so neither ever lands. Every
+    /// client before collab-craft's fix to `Live::chunked` sends such merges after a submit
+    /// refused for now.
+    ///
+    /// So the waiting updates that hold what the set needs are merged into it, one at a time,
+    /// up to [`MAX_UNBLOCK`] of them, until the merge is ready, then applied as one. A merge
+    /// joins only content that is already here, so it changes nothing the parts would not; a
+    /// set that never becomes ready is left waiting as it was.
+    fn unblock(&mut self, mut need: (u64, u32)) -> Result<(), LiveError> {
+        let Some(last) = self.waiting.len().checked_sub(1) else { return Ok(()) };
+        let mut set = vec![last];
+        for _ in 0..MAX_UNBLOCK {
+            let holder = self.waiting.iter().enumerate().position(|(i, (_, _, held))| !set.contains(&i) && holds(held, need));
+            let Some(i) = holder else { return Ok(()) };
+            set.push(i);
+            let Ok(merged) = yrs::merge_updates_v1(set.iter().map(|i| self.waiting[*i].0.as_slice())) else { return Ok(()) };
+            match readiness(&self.doc, &merged, &mut self.seen, crate::fits::MAX_STATE_ITEMS) {
+                Ready::Waiting(next) => need = next,
+                Ready::Refused | Ready::TooLarge => return Ok(()),
+                Ready::Now => {
+                    log::info!("collab: {} waiting updates held each other back; applied together", set.len());
+                    set.sort_unstable();
+                    for i in set.into_iter().rev() {
+                        self.waiting.remove(i);
+                    }
+                    let applied = self.apply_now(&merged);
+                    if self.damaged {
+                        return applied;
+                    }
+                    self.release()?;
+                    if self.waiting.is_empty() && !self.doc.transact().has_missing_updates() {
+                        self.held = 0;
+                        self.held_bytes = 0;
+                    }
+                    return applied;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Keep `update` until what it needs has landed.
     fn wait(&mut self, update: &[u8], need: (u64, u32)) {
-        self.waiting.push((update.to_vec(), need));
+        self.waiting.push((update.to_vec(), need, held_by(update)));
         self.held += 1;
         self.held_bytes += update.len();
         if self.held > MAX_PENDING_UPDATES || self.held_bytes > MAX_PENDING_BYTES {
@@ -305,15 +350,15 @@ impl YReplica {
                 return Ok(());
             }
             let mut keep = Vec::new();
-            for (u, need) in std::mem::take(&mut self.waiting) {
+            for (u, need, held) in std::mem::take(&mut self.waiting) {
                 // Only what the state vector has passed the need of can have changed.
                 if now.get(&ClientID::new(need.0)) <= need.1 {
-                    keep.push((u, need));
+                    keep.push((u, need, held));
                     continue;
                 }
                 // Already read under its cap when it arrived.
                 match readiness(&self.doc, &u, &mut self.seen, crate::fits::MAX_STATE_ITEMS) {
-                    Ready::Waiting(need) => keep.push((u, need)),
+                    Ready::Waiting(need) => keep.push((u, need, held)),
                     Ready::Refused | Ready::TooLarge => log::warn!("collab: a waiting update does not fit the document; dropped"),
                     Ready::Now => {
                         let applied = self.apply_now(&u);
@@ -652,6 +697,25 @@ fn integrate_checked(doc: &Doc, update: &[u8], checked: bool, seen: &mut crate::
             Err(Integrate::Panicked)
         }
     }
+}
+
+/// The most waiting updates [`YReplica::unblock`] merges into one set.
+const MAX_UNBLOCK: usize = 16;
+
+/// The clock ranges a waiting update's blocks write: client, start, end (exclusive).
+type Held = Vec<(u64, u32, u32)>;
+
+/// [`Held`] for `update`; nothing when the walk cannot read it.
+fn held_by(update: &[u8]) -> Held {
+    let shape = std::panic::catch_unwind(|| crate::walk::read(update)).ok().flatten();
+    shape
+        .map(|s| s.blocks.iter().flat_map(|(client, ranges)| ranges.iter().map(|(start, end)| (*client, *start, *end))).collect())
+        .unwrap_or_default()
+}
+
+/// Whether a waiting update writing `held` writes the block of `need` (a client and a clock).
+fn holds(held: &[(u64, u32, u32)], need: (u64, u32)) -> bool {
+    held.iter().any(|(client, start, end)| *client == need.0 && *start <= need.1 && need.1 < *end)
 }
 
 /// Whether an update can go to yrs now.
