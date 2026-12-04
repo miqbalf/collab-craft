@@ -3473,6 +3473,30 @@ mod tests {
         assert_a_peer_catches_up(&ordered, &a);
     }
 
+    /// The receiver's side, for peers from before the fix that still send such merges: a merge
+    /// of U1 and U3 across U2, which the room ordered alone, applied in either order with U2,
+    /// lands whole.
+    #[test]
+    fn a_merge_across_an_ordered_edit_from_an_old_peer_is_applied() {
+        let mut a = LiveDoc::seeded(&[block()]).unwrap();
+        a.set_client(1).unwrap();
+        let u1 = a.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let u2 = a.insert_text(1, 9, " two", &Map::new()).unwrap();
+        let u3 = a.insert_text(1, 13, " three", &Map::new()).unwrap();
+        let u4 = a.insert_text(1, 19, " four", &Map::new()).unwrap();
+        // By hand, as an old peer sends it.
+        let gapped = yrs::merge_updates_v1([u1.as_slice(), u3.as_slice()]).unwrap();
+        for order in [[&u2, &gapped, &u4], [&gapped, &u2, &u4], [&u4, &gapped, &u2]] {
+            let mut b = LiveDoc::seeded(&[block()]).unwrap();
+            b.set_client(2).unwrap();
+            for u in order {
+                b.apply(u).unwrap();
+            }
+            assert!(!b.needs_resync());
+            assert_eq!(text_of(&b), text_of(&a), "the peer is stuck behind updates it holds");
+        }
+    }
+
     /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of
     /// what sits in the hole, starts a new chunk; edits that follow on directly still merge.
     #[test]
