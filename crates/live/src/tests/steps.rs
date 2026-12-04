@@ -9,8 +9,9 @@ use craft_collab::{ClientMsg, Fence, Hub, ServerMsg, TextPayload};
 
 use super::{Engine, Window, seed};
 use crate::step::{DRAIN_MS, HolderPhase, ORDER_SLACK_MS, WATCHDOG_EXTRA_MS};
+use crate::testing::STEP_SLOW_LEASE_MS;
 use crate::testing::{MemRelay, ROOM, STEP_LEASE_MS};
-use crate::{Access, LiveEditing, LiveStatus, LockAnswer, Release, Resume, SERVICE_UID, SendError, StepEvent, StepFailure};
+use crate::{Access, LiveEditing, LiveStatus, LockAnswer, Release, Resume, SERVICE_UID, SendError, StepEvent, StepFailure, StepSent, StepUndo};
 
 /// The clock every window of a test reads, in milliseconds.
 #[derive(Clone, Default)]
@@ -85,7 +86,7 @@ fn run_step(w: &mut Window, id: u64, text: &str) -> Result<(), SendError> {
         text.clone_into(t);
     }
     w.le.queue().push((before, w.engine.doc.clone()));
-    w.le.step_flush(&mut w.engine)
+    w.le.step_flush(&mut w.engine, StepUndo::Edit).map(|_| ())
 }
 
 /// Pump until `w` answers `Drained`; its token.
@@ -248,7 +249,7 @@ fn nothing_changed_or_released_gives_the_lock_back() {
 
     a.le.step_request("layout", false);
     until_drained(&mut a, &mut [&mut b]);
-    a.le.step_flush(&mut a.engine).unwrap();
+    assert_eq!(a.le.step_flush(&mut a.engine, StepUndo::Edit), Ok(StepSent::Unchanged));
     assert!(a.le.holding().is_none());
     assert!(room.relay.holder(craft_collab::STEP_SCOPE).is_none());
     assert!(a.le.take_step_events().iter().any(|e| matches!(e, StepEvent::Done { changed: false, .. })));
@@ -490,7 +491,7 @@ fn the_relay_keeps_parts_aside_and_refuses_a_commit_after_the_grant() {
     let mut peer = relay.connect_with_caps("bob", "Bob", true, &[craft_collab::CAP_STEPS]);
     holder.poll();
     peer.poll();
-    holder.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: Some("table".into()) }).unwrap();
+    holder.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: Some("table".into()), slow: false }).unwrap();
     let token = holder.poll().iter().find_map(|m| if let ServerMsg::LockGranted { token, .. } = m { *token } else { None }).unwrap();
     let part = craft_collab::update_to_wire(b"abc");
     holder.send(ClientMsg::StagePart { doc: ROOM.into(), grant: token, n: 1, of: 2, bytes: part.clone() }).unwrap();
@@ -515,7 +516,7 @@ fn the_relay_orders_one_op_per_grant() {
     let _saver = relay.connect_with_caps(SERVICE_UID, "service", true, &[craft_collab::CAP_STEP]);
     let mut holder = relay.connect_with_caps("alice", "Alice", true, &[craft_collab::CAP_STEPS]);
     holder.poll();
-    holder.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: Some("layout".into()) }).unwrap();
+    holder.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: Some("layout".into()), slow: false }).unwrap();
     let token = holder.poll().iter().find_map(|m| if let ServerMsg::LockGranted { token, .. } = m { *token } else { None }).unwrap();
     let mut doc = craft_collab::LiveDoc::seeded(&seed()).unwrap();
     doc.set_client(7).unwrap();
@@ -717,7 +718,7 @@ fn an_old_peer_in_the_room_refuses_steps_with_old_peer() {
 
     let mut raw = room.relay.connect_with_caps("raw", "Raw", true, &[craft_collab::CAP_STEPS]);
     raw.poll();
-    raw.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: None }).unwrap();
+    raw.send(ClientMsg::Lock { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), kind: None, slow: false }).unwrap();
     let refusal = raw.poll().into_iter().find_map(|m| match m {
         ServerMsg::Error { code: Some(code), reason, scope: Some(_), .. } => Some((code, reason)),
         _ => None,
@@ -863,4 +864,198 @@ fn a_peer_leaving_during_the_drain_is_not_waited_for() {
     a.pump();
     a.pump();
     assert_eq!(a.le.holding().map(|h| h.phase), Some(HolderPhase::Running));
+}
+
+// ---- review round 1 ----------------------------------------------------------------------------
+
+/// I-1: a slow step asks for the long lease, the relay grants it, and the holder and the peers
+/// time the step by the granted lease: a run of 20 s lands, nobody is watchdogged.
+#[test]
+fn a_slow_step_runs_under_the_granted_long_lease() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("refs", true);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert_eq!(b.le.paused().map(|p| p.lease_ms), Some(STEP_SLOW_LEASE_MS));
+    // The command takes 20 s (a table of contents over a long document).
+    for _ in 0..20 {
+        room.clock.advance(1_000.0);
+        pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    }
+    assert!(b.le.paused().is_some(), "the peer was watchdogged under a slow step");
+    assert_eq!(a.le.holding().map(|h| h.phase), Some(HolderPhase::Running), "the holder timed out by its own guess");
+    run_step(&mut a, 1, "contents").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    let ev = b.le.take_step_events();
+    assert_eq!(resumes(&ev), [Resume::Landed]);
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    same(&[&a, &b, &room.saver]);
+}
+
+/// I-1: a normal step is timed by its granted lease too, not the slow one.
+#[test]
+fn a_normal_step_is_timed_by_its_granted_lease() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut [&mut b]);
+    assert_eq!(b.le.paused().map(|p| p.lease_ms), Some(STEP_LEASE_MS));
+    room.clock.advance(STEP_LEASE_MS as f64);
+    a.pump();
+    assert_eq!(answers(&mut a).last(), Some(&LockAnswer::Failed(StepFailure::Timeout)));
+}
+
+/// I-2: a step with untracked extras counts only its tracked undo steps, and one Undo takes
+/// back exactly the step: the user's earlier edit and the extras stay.
+#[test]
+fn a_step_with_untracked_extras_undoes_exactly_the_step() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.set(2, "typed first");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    a.le.step_request("refs", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let sent = a.le.step_with(&mut a.engine, StepUndo::Edit, |r| {
+        let mut out = vec![r.insert_text(1, 0, "S", &serde_json::Map::new())?];
+        out.push(r.untracked(|r| r.set_extras(&[("refs/1", Some("\"x\""))]))?);
+        out.push(r.untracked(|r| r.set_extras(&[("refs/2", Some("\"y\""))]))?);
+        Ok(out)
+    });
+    assert_eq!(sent, Ok(StepSent::Sent { undo_steps: 1 }), "the untracked extras were counted");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.line(1), "Sone");
+    let mut undo = a.le.queue().history_hook();
+    assert!(undo(false));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(a.line(1), "one", "the step was not undone");
+    assert_eq!(a.line(2), "typed first", "the undo took the user's earlier edit too");
+    assert_eq!(a.le.live().doc().and_then(|d| d.extra("refs/1")).as_deref(), Some("\"x\""), "the undo took the extras");
+    same(&[&a, &b, &room.saver]);
+}
+
+/// I-2: Undo and Redo run as steps move the step between the histories, so the next Undo and
+/// Redo find it where it belongs.
+#[test]
+fn undo_and_redo_run_as_steps_keep_both_histories() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let before = a.engine.doc.clone();
+    a.engine.doc[0].1 = "made".to_owned();
+    a.le.queue().push((before, a.engine.doc.clone()));
+    let made = a.le.step_flush(&mut a.engine, StepUndo::Edit);
+    assert_eq!(made, Ok(StepSent::Sent { undo_steps: 2 }));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    // Undo as a step.
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let undone = a.le.step_with(&mut a.engine, StepUndo::Undo, |r| Ok(std::iter::from_fn(|| r.undo()).take(2).collect()));
+    assert_eq!(undone, Ok(StepSent::Sent { undo_steps: 2 }));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!((a.line(1), b.line(1)), ("one", "one"));
+    // Redo as a step.
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let redone = a.le.step_with(&mut a.engine, StepUndo::Redo, |r| Ok(std::iter::from_fn(|| r.redo()).take(2).collect()));
+    assert_eq!(redone, Ok(StepSent::Sent { undo_steps: 2 }));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.line(1), "made");
+    // The engine's own Undo now finds the redone step on top, and nothing on redo.
+    let mut history = a.le.queue().history_hook();
+    assert!(!history(true), "the redo history kept the redone step");
+    assert!(history(false));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!((a.line(1), b.line(1)), ("one", "one"));
+    same(&[&a, &b, &room.saver]);
+}
+
+/// m-1: a step the app refuses raises no English notice; the failure is the only word.
+#[test]
+fn a_refused_step_raises_no_notice() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    pump_all(&mut [&mut room.saver, &mut a]);
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut []);
+    // Lines refuses a change in the number of lines.
+    let before = a.engine.doc.clone();
+    a.engine.doc.push((3, "three".to_owned()));
+    a.le.queue().push((before, a.engine.doc.clone()));
+    assert_eq!(a.le.step_flush(&mut a.engine, StepUndo::Edit), Err(SendError::NotSent(StepFailure::NotShared)));
+    assert!(a.le.take_notices().is_empty(), "an English notice was raised");
+    assert_eq!(failures(&a.le.take_step_events()), [StepFailure::NotShared]);
+}
+
+/// m-5: the release `done` reaches a peer before the op itself (a gap): the pause lasts until
+/// the op is applied, so the window never runs ahead of the step.
+#[test]
+fn a_peer_resumes_only_once_the_released_step_is_applied() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert!(b.le.paused().is_some());
+    let seq = room.relay.seq() + 1;
+    // The release overtakes the op on the way to Bob.
+    room.relay.inject(
+        b.le.hub(),
+        craft_collab::ServerMsg::LockReleased {
+            doc: ROOM.into(),
+            scope: craft_collab::STEP_SCOPE.into(),
+            reason: Some(craft_collab::ReleaseReason::Done),
+            seq: Some(seq),
+        },
+    );
+    b.pump();
+    assert!(b.le.paused().is_some(), "resumed before the step was in");
+    run_step(&mut a, 1, "in").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(b.le.paused().is_none());
+    assert_eq!(b.line(1), "in");
+    let ev = b.le.take_step_events();
+    assert_eq!(resumes(&ev).len(), 1, "{ev:?}");
+}
+
+/// m-4 and m-7: the holder rejoins after its send while a peer says it is ready: the slack
+/// waits for the catch-up and a whole lease, the resend settles the step, no break.
+#[test]
+fn a_rejoin_after_the_send_waits_a_lease_for_the_resend() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("layout", false);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    room.relay.fail_sends(a.le.hub(), true);
+    assert_eq!(run_step(&mut a, 1, "late"), Err(SendError::Unknown(StepFailure::LinkLost)));
+    room.relay.drop_link(a.le.hub());
+    room.relay.fail_sends(a.le.hub(), false);
+    a.pump();
+    // Bob is still paused and says he is ready while Alice is away.
+    pump_all(&mut [&mut b, &mut room.saver]);
+    room.clock.advance(STEP_LEASE_MS as f64 + ORDER_SLACK_MS);
+    room.relay.restore_link(a.le.hub());
+    a.pump();
+    room.clock.advance(ORDER_SLACK_MS + 1.0);
+    a.pump();
+    assert!(!matches!(a.le.status(), LiveStatus::Broken(_)), "broke {} ms after the rejoin", ORDER_SLACK_MS);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    let ev = a.le.take_step_events();
+    let settled = answers(&mut a);
+    assert!(settled.contains(&LockAnswer::Ordered { token }) || failures(&ev).len() == 1, "{ev:?} {settled:?}");
+    assert!(!failures(&ev).contains(&StepFailure::Unsettled));
+    assert!(b.le.paused().is_none());
+    same(&[&a, &b, &room.saver]);
 }
