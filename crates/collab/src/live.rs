@@ -952,23 +952,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             (max, false) => {
                 // Never sent: the run is taken back as for the relay's own refusal.
                 let detail = format!("the step is {} bytes, more than the {max} this room takes", step.len());
-                let mut work = Vec::new();
-                if let Some(f) = self.fence.as_mut() {
-                    f.owed_back = true;
-                    f.told = true;
-                    f.refused = true;
-                }
-                log::info!("collab: {detail}; taking it back");
-                work.push(Work::Lock(LockEvent::Failed {
-                    scope: scope.clone(),
-                    code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
-                    detail: detail.clone(),
-                    reason: None,
-                    retry_ms: None,
-                    token: Some(token),
-                }));
-                self.lose_fence(&scope, token, &mut work);
-                self.deferred.extend(work);
+                self.refuse_step(&scope, token, detail.clone());
                 return Err(Error::Refused(detail));
             }
         };
@@ -976,6 +960,42 @@ impl<H: Hub, R: Replica> Live<H, R> {
             f.queue.push((step, kind));
         }
         self.send_fenced()
+    }
+
+    /// Refuse the step under `token` here, as the relay would refuse it: [`LockEvent::Failed`]
+    /// (code [`crate::STEP_TOO_LARGE`], the grant's token) and the run taken back
+    /// ([`Work::Reset`]), with no [`LockEvent::Lost`] and no notice. The work goes out at the
+    /// next [`pump`](Self::pump).
+    fn refuse_step(&mut self, scope: &str, token: u64, detail: String) {
+        let mut work = Vec::new();
+        if let Some(f) = self.fence.as_mut() {
+            f.owed_back = true;
+            f.told = true;
+            f.refused = true;
+        }
+        log::info!("collab: {detail}; taking it back");
+        work.push(Work::Lock(LockEvent::Failed {
+            scope: scope.to_owned(),
+            code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
+            detail,
+            reason: None,
+            retry_ms: None,
+            token: Some(token),
+        }));
+        self.lose_fence(scope, token, &mut work);
+        self.deferred.extend(work);
+    }
+
+    /// Whether the room stages steps ([`StepCaps::multipart`]), as the relay said last.
+    fn stages(&self) -> bool {
+        self.step_caps().is_some_and(|c| c.multipart)
+    }
+
+    /// A step staged in parts ([`Queued::Staged`]) in a room that no longer stages (`stages`
+    /// false: [`StepCaps::multipart`] off, or no steps at all, as after a rejoin to an older
+    /// relay). Its parts and commit would be dropped unanswered there, so it is refused instead.
+    fn staging_gone(kind: Queued, stages: bool) -> bool {
+        matches!(kind, Queued::Staged { .. }) && !stages
     }
 
     /// [`Live::edit_all`] without the bound, for what the app writes in answer to remote changes
@@ -1299,9 +1319,11 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 log::warn!("collab: the relay refused the connection ({code}): {detail}");
                 work.push(Work::ConnectionRefused { code: code.to_owned(), reason: detail.clone() });
             }
-            if let ServerMsg::Joined { seq, replay_until, fallback, text_cap, history_lost, .. } = &msg {
+            if let ServerMsg::Joined { seq, replay_until, fallback, text_cap, history_lost, step, .. } = &msg {
                 self.text_cap = *text_cap;
-                self.joined(*seq, *replay_until, *fallback, *history_lost, &mut work);
+                // The join's own step terms: the session takes them in only after this.
+                let stages = step.as_ref().is_some_and(|c| c.multipart);
+                self.joined(*seq, *replay_until, *fallback, *history_lost, stages, &mut work);
                 let named = msg.doc().to_owned();
                 if named != self.wire.doc() {
                     log::info!("collab: the relay named the room {named}");
@@ -1375,7 +1397,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     ///
     /// On a join that lost the room's history, a replica that held nothing from before waits
     /// for a snapshot, and [`Work::HistoryLost`] is raised either way.
-    fn joined(&mut self, seq: u64, replay_until: Option<u64>, fallback: bool, history_lost: bool, work: &mut Vec<Work<R::Change>>) {
+    fn joined(&mut self, seq: u64, replay_until: Option<u64>, fallback: bool, history_lost: bool, stages: bool, work: &mut Vec<Work<R::Change>>) {
         if history_lost {
             // What it held before is only the room's if it settled on the room's history,
             // which a replica still waiting for a snapshot never did.
@@ -1423,7 +1445,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             // The fenced edit in flight goes again under its own fence. If the relay ordered it
             // just before the drop, the catch-up above carries that order and it counts; if
             // not, the relay answers this one.
-            self.resend_fenced();
+            self.resend_fenced(stages);
         }
         self.asked_locks.clear();
         self.retrying.clear();
@@ -1558,6 +1580,14 @@ impl<H: Hub, R: Replica> Live<H, R> {
         } else {
             queue.remove(0)
         };
+        if Self::staging_gone(kind, self.stages()) {
+            if let Some(f) = self.fence.as_mut() {
+                f.queue = queue;
+                f.owed_back = true;
+            }
+            self.refuse_step(&fence.scope, fence.token, "the room no longer takes a step in parts".to_owned());
+            return Ok(());
+        }
         if let Some(f) = self.fence.as_mut() {
             f.queue = queue;
         }
@@ -1580,12 +1610,27 @@ impl<H: Hub, R: Replica> Live<H, R> {
     }
 
     /// Send the fenced edit in flight again, under the fence it was made under, with a new
-    /// counter: after a rejoin, or once a refusal for now has waited out its backoff.
-    fn resend_fenced(&mut self) {
+    /// counter: after a rejoin, or once a refusal for now has waited out its backoff. A staged
+    /// step goes again only while the room still stages ([`Live::staging_gone`]); otherwise the
+    /// run is taken back with [`LockEvent::Failed`] ([`crate::STEP_TOO_LARGE`], the grant's
+    /// token), as [`Live::step_edit`] refuses a step too large for the room.
+    ///
+    /// `stages`: whether the room stages now. A rejoin passes its join's terms, which the
+    /// session has not taken in yet when the resend goes.
+    fn resend_fenced(&mut self, stages: bool) {
         let Some(f) = self.fence.as_mut() else { return };
         let Some((update, kind)) = f.inflight.as_ref().map(|i| (i.update.clone(), i.kind)) else { return };
         f.retry = false;
         let fence = f.fence();
+        if Self::staging_gone(kind, stages) {
+            if let Some(f) = self.fence.as_mut() {
+                // Never ordered, and never sent again now: the replica holds what the room does not.
+                f.inflight = None;
+                f.owed_back = true;
+            }
+            self.refuse_step(&fence.scope, fence.token, "the room no longer takes a step in parts".to_owned());
+            return;
+        }
         match self.send_fenced_one(&update, kind, fence) {
             Ok(Some(local)) => {
                 if let Some(f) = self.fence.as_mut() {
@@ -1707,7 +1752,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         log::info!("collab: sending {} edits the relay refused for now again", updates.len());
         self.resend(updates, "an edit refused for now could not be sent again");
         if fenced {
-            self.resend_fenced();
+            self.resend_fenced(self.stages());
         }
     }
 
@@ -4105,6 +4150,96 @@ mod tests {
         assert!(live.step_edit(two_part_step).is_err());
         assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
         assert!(hub.0.borrow().sent.is_empty());
+    }
+
+    /// The last staged step sent: its parts joined into the step's one update, and the counter
+    /// of its commit.
+    fn last_staged(hub: &Flaky) -> (Vec<u8>, u64) {
+        let mut whole = Vec::new();
+        let mut commit = None;
+        for m in &hub.0.borrow().sent {
+            match m {
+                ClientMsg::StagePart { n, bytes, .. } => {
+                    if *n == 1 {
+                        whole.clear();
+                    }
+                    whole.extend(update_from_wire(bytes).unwrap());
+                }
+                ClientMsg::Commit { local, .. } => commit = *local,
+                _ => {}
+            }
+        }
+        (whole, commit.expect("no commit"))
+    }
+
+    fn staging_msgs(hub: &Flaky) -> usize {
+        hub.0.borrow().sent.iter().filter(|m| matches!(m, ClientMsg::StagePart { .. } | ClientMsg::Commit { .. })).count()
+    }
+
+    /// A join that names the room's step terms.
+    fn joined_with_steps(caps: Option<StepCaps>) -> ServerMsg {
+        let mut msg = joined(1);
+        if let ServerMsg::Joined { step, .. } = &mut msg {
+            *step = caps;
+        }
+        msg
+    }
+
+    /// Review J: a staged step goes again (here after a refusal for now) only while the room
+    /// still stages. A relay that stopped staging would drop the parts unanswered, so the run is
+    /// taken back as the local refusal takes it back: `Failed` with `step_too_large` and the
+    /// grant's token, and no part or commit goes out again.
+    #[test]
+    fn a_staged_step_is_taken_back_when_the_room_stops_staging_before_a_resend() {
+        let (hub, mut live) = stepping(16, true);
+        live.step_edit(two_part_step).unwrap();
+        let (_, commit) = last_staged(&hub);
+        let staged = staging_msgs(&hub);
+        hub.deliver(refusal(commit, RETRY));
+        hub.deliver(ServerMsg::RoomCaps {
+            doc: "d".to_owned(),
+            step: Some(StepCaps { available: true, lease_ms: 10_000, max_bytes: 16, multipart: false, ..StepCaps::default() }),
+        });
+        let mut work = live.pump();
+        for _ in 0..40 {
+            if work.iter().any(|w| matches!(w, Work::Reset)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            work.extend(live.pump());
+        }
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { .. }))), "{work:?}");
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "the step was not taken back: {work:?}");
+        assert_eq!(staging_msgs(&hub), staged, "the step was staged again in a room that no longer stages");
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
+        assert!(live.notices.is_empty(), "{:?}", live.notices);
+    }
+
+    /// Review J, on a rejoin to a relay without steps: the staged step is taken back, not sent.
+    #[test]
+    fn a_staged_step_is_taken_back_on_a_rejoin_to_a_room_that_does_not_stage() {
+        let (hub, mut live) = stepping(16, true);
+        live.step_edit(two_part_step).unwrap();
+        let staged = staging_msgs(&hub);
+        hub.up(false);
+        live.pump();
+        hub.up(true);
+        hub.deliver(joined_with_steps(None));
+        let mut work = live.pump();
+        work.extend(live.pump());
+        assert!(
+            work.iter()
+                .any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LARGE)),
+            "{work:?}"
+        );
+        assert!(work.iter().any(|w| matches!(w, Work::Reset)), "{work:?}");
+        assert_eq!(staging_msgs(&hub), staged);
+        assert_eq!(live.doc().map(text_of).as_deref(), Some("hello"));
     }
 
     fn op_for(seq: u64, local: u64, params: Value) -> ServerMsg {
