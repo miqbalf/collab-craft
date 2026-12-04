@@ -88,6 +88,13 @@ pub trait Replica: Sized + Send {
     fn redo_takes_others_text(&self, _steps: usize) -> bool {
         false
     }
+    /// This replica's own clock: the next clock a local edit takes under its client id, once
+    /// [`set_client`](Self::set_client) has run. `Live` keeps it beside each local update so a
+    /// resend never merges an edit across one made between (review R2-I1). A schema that cannot
+    /// tell says `None`, and its delete-only edits are then judged by their bytes alone.
+    fn own_clock(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// The part of a replica every yrs schema shares: the document, its undo history, its client
@@ -192,6 +199,12 @@ impl YReplica {
     #[must_use]
     pub fn client(&self) -> Option<u32> {
         self.client
+    }
+
+    /// The next clock a local edit takes ([`Replica::own_clock`]), once the space is set.
+    #[must_use]
+    pub fn own_clock(&self) -> Option<u32> {
+        self.client.map(|space| self.doc.transact().state_vector().get(&ClientID::new(u64::from(space))))
     }
 
     /// Whether updates were dropped because too many were waiting for dependencies that never
@@ -309,6 +322,10 @@ impl YReplica {
     /// apply fails) is dropped with everything held, and a resync is raised: never a silent
     /// stall.
     fn unblock(&mut self, from: usize) -> Result<(), LiveError> {
+        #[cfg(test)]
+        if OLD_RECEIVER.with(std::cell::Cell::get) {
+            return Ok(());
+        }
         if from >= self.waiting.len() {
             return Ok(());
         }
@@ -781,6 +798,33 @@ fn integrate_checked(doc: &Doc, update: &[u8], checked: bool, seen: &mut crate::
             log::warn!("collab: yrs panicked on an update; it was refused");
             Err(Integrate::Panicked)
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OLD_RECEIVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: while one is alive, replicas on this thread act as receivers from before
+/// [`YReplica::unblock`] (collab-craft d006c2c or 7d26fcd): waiting updates that hold each
+/// other back wait for good.
+#[cfg(test)]
+pub(crate) struct OldReceiver;
+
+#[cfg(test)]
+impl OldReceiver {
+    #[must_use]
+    pub(crate) fn on() -> OldReceiver {
+        OLD_RECEIVER.with(|o| o.set(true));
+        OldReceiver
+    }
+}
+
+#[cfg(test)]
+impl Drop for OldReceiver {
+    fn drop(&mut self) {
+        OLD_RECEIVER.with(|o| o.set(false));
     }
 }
 

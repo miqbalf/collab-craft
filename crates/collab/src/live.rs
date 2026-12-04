@@ -363,10 +363,10 @@ struct Fenced {
     /// was a checkpoint snapshot, which a take-back replays under the state item cap.
     log: Vec<(Vec<u8>, bool)>,
     log_bytes: usize,
-    /// Edits made under the fence and not sent yet, oldest first, each with what it is: a
-    /// plain edit (merged with its neighbours on the way out) or a step's one update
-    /// ([`Live::step_edit`]), which goes alone.
-    queue: Vec<(Vec<u8>, Queued)>,
+    /// Edits made under the fence and not sent yet, oldest first, each with what it is (a
+    /// plain edit, merged with its neighbours on the way out, or a step's one update
+    /// ([`Live::step_edit`]), which goes alone) and its own clock ([`Own`]).
+    queue: Vec<(Vec<u8>, Queued, Option<u32>)>,
     /// The one fenced submit sent and not answered yet.
     inflight: Option<InFlight>,
     /// Every counter a submit under this fence went out with: a refusal of any of them as
@@ -385,7 +385,7 @@ struct Fenced {
     /// Edits made after [`Live::unlock`] while the fence drains, or after a step under the step
     /// lock ([`Fenced::stepped`]). Sent free once it ends cleanly; dropped with the run if it is
     /// taken back (they were made on state the room may not have).
-    held_back: Vec<Vec<u8>>,
+    held_back: Vec<Own>,
     /// A step was queued under this fence ([`Live::step_edit`]). The relay orders one op per
     /// step grant and refuses any other submit under it, so plain edits made after the step
     /// wait in [`Fenced::held_back`] instead of going under the fence.
@@ -402,6 +402,12 @@ struct Fenced {
     /// A newer grant of this scope that starts its fence once this one ends.
     next: Option<Parked>,
 }
+
+/// A local update, with this replica's own clock when it was made ([`Live::own_at`]). The
+/// bytes of an edit that only deletes do not say when it was made; the clock does, so a resend
+/// never merges such an edit into a group from before an own edit sent apart (review R2-I1).
+/// `None` where the replica cannot tell: the update is then judged by its bytes alone.
+type Own = (Vec<u8>, Option<u32>);
 
 /// A newer grant of the fenced scope, waiting for the old fence to settle. The app hears of it
 /// ([`LockEvent::Granted`]) only once its fence starts, so no edit meant for it can land in the
@@ -600,7 +606,7 @@ pub struct Live<H, R: Replica = LiveDoc> {
     told_incomplete: bool,
     /// Local updates sent and not yet confirmed, by submit counter. Sent again on a rejoin, and
     /// what tells a refused edit (broken replica) from any other refused submit.
-    unconfirmed: std::collections::BTreeMap<u64, Vec<u8>>,
+    unconfirmed: std::collections::BTreeMap<u64, Own>,
     /// The bytes in [`Live::unconfirmed`], bounded by [`MAX_UNCONFIRMED_BYTES`].
     unconfirmed_bytes: usize,
     /// Edits that were unconfirmed when the replica broke: the room will never order them.
@@ -819,7 +825,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     fn past_bound(&self, times: usize) -> bool {
         let bytes = if self.hub.connected() { MAX_UNCONFIRMED_BYTES } else { OFFLINE_MAX_BYTES };
         let (fenced, fenced_bytes) = self.fence.as_ref().map_or((0, 0), |f| {
-            let parts = f.queue.iter().map(|(u, _)| u).chain(&f.held_back).chain(f.inflight.as_ref().map(|i| &i.update));
+            let parts = f.queue.iter().map(|(u, _, _)| u).chain(f.held_back.iter().map(|(u, _)| u)).chain(f.inflight.as_ref().map(|i| &i.update));
             (f.outstanding(), parts.map(Vec::len).sum::<usize>())
         });
         self.unconfirmed.len() + fenced >= MAX_UNCONFIRMED_EDITS.saturating_mul(times)
@@ -970,7 +976,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             }
         };
         if let Some(f) = self.fence.as_mut() {
-            f.queue.push((step, kind));
+            f.queue.push((step, kind, None));
             f.stepped = true;
         }
         self.send_fenced()
@@ -1553,24 +1559,39 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// already landed in this replica, which the room will never see, so the replica is
     /// broken too: carrying on would let the two drift apart for the rest of the session.
     fn send_update(&mut self, update: &[u8]) -> Result<()> {
+        let at = self.own_at(update);
         match self.fence.as_mut() {
-            None => self.send_with(update, None).map(|_| ()),
+            None => self.send_with(update, at, None).map(|_| ()),
             Some(f) if f.unlocked || (f.stepped && !f.dead) => {
                 // The lock is given back and edits under it are still unanswered, or a step went
                 // under it, which is the one op its grant orders: this one waits, unsent, for the
                 // fence to end (see `Fenced::held_back`).
-                f.held_back.push(update.to_vec());
+                f.held_back.push((update.to_vec(), at));
                 Ok(())
             }
             Some(f) => {
                 // Under the lock: queued, and sent once the edit before it is ordered. Under a
                 // dead fence it is never sent, and is taken back with the run.
-                f.queue.push((update.to_vec(), Queued::Edit));
+                f.queue.push((update.to_vec(), Queued::Edit, at));
                 if f.dead {
                     f.owed_back = true;
                 }
                 self.send_fenced()
             }
+        }
+    }
+
+    /// This replica's own clock when the local edit `update` was made, just now: where its own
+    /// blocks start, or, for an edit that writes none (it only deletes, which takes no clock),
+    /// the replica's own clock ([`Replica::own_clock`]). Several updates of one command are sent
+    /// after all of them were made, so a delete among them may be given a later clock than its
+    /// own; that only splits a resend group more, never joins one it should not.
+    fn own_at(&self, update: &[u8]) -> Option<u32> {
+        let own = u64::from(self.space?);
+        let shape = std::panic::catch_unwind(|| crate::walk::read(update)).ok().flatten()?;
+        match shape.blocks.get(&own).and_then(|ranges| ranges.first()) {
+            Some((start, _)) => Some(*start),
+            None => self.doc.as_ref().and_then(Replica::own_clock),
         }
     }
 
@@ -1586,14 +1607,15 @@ impl<H: Hub, R: Replica> Live<H, R> {
         // A step goes alone, as it was made. The plain edits before it go first, merged where
         // they fit, and never with the step: its op is the step and nothing else.
         let (first, kind) = if queue[0].1 == Queued::Edit {
-            let plain = queue.iter().position(|(_, k)| *k != Queued::Edit).unwrap_or(queue.len());
+            let plain = queue.iter().position(|(_, k, _)| *k != Queued::Edit).unwrap_or(queue.len());
             let rest = queue.split_off(plain);
-            let mut chunks = self.chunked(queue.into_iter().map(|(u, _)| u)).into_iter();
-            let Some(first) = chunks.next() else { return Ok(()) };
-            queue = chunks.map(|c| (c, Queued::Edit)).chain(rest).collect();
+            let mut chunks = self.chunked_own(queue.into_iter().map(|(u, _, at)| (u, at))).into_iter();
+            let Some((first, _)) = chunks.next() else { return Ok(()) };
+            queue = chunks.map(|(c, at)| (c, Queued::Edit, at)).chain(rest).collect();
             (first, Queued::Edit)
         } else {
-            queue.remove(0)
+            let (step, kind, _) = queue.remove(0);
+            (step, kind)
         };
         if Self::staging_gone(kind, self.stages()) {
             if let Some(f) = self.fence.as_mut() {
@@ -1679,7 +1701,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// commit (sent again whole on a retry or a rejoin: the relay drops parts the commit did not
     /// order). Returns the counter the relay will echo.
     fn send_fenced_one(&mut self, update: &[u8], kind: Queued, fence: Fence) -> Result<Option<u64>> {
-        let Queued::Staged { part_bytes } = kind else { return self.send_with(update, Some(fence)) };
+        let Queued::Staged { part_bytes } = kind else { return self.send_with(update, None, Some(fence)) };
         let parts: Vec<&[u8]> = update.chunks(part_bytes.max(1)).collect();
         let of = u32::try_from(parts.len()).map_err(|_| Error::Refused("a step in too many parts".to_owned()))?;
         for (n, part) in (1..=of).zip(parts) {
@@ -1691,9 +1713,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
         Ok(Some(local))
     }
 
-    /// Send one local update, fenced or free. A free one is tracked in [`Live::unconfirmed`]
-    /// until the relay orders it; a fenced one is [`Fenced::inflight`]'s. Returns its counter.
-    fn send_with(&mut self, update: &[u8], fence: Option<Fence>) -> Result<Option<u64>> {
+    /// Send one local update, fenced or free. A free one is tracked in [`Live::unconfirmed`],
+    /// with its own clock `at`, until the relay orders it; a fenced one is
+    /// [`Fenced::inflight`]'s. Returns its counter.
+    fn send_with(&mut self, update: &[u8], at: Option<u32>, fence: Option<Fence>) -> Result<Option<u64>> {
         let params = serde_json::to_value(TextPayload::new(update)).map_err(|e| Error::malformed("client", e.to_string()))?;
         if let Some(bytes) = self.over_cap(&params) {
             // The edit itself is in the replica and tracked nowhere: count it.
@@ -1709,7 +1732,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             _ => None,
         };
         if let (Some(local), false) = (local, fenced) {
-            self.unconfirmed.insert(local, update.to_vec());
+            self.unconfirmed.insert(local, (update.to_vec(), at));
             self.unconfirmed_bytes += update.len();
         }
         // Past the buffer's bounds, the next local edit is refused (`Live::buffer_full`); what
@@ -1739,12 +1762,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
 
     /// Send free `updates` (by their old counters) again, merged where they fit. Edits made under
     /// a fence are never in here: [`Live::resend_fenced`] sends those, under their own fence.
-    fn resend(&mut self, updates: Vec<(u64, Vec<u8>)>, why: &str) {
-        for chunk in self.chunked(updates.into_iter().map(|(_, update)| update)) {
+    fn resend(&mut self, updates: Vec<(u64, Own)>, why: &str) {
+        for (chunk, at) in self.chunked_own(updates.into_iter().map(|(_, own)| own)) {
             if self.broken {
                 return;
             }
-            if let Err(e) = self.send_with(&chunk, None) {
+            if let Err(e) = self.send_with(&chunk, at, None) {
                 log::warn!("collab: {why}: {e}");
             }
         }
@@ -1765,9 +1788,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.retry_at = None;
         let mut updates = Vec::new();
         for local in std::mem::take(&mut self.retrying) {
-            if let Some(update) = self.unconfirmed.remove(&local) {
-                self.unconfirmed_bytes -= update.len();
-                updates.push((local, update));
+            if let Some(own) = self.unconfirmed.remove(&local) {
+                self.unconfirmed_bytes -= own.0.len();
+                updates.push((local, own));
             }
         }
         log::info!("collab: sending {} edits the relay refused for now again", updates.len());
@@ -1792,6 +1815,13 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// update, so it is not the fewest chunks possible: near the caps a chunk can be smaller
     /// than it needs to be, never larger.
     ///
+    /// Each update comes with its own clock ([`Own`]), and a chunk carries its first part's.
+    /// An update joins a group only in this replica's own time order (review R2-I1): its clock
+    /// is where the group's own blocks end, or, in a group with none (it only deletes), the
+    /// clock of the update before. An edit that only deletes another client's text made after
+    /// an own edit sent apart (that text names the edit) so never joins a group from before it.
+    /// Where a clock is unknown, the bytes alone decide, as follows.
+    ///
     /// A group never spans a hole in its own clocks (D0 divergence): an update joins only when
     /// each of its clients' blocks starts where the group's blocks of that client end, and, with
     /// the update in, every delete of
@@ -1800,7 +1830,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// (ordered alone, or fenced) that a peer may hold until the group's first part lands;
     /// merged across it, the group would wait on that edit while the edit waits on the group,
     /// and the peer would stay behind for good with nothing to tell it so.
-    fn chunked(&self, updates: impl IntoIterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
+    fn chunked_own(&self, updates: impl IntoIterator<Item = Own>) -> Vec<Own> {
         // The params a submit of `bytes` of update would serialize to, about: base64, the
         // quotes, and the scope around it. Merged updates are no larger than the parts summed,
         // so a group within 90% of the cap by this estimate surely fits.
@@ -1819,7 +1849,19 @@ impl<H: Hub, R: Replica> Live<H, R> {
         struct Reach {
             blocks: BTreeMap<u64, u32>,
             deletes: BTreeMap<u64, u32>,
+            /// The own clock of the group's last update, when known.
+            at: Option<u32>,
         }
+        let own = self.space.map(u64::from);
+        // Whether an update made at own clock `at` comes next in this replica's own time.
+        let in_time = |reach: &Reach, at: Option<u32>| {
+            let (Some(own), Some(at)) = (own, at) else { return true };
+            match (reach.blocks.get(&own), reach.at) {
+                (Some(end), _) => at == *end,
+                (None, Some(before)) => at == before,
+                (None, None) => true,
+            }
+        };
         let extend = |reach: &mut Reach, shape: &crate::walk::Shape| {
             for (client, ranges) in &shape.blocks {
                 if let Some((_, last)) = ranges.last() {
@@ -1840,7 +1882,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
         // block end. That second check also covers a delete-only head (review C1): an insert
         // joining it makes the head's deletes of that client count. A head deleting only other
         // clients' content still takes inserts, so an offline bundle stays one update.
-        let joined = |reach: &Reach, shape: &crate::walk::Shape| {
+        let joined = |reach: &Reach, shape: &crate::walk::Shape, at: Option<u32>| {
+            if !in_time(reach, at) {
+                return None;
+            }
             let follows = shape
                 .blocks
                 .iter()
@@ -1850,21 +1895,22 @@ impl<H: Hub, R: Replica> Live<H, R> {
             }
             let mut next = reach.clone();
             extend(&mut next, shape);
+            next.at = at.or(next.at);
             let inside = next.deletes.iter().all(|(client, end)| next.blocks.get(client).is_none_or(|blocks| end <= blocks));
             inside.then_some(next)
         };
         // Each group, with the summed size and block count of the updates in it, and how far its
         // blocks and deletes reach. An update the walk cannot read goes alone.
-        type Group = (Vec<Vec<u8>>, usize, usize, Option<Reach>);
+        type Group = (Vec<Own>, usize, usize, Option<Reach>);
         let mut groups: Vec<Group> = Vec::new();
-        for update in updates {
+        for (update, at) in updates {
             let shape = shape_of(&update);
             let blocks = shape.as_ref().map_or(usize::MAX / 4, |s| s.count);
             let next = match (groups.last(), &shape) {
                 (Some((_, summed, summed_blocks, Some(reach))), Some(shape))
                     if fits(*summed + update.len()) && blocks_fit(summed_blocks.saturating_add(blocks)) =>
                 {
-                    joined(reach, shape)
+                    joined(reach, shape, at)
                 }
                 _ => None,
             };
@@ -1873,16 +1919,16 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     *summed += update.len();
                     *summed_blocks = summed_blocks.saturating_add(blocks);
                     *reach = Some(next);
-                    group.push(update);
+                    group.push((update, at));
                 }
                 _ => {
                     let size = update.len();
                     let reach = shape.as_ref().map(|shape| {
-                        let mut reach = Reach::default();
+                        let mut reach = Reach { at, ..Reach::default() };
                         extend(&mut reach, shape);
                         reach
                     });
-                    groups.push((vec![update], size, blocks, reach));
+                    groups.push((vec![(update, at)], size, blocks, reach));
                 }
             }
         }
@@ -1892,8 +1938,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 chunks.extend(group);
                 continue;
             }
-            match yrs::merge_updates_v1(&group) {
-                Ok(merged) => chunks.push(merged),
+            match yrs::merge_updates_v1(group.iter().map(|(u, _)| u.as_slice())) {
+                Ok(merged) => chunks.push((merged, group[0].1)),
                 Err(e) => {
                     log::warn!("collab: {} edits did not merge ({e}); they go one by one", group.len());
                     chunks.extend(group);
@@ -1901,6 +1947,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
             }
         }
         chunks
+    }
+
+    /// [`Live::chunked_own`] for updates of unknown clocks: by their bytes alone.
+    #[cfg(test)]
+    fn chunked(&self, updates: impl IntoIterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
+        self.chunked_own(updates.into_iter().map(|u| (u, None))).into_iter().map(|(u, _)| u).collect()
     }
 
     /// Merge a batch of wire updates, or hold them until the document is loaded.
@@ -2223,11 +2275,11 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 // Every edit under the lock is ordered: give it back, then what waited goes free.
                 let Some(f) = self.fence.take() else { return };
                 self.end_fence(&f);
-                for chunk in self.chunked(f.held_back) {
+                for (chunk, at) in self.chunked_own(f.held_back) {
                     if self.broken {
                         return;
                     }
-                    if let Err(e) = self.send_with(&chunk, None) {
+                    if let Err(e) = self.send_with(&chunk, at, None) {
                         log::warn!("collab: an edit held back for the end of an ordered run could not be sent: {e}");
                     }
                 }
@@ -2416,7 +2468,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Effect::Frame { origin, payload } => work.push(Work::Frame { origin, payload }),
             Effect::Ephemeral { origin, kind, payload } => work.push(Work::Ephemeral { origin, kind, payload }),
             Effect::Confirmed { local, seq } => {
-                if let Some(update) = self.unconfirmed.remove(&local) {
+                if let Some((update, _)) = self.unconfirmed.remove(&local) {
                     self.unconfirmed_bytes -= update.len();
                     self.retry_wait = RETRY_FIRST;
                 }
@@ -4559,6 +4611,96 @@ mod tests {
         let first = b.apply(&clash);
         let second = b.apply(&gapped);
         assert!(first.is_ok() && second.is_ok() || b.needs_resync() || b.damaged(), "{first:?} {second:?}");
+    }
+
+    /// Review R2-I1, the grouping: by own clock, an edit that only deletes joins a group only
+    /// where it was made. Deleting another client's text made after an own edit sent apart (at
+    /// 8, past B's end at 4) starts a new chunk, in either order; an offline "delete, then
+    /// type" bundle (both at 9) and "type, then delete" (the delete at the insert's end) still
+    /// merge.
+    #[test]
+    fn a_resend_group_follows_own_time() {
+        let mut d = LiveDoc::seeded(&[block()]).unwrap();
+        d.set_client(1).unwrap();
+        let b = d.insert_text(1, 5, " one", &Map::new()).unwrap();
+        let h = d.insert_text(1, 9, " two", &Map::new()).unwrap();
+        let mut c = LiveDoc::seeded(&[block()]).unwrap();
+        c.set_client(3).unwrap();
+        c.apply(&b).unwrap();
+        c.apply(&h).unwrap();
+        let cx = c.insert_text(1, 13, "!!", &Map::new()).unwrap();
+        d.apply(&cx).unwrap();
+        let cut = d.delete_text(1, 13, 2).unwrap();
+        let mut live = Live::new(Hub0::default(), "d");
+        live.space = Some(1);
+        let chunks = |live: &Live<Hub0>, parts: Vec<Own>| live.chunked_own(parts).into_iter().map(|(u, _)| u).collect::<Vec<_>>();
+        // By bytes alone the delete joins: it deletes only client 3's clocks.
+        assert_eq!(live.chunked(vec![b.clone(), cut.clone()]).len(), 1, "the bytes-only backstop changed");
+        assert_eq!(chunks(&live, vec![(b.clone(), Some(0)), (cut.clone(), Some(8))]), vec![b.clone(), cut.clone()]);
+        assert_eq!(chunks(&live, vec![(cut.clone(), Some(8)), (b.clone(), Some(0))]), vec![cut, b.clone()]);
+        // Own time in order still merges.
+        let mut o = LiveDoc::seeded(&[block()]).unwrap();
+        o.set_client(1).unwrap();
+        let trim = o.delete_text(1, 0, 2).unwrap();
+        let typed = o.insert_text(1, 0, "ab", &Map::new()).unwrap();
+        let trim_again = o.delete_text(1, 0, 1).unwrap();
+        assert_eq!(chunks(&live, vec![(trim, Some(0)), (typed, Some(0)), (trim_again, Some(2))]).len(), 1);
+        assert_eq!(chunks(&live, vec![(b, Some(0)), (h, Some(4))]).len(), 1);
+    }
+
+    /// Review R2-I1, end to end. A inserts B, then H after it; the relay refuses B for now and
+    /// orders H alone. C types right after H (C holds B and H here, the premise of the
+    /// construction), and A deletes C's text (D), refused for now too. The retry holds B and D.
+    /// By bytes alone D (it deletes only C's clocks) joins B; an old receiver (no `unblock`)
+    /// then holds H (waits on B), C's text (waits on H) and the merge (waits on C's text) for
+    /// good. By own clock D (made at 8) never joins B (ends at 4), and the old receiver
+    /// converges.
+    #[test]
+    fn a_delete_of_text_typed_after_a_hole_leaves_no_old_receiver_behind() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut a = Live::new(hub.clone(), "d");
+        a.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        a.pump();
+        a.edit(|d| d.insert_text(1, 5, " one", &Map::new())).unwrap();
+        a.edit(|d| d.insert_text(1, 9, " two", &Map::new())).unwrap();
+        let sent = hub.submits();
+        assert_eq!(sent.len(), 2);
+        let mut c = LiveDoc::seeded(&[block()]).unwrap();
+        c.set_client(3).unwrap();
+        for u in updates_of(&sent[0].1).iter().chain(&updates_of(&sent[1].1)) {
+            c.apply(u).unwrap();
+        }
+        let cx = c.insert_text(1, 13, "!!", &Map::new()).unwrap();
+        hub.deliver(refusal(sent[0].0, RETRY));
+        hub.deliver(op_for(1, sent[1].0, sent[1].1.clone()));
+        hub.deliver(op(2, &cx, false));
+        a.pump();
+        assert_eq!(a.doc().map(text_of).as_deref(), Some("hello one two!!"));
+        a.edit(|d| d.delete_text(1, 13, 2)).unwrap();
+        let del = hub.submits()[2].0;
+        hub.deliver(refusal(del, RETRY));
+        a.pump();
+        pump_until_sent(&hub, &mut a, 3);
+        let again = hub.submits();
+        assert_eq!(again.len(), 5, "B and D did not go again apart: {again:?}");
+        let mut ordered = vec![sent[1].1.clone(), serde_json::to_value(TextPayload::new(&cx)).unwrap()];
+        order_the_rest(&hub, 3, 2, &mut ordered);
+        a.pump();
+        assert_eq!(a.unconfirmed_edits(), 0);
+        assert_eq!(a.doc().map(text_of).as_deref(), Some("hello one two"));
+        let old = crate::replica::OldReceiver::on();
+        let mut r = LiveDoc::seeded(&[block()]).unwrap();
+        r.set_client(2).unwrap();
+        for params in &ordered {
+            for u in updates_of(params) {
+                r.apply(&u).unwrap();
+            }
+        }
+        drop(old);
+        assert!(!r.needs_resync());
+        assert_eq!(text_of(&r), "hello one two", "an old receiver is behind, silently");
     }
 
     /// The grouping itself: an edit after a hole (an own edit not in the list), or a delete of
