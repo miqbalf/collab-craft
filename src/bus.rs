@@ -126,6 +126,9 @@ pub struct Bus {
     /// working again. For the tests of what a transient failure does.
     #[cfg(test)]
     pub fail_next_seq: u32,
+    /// Fail this many [`Bus::release_fenced`] calls the same way.
+    #[cfg(test)]
+    pub fail_next_release: u32,
     /// room -> the highest id space this relay granted or saw kept there, and when. The floor
     /// [`Bus::next_space`] adds to the counter, so a counter that lost its latest `INCR`s
     /// (an `everysec` AOF crash window, a lagging failover) never grants one again while this
@@ -172,6 +175,8 @@ impl Bus {
             lock_ttl: LOCK_TTL,
             #[cfg(test)]
             fail_next_seq: 0,
+            #[cfg(test)]
+            fail_next_release: 0,
             spaces: Arc::default(),
         })
     }
@@ -525,6 +530,14 @@ impl Bus {
     /// The token counter outlives the lease ([`SEQ_TTL`]), so tokens only grow while a document
     /// is in use; a stale holder's token is never handed out again.
     pub async fn try_lock(&mut self, room: &str, scope: &str, peer: &str) -> Result<LockOutcome, BusError> {
+        let ttl = self.lock_ttl;
+        self.try_lock_for(room, scope, peer, ttl).await
+    }
+
+    /// [`Bus::try_lock`] with a lease of `ttl` instead of [`Bus::lock_ttl`]: a step's grant
+    /// (`doc/step`) lasts 10 s, or 30 s on the long lease, and is never extended (step design
+    /// 2.5).
+    pub async fn try_lock_for(&mut self, room: &str, scope: &str, peer: &str, ttl: Duration) -> Result<LockOutcome, BusError> {
         const SCRIPT: &str = r#"
             local claimed = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
             if not claimed then
@@ -542,7 +555,44 @@ impl Bus {
             .key(self.lock_key(room, scope))
             .key(self.fence_key(room, scope))
             .arg(peer)
-            .arg(self.ttl_ms())
+            .arg(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX).max(1))
+            .arg(SEQ_TTL.as_secs() as i64)
+            .invoke_async(&mut self.conn)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if is_readonly(&e) => return Err(BusError::ReadOnlyReplica),
+            Err(e) => return Err(e.into()),
+        };
+        if granted == 1 {
+            let token = value
+                .parse()
+                .map_err(|_| redis::RedisError::from(std::io::Error::new(std::io::ErrorKind::InvalidData, "the fencing token is not a number")))?;
+            Ok(LockOutcome::Granted { token })
+        } else {
+            Ok(LockOutcome::Held { holder: value })
+        }
+    }
+
+    /// [`Bus::try_lock_for`] without re-granting: when `scope` is held, by anybody and the
+    /// asker included, the answer is `Held` and the lease is left as it is. For a step's grant
+    /// (`doc/step`), whose lease nothing extends (step design 2.5): a holder asking again must
+    /// not get a fresh lease out of it.
+    pub async fn try_claim_for(&mut self, room: &str, scope: &str, peer: &str, ttl: Duration) -> Result<LockOutcome, BusError> {
+        const SCRIPT: &str = r#"
+            local claimed = redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
+            if not claimed then
+                return {0, redis.call('GET', KEYS[1]) or ''}
+            end
+            local token = redis.call('INCR', KEYS[2])
+            redis.call('EXPIRE', KEYS[2], ARGV[3])
+            return {1, tostring(token)}
+        "#;
+        let (granted, value): (i64, String) = match redis::Script::new(SCRIPT)
+            .key(self.lock_key(room, scope))
+            .key(self.fence_key(room, scope))
+            .arg(peer)
+            .arg(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX).max(1))
             .arg(SEQ_TTL.as_secs() as i64)
             .invoke_async(&mut self.conn)
             .await
@@ -588,6 +638,50 @@ impl Bus {
             Err(e) => return Err(e.into()),
         };
         Ok(held == 1)
+    }
+
+    /// Whether `peer` holds `scope` under fencing token `token` now, without extending the lease:
+    /// [`Bus::check_fence`] for a scope whose lease is not extendable (a step's, design 2.5).
+    /// `Some(ms)` left on the lease when it does, so a caller can refuse a lease about to lapse.
+    pub async fn holds_fence(&mut self, room: &str, scope: &str, peer: &str, token: u64) -> Result<Option<u64>, BusError> {
+        const SCRIPT: &str = r#"
+            if redis.call('GET', KEYS[1]) == ARGV[1] and redis.call('GET', KEYS[2]) == ARGV[2] then
+                local left = redis.call('PTTL', KEYS[1])
+                if left < 0 then
+                    return 2147483647
+                end
+                return left
+            end
+            return -1
+        "#;
+        let held: i64 = match redis::Script::new(SCRIPT)
+            .key(self.lock_key(room, scope))
+            .key(self.fence_key(room, scope))
+            .arg(peer)
+            .arg(token.to_string())
+            .invoke_async(&mut self.conn)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if is_readonly(&e) => return Err(BusError::ReadOnlyReplica),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(u64::try_from(held).ok())
+    }
+
+    /// The id Valkey knows this bus's connection by (`CLIENT ID`), so a test can drop exactly
+    /// this connection and no other test's.
+    #[cfg(test)]
+    pub async fn client_id(&mut self) -> i64 {
+        redis::cmd("CLIENT").arg("ID").query_async(&mut self.conn).await.expect("CLIENT ID")
+    }
+
+    /// The milliseconds left on `scope`'s lease, `None` when nobody holds it. For tests of a
+    /// lease that must not be extended.
+    #[cfg(test)]
+    pub async fn lease_left_ms(&mut self, room: &str, scope: &str) -> Option<i64> {
+        let ms: i64 = redis::cmd("PTTL").arg(self.lock_key(room, scope)).query_async(&mut self.conn).await.ok()?;
+        (ms >= 0).then_some(ms)
     }
 
     /// Who currently holds a scope, read directly rather than through [`Bus::holders`]' `SCAN`.
@@ -655,6 +749,14 @@ impl Bus {
             end
             return 0
         "#;
+        #[cfg(test)]
+        if self.fail_next_release > 0 {
+            self.fail_next_release -= 1;
+            return Err(BusError::Redis(redis::RedisError::from(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "injected: the bus did not answer",
+            ))));
+        }
         let outcome: i64 = match redis::Script::new(SCRIPT)
             .key(self.lock_key(room, scope))
             .key(self.fence_key(room, scope))

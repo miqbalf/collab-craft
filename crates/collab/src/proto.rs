@@ -141,7 +141,9 @@ pub const STEP_RATE: &str = "step_rate";
 
 /// [`ServerMsg::Error`] `code` on a refused step submit: the op is larger than a step may be
 /// ([`StepCaps::max_bytes`]). Nothing was ordered. A larger step goes in parts
-/// ([`ClientMsg::StagePart`]) where the room offers them ([`StepCaps::multipart`]).
+/// ([`ClientMsg::StagePart`]) where the room offers them ([`StepCaps::multipart`]). Also on a
+/// staged step whose parts together pass [`StepCaps::max_total`] (refused at the part that
+/// crosses it, or at the commit). Permanent: sending it again does not help.
 pub const STEP_TOO_LARGE: &str = "step_too_large";
 
 /// [`ServerMsg::Error`] `code` on a refused step request: this editor's ticket has no step right
@@ -165,8 +167,8 @@ pub const STAGE_INCOMPLETE: &str = "stage_incomplete";
 pub const STAGE_ORDER: &str = "stage_order";
 
 /// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`]: its decoded slice is larger
-/// than [`StepCaps::max_bytes`]. There is no limit on the parts together. The staged parts are
-/// dropped.
+/// than [`StepCaps::max_bytes`]. The parts together may not pass [`StepCaps::max_total`] either
+/// (what one op can carry); that is refused [`STEP_TOO_LARGE`]. The staged parts are dropped.
 pub const STAGE_TOO_LARGE: &str = "stage_too_large";
 
 /// [`ServerMsg::Error`] `code` on a refused [`ClientMsg::StagePart`] or [`ClientMsg::Commit`]:
@@ -221,9 +223,8 @@ pub struct StepCaps {
     pub lease_ms: u64,
     /// The largest step op the relay orders, in bytes of the yrs update (decoded, not its base64);
     /// with [`multipart`](Self::multipart), also the largest single [`ClientMsg::StagePart`]
-    /// slice, again decoded. There is no limit on the parts together: a step of any size goes
-    /// in enough parts (step design section 13), and [`STAGE_TOO_LARGE`] refuses only a part
-    /// past this.
+    /// slice, again decoded. [`STAGE_TOO_LARGE`] refuses a part past this; the parts together
+    /// are bounded by [`max_total`](Self::max_total).
     #[serde(default)]
     pub max_bytes: u64,
     /// Why steps are not available, as a code the app maps to its own text:
@@ -237,6 +238,12 @@ pub struct StepCaps {
     /// staging has no handler for those events and would drop them unanswered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", deserialize_with = "lenient_flag")]
     pub multipart: bool,
+    /// With [`multipart`](Self::multipart): the most a staged step's parts may add up to, in
+    /// decoded bytes. A commit becomes one op, so this is what one op can carry; a larger step
+    /// is refused [`STEP_TOO_LARGE`], and a client should not stage it at all. Absent from a
+    /// relay that does not say (read as no bound known), and when steps are off.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient")]
+    pub max_total: Option<u64>,
 }
 
 /// A large value kept out of the document: the app puts this (as JSON) in an `"extras"` value
@@ -640,6 +647,13 @@ pub enum ServerMsg {
         lease_ms: Option<u64>,
     },
     /// Refused, with whoever holds it so the UI can say who.
+    ///
+    /// For [`STEP_SCOPE`], steps go in order (step design 12.2): while no step runs, `holder` may
+    /// name the next waiter rather than a holder, and the step goes to that waiter first. Such a
+    /// refusal may also carry `retry_ms` (optional; not read by this type yet), how long until
+    /// that waiter's claim on the step lapses: a client asks again then, since no
+    /// [`ServerMsg::LockReleased`] follows when the waiter never claims it. `holder` naming the
+    /// asker itself means a step of its own is still ending: ask again on its release.
     LockDenied { doc: DocId, scope: Scope, holder: PeerId },
     LockReleased {
         doc: DocId,

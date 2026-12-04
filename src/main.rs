@@ -18,6 +18,7 @@
 //! | `COLLABCRAFT_PROVIDER_URL` | none | the cloud provider, overridden by the setup page |
 //! | `COLLABCRAFT_PROVIDER_KIND` | `nextcloud` | which implementation answers there |
 //! | `COLLABCRAFT_ADMIN_GROUPS` | none | groups whose members may change that from the setup page |
+//! | `COLLABCRAFT_STEPS` | on | `off` refuses every exclusive step (`doc/step`): the relay's kill switch |
 //!
 //! The provider is the one piece of configuration a page can change. The
 //! environment stays the default. A value stored on the bus overrides it, so
@@ -43,6 +44,7 @@ mod sealed;
 mod session;
 mod settings;
 mod state;
+mod steps;
 mod store;
 mod token;
 mod transport;
@@ -72,6 +74,8 @@ mod e2e_schema;
 #[cfg(test)]
 mod e2e_space;
 #[cfg(test)]
+mod e2e_steps;
+#[cfg(test)]
 mod review_reverify2;
 
 #[cfg(test)]
@@ -89,6 +93,9 @@ use socketioxide::extract::{Data, SocketRef, State};
 use tokio::sync::Mutex;
 
 use bus::{Bus, LockOutcome, ReleaseOutcome};
+use craft_collab::proto::{
+    REASON_NO_RIGHT, STEP_NO_RIGHT, STEP_RATE, STEP_READ_ONLY, STEP_READY_KIND, STEP_SCOPE, STEP_TOO_LARGE, STEP_UNAVAILABLE, StepCaps,
+};
 use craft_collab::shadow::{Mark, Shadow, ShadowRefusal};
 use room::{Op, Peer, Refusal, Room, Submission, crdt_ops_sound, crdt_ops_too_large, is_crdt_command};
 
@@ -256,6 +263,13 @@ struct Relay {
     gates: Gates,
     /// How long an emptied room is kept. [`ROOM_GRACE`] in the binary.
     room_grace: std::time::Duration,
+    /// Exclusive steps: the kill switch, the leases and the size cap ([`steps::StepConfig`]).
+    steps: steps::StepConfig,
+    /// The looping-client guard for step requests (design 12.2), per connection.
+    step_loops: std::sync::Mutex<steps::LoopGuard>,
+    /// The socket server, once built, for what the relay says to a room on its own (a step's
+    /// lease ending): through it, not through a member's socket, which may have closed since.
+    io: std::sync::OnceLock<SocketIo>,
 }
 
 /// What a peer sends in the Socket.IO handshake.
@@ -290,6 +304,11 @@ struct Handshake {
     /// that is not a `u32` is ignored rather than refusing the connection.
     #[serde(default, deserialize_with = "lenient_space")]
     space: Option<u32>,
+    /// What the client takes part in (`["steps"]` for an editor with exclusive steps, `["step"]`
+    /// for a document service that saves them). Read leniently ([`steps::caps_from`]): absent
+    /// from older clients, and a malformed value reads as none.
+    #[serde(default)]
+    caps: Option<serde_json::Value>,
 }
 
 /// [`Handshake::space`]: any JSON value, kept only when it is a `u32`.
@@ -935,9 +954,46 @@ struct FenceMsg {
     token: u64,
 }
 
+/// A lock request.
 #[derive(Debug, Deserialize)]
-struct ScopeMsg {
+struct LockMsg {
     scope: String,
+    /// What the lock is for, as a short code (`"layout"`): kept only when it is one
+    /// ([`craft_collab::proto::step_kind`]) and passed on in `presence_lock`, so no peer can put
+    /// text of its own on other people's screens. Read leniently.
+    #[serde(default)]
+    kind: Option<serde_json::Value>,
+    /// A step asking for the long lease ([`steps::STEP_SLOW_LEASE`]): a layout-heavy command,
+    /// or one that uploads under the lock. Only `true` counts.
+    #[serde(default)]
+    slow: Option<serde_json::Value>,
+}
+
+impl LockMsg {
+    fn kind(&self) -> Option<String> {
+        self.kind.as_ref().and_then(serde_json::Value::as_str).and_then(craft_collab::proto::step_kind).map(str::to_owned)
+    }
+
+    fn slow(&self) -> bool {
+        self.slow == Some(serde_json::Value::Bool(true))
+    }
+}
+
+/// One part of a step too large for one op (step design 13).
+#[derive(Debug, Deserialize)]
+struct StagePartMsg {
+    grant: u64,
+    n: u32,
+    of: u32,
+    bytes: String,
+}
+
+/// Order the staged parts under `grant` as the step's one op.
+#[derive(Debug, Deserialize)]
+struct CommitMsg {
+    grant: u64,
+    #[serde(default)]
+    local: Option<u64>,
 }
 
 /// An unlock. `token` is the grant's fencing token; with it only that grant is released, so a
@@ -1013,12 +1069,27 @@ struct JoinedMsg<'a> {
     /// snapshot. A replica that held the document before may checkpoint at once.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     history_lost: bool,
+    /// Whether this room takes steps now, and on what terms. Only to a connection that named
+    /// `steps`; later changes go to it as `room_caps`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<StepCaps>,
 }
 
 #[derive(Debug, Serialize)]
 struct LockEntry {
     scope: String,
     holder: String,
+    /// For a step's grant: its kind, fencing token and lease, so a joiner pauses like the rest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_ms: Option<u64>,
+    /// For a step's grant: what is left of its lease as the joiner is told, so its watchdog
+    /// does not wait a whole lease for a step that is nearly over.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lease_left_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1041,6 +1112,26 @@ struct ErrorMsg {
     /// otherwise. An older client ignores the field and reads the error as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
+}
+
+/// A refusal that names what it refuses: the scope of a lock request (a step's, or a lock the bus
+/// could not take), and for a step why (`reason`) and for how long (`retry_ms`).
+///
+/// A step code goes only to a connection that named `steps` ([`refuse_step`]): a client from
+/// before steps reads a coded error with no `local` as a refused connection.
+#[derive(Debug, Serialize)]
+struct ScopedErrorMsg {
+    doc: String,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local: Option<u64>,
+    code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_ms: Option<u64>,
 }
 
 /// Key space for sessions and account links, kept apart from the relay's
@@ -1107,7 +1198,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shadow = parse_shadow(&std::env::var("COLLABCRAFT_SHADOW").unwrap_or_default());
     let shadow_bytes = parse_bytes_or(&std::env::var("COLLABCRAFT_SHADOW_BYTES").unwrap_or_default(), DEFAULT_SHADOW_BYTES);
     let shadow_ceiling = parse_ceiling(&std::env::var("COLLABCRAFT_SHADOW_CEILING_BYTES").unwrap_or_default(), shadow_bytes)?;
-    tracing::info!(text_cap, base = %base, public_apps, shadow, shadow_bytes, shadow_ceiling, "relay options");
+    let steps = steps::StepConfig::from_env_value(&std::env::var("COLLABCRAFT_STEPS").unwrap_or_default());
+    tracing::info!(text_cap, base = %base, public_apps, shadow, shadow_bytes, shadow_ceiling, steps = steps.on, "relay options");
     let relay = Arc::new(Relay {
         text_cap,
         service_uid,
@@ -1122,9 +1214,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_floor(parse_bytes_or(&std::env::var("COLLABCRAFT_SHADOW_FLOOR_BYTES").unwrap_or_default(), DEFAULT_SHADOW_FLOOR_BYTES))
         .with_ceiling(shadow_ceiling),
         room_grace: ROOM_GRACE,
+        steps,
+        step_loops: std::sync::Mutex::default(),
+        io: std::sync::OnceLock::new(),
     });
     // For the health route, which outlives the move into the socket layer.
     let health_relay = relay.clone();
+    let io_relay = relay.clone();
 
     // Cap the transport too. Room::submit refuses an oversized `params` after decoding, and a
     // cap there still means the bytes were read and parsed first. This refuses them at the
@@ -1133,6 +1229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (layer, io) = sized(SocketIo::builder(), text_cap).req_path(format!("{base}/socket.io")).with_state(relay).build_layer();
     // ns returns () for the local adapter, so there is nothing to await here.
     io.ns("/", on_connect);
+    let _ = io_relay.io.set(io.clone());
 
     // The API half. It signs the tokens the relay above verifies, which is why
     // both halves hold the same secret and neither has to ask the other
@@ -1351,7 +1448,12 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     // entry exists still works, because every handler uses `entry().or_default()`
     // and reads the claims it needs from the socket's own extensions.
     socket.extensions.insert(claims.clone());
+    let caps = steps::PeerCaps(steps::caps_from(handshake.caps.as_ref()));
+    socket.extensions.insert(caps.clone());
+    socket.extensions.insert(StageQueue::default());
     socket.on("submit", on_submit);
+    socket.on("stage_part", on_stage_part);
+    socket.on("commit", on_commit);
     socket.on("lock", on_lock);
     socket.on("unlock", on_unlock);
     socket.on("refresh", on_refresh);
@@ -1467,8 +1569,11 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     let gate = relay.gate(&room_key);
     let ordered = gate.lock().await;
     let mut rooms = relay.rooms.lock().await;
+    let service = saved_allowed(&claims, &relay.service_uid);
+    let member = steps::StepMember { steps: caps.steps(), saver: service && caps.saves_steps(), service, schema: handshake.schema.is_some() };
     let (joined, lifted) = {
         let room = relay.room(&mut rooms, &room_key);
+        let steps_before = room.step_reason(relay.steps.on);
         // A raise lifts the room past every number it has (its own ops, or the old sequence its
         // members joined at: a fresh loader, a viewer, an earlier rejoiner), so neither a
         // replay nor the room's members can carry on across it. The room is lifted into a lost
@@ -1484,9 +1589,24 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         let joined = match room.check_schema(schema).and_then(|()| room.join_as(peer, &socket.id.to_string())) {
             Ok(()) => {
                 room.pin_schema(schema);
+                room.set_step_member(&peer_id, &socket.id.to_string(), member);
                 for (scope, holder) in &locks {
+                    // The room's own grant is newer than the bus read made before the join.
+                    if scope == STEP_SCOPE && room.step().is_some() {
+                        continue;
+                    }
                     room.record_holder(scope.clone(), holder.clone());
                 }
+                let steps_after = room.step_reason(relay.steps.on);
+                // The step a joiner is told about is the room's own, read under the gate: a grant
+                // recorded since the bus read above is listed, one ended since is not (review M-3).
+                let step_lock = room.step().filter(|g| !g.done).map(|g| StepLock {
+                    holder: g.holder.clone(),
+                    kind: g.kind.clone(),
+                    token: g.token,
+                    lease_ms: steps::ms(g.lease),
+                    left_ms: steps::ms(g.lease.saturating_sub(g.granted.elapsed())),
+                });
                 // See `catch_up` for which baseline and why. A read-only peer that claims more
                 // than the document holds is caught up as a fresh load: it may not raise the
                 // sequence, and resuming past it would make it drop the next ops as replays.
@@ -1500,7 +1620,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
                 } else {
                     catch_up(room, baseline)
                 };
-                Ok((catch, room.peers().to_vec(), room.ephemeral()))
+                Ok((catch, room.peers().to_vec(), room.ephemeral(), (steps_before, steps_after, step_lock)))
             }
             Err(refusal) => Err(refusal),
         };
@@ -1508,7 +1628,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     };
 
     drop(rooms);
-    let (CatchUp { seq, replay, texts, history_lost }, roster, ephemeral) = match joined {
+    let (CatchUp { seq, replay, texts, history_lost }, roster, ephemeral, (steps_before, steps_after, step_lock)) = match joined {
         Ok(joined) => joined,
         Err(refusal) => {
             drop(ordered);
@@ -1541,12 +1661,13 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
             seq,
             space,
             roster: &roster,
-            locks: locks.iter().map(|(s, h)| LockEntry { scope: s.clone(), holder: h.clone() }).collect(),
+            locks: lock_entries(&locks, step_lock.as_ref()),
             replay_until: replay.last().map_or(seq, |op| op.seq),
             fallback: !texts.is_empty(),
             text_cap: relay.text_cap,
             heartbeat: true,
             history_lost,
+            step: caps.steps().then(|| step_caps(&relay, steps_after, claims.may_step())),
         },
     );
 
@@ -1608,8 +1729,11 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     }
 
     emit_live(socket.to(room_name.clone()), "presence", &serde_json::json!({ "doc": room_name, "roster": roster }));
+    if steps_before != steps_after {
+        announce_steps(&relay, socket.to(room_name.clone()), &room_name, steps_after);
+    }
 
-    tracing::info!(uid = %claims.uid, peer = %peer_id, room = %room_key, may_edit = claims.may_edit(), history_lost, "peer joined");
+    tracing::info!(uid = %claims.uid, peer = %peer_id, room = %room_key, may_edit = claims.may_edit(), history_lost, steps = caps.steps(), "peer joined");
 }
 
 /// The health route's answer: 200 while the bus answers a `PING`, 503 while it does not.
@@ -1696,11 +1820,51 @@ fn retained_texts(room: &Room) -> Vec<(String, Vec<serde_json::Value>, bool, boo
     texts
 }
 
-async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): State<Arc<Relay>>) {
-    let Some(claims) = live_claims(&socket) else { return };
+/// A submit is ordered in its connection's turn, after whatever the connection sent before it
+/// (see [`StageQueue`]).
+async fn on_submit(socket: SocketRef, State(relay): State<Arc<Relay>>, queued: InTurn<SubmitMsg>) {
+    next_staged(socket, relay, queued.0).await;
+}
+
+/// Where an op to order came from: a submit, or the commit of a staged step (whose refusals
+/// carry staging codes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    Submit,
+    Commit,
+}
+
+/// What became of an op [`order_submit`] was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ordered {
+    /// Ordered and sent to the room.
+    Done,
+    /// Refused for now (`retry`): sent again as it was, it may be ordered.
+    Retry,
+    /// Refused for good.
+    Refused,
+}
+
+/// Order one op, or refuse it: a submit, or a staged step at its commit.
+///
+/// A fenced op under [`STEP_SCOPE`] is a step's one op (design 2.5): ordered only while the
+/// sender holds the step's grant under its token on the bus and the room has not ordered an op
+/// under it yet; its lease is not extended; it is marked with the token; and once it is ordered
+/// the relay releases the step by itself (`lock_released`, reason `done`).
+async fn order_submit(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims, msg: SubmitMsg, origin: Origin) -> Ordered {
     let room_name = claims.room();
     // Echoed on a refusal, so the sender can tell which of its submits was refused.
     let local = msg.local;
+    // The step this op is, when it is fenced under the step scope.
+    let step_token = msg.fence.as_ref().filter(|f| f.scope == STEP_SCOPE).map(|f| f.token);
+    if step_token.is_some() && origin == Origin::Submit {
+        let bytes = decoded_bytes(&msg.params);
+        if bytes > relay.steps.max_bytes {
+            let detail = format!("that step is {bytes} bytes, more than the {} a step op may be", relay.steps.max_bytes);
+            refuse_step(socket, claims, StepRefusal { code: STEP_TOO_LARGE, detail, local, ..StepRefusal::default() });
+            return Ordered::Refused;
+        }
+    }
 
     // Arbitrate BEFORE taking a sequence number. INCR is not refundable, so a
     // submit refused after the increment would burn that number and leave a
@@ -1716,10 +1880,10 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
     // crdt.* commands merge; a scope on them is a client bug and is stripped
     // before the lock check so a held region cannot refuse the edit.
     let scope = if is_crdt_command(&msg.command) { None } else { msg.scope };
-    if is_snapshot(&msg.command, &msg.params) && !saved_allowed(&claims, &relay.service_uid) {
+    if is_snapshot(&msg.command, &msg.params) && !saved_allowed(claims, &relay.service_uid) {
         let refusal = if claims.may_edit() { Refusal::NotTheSaver } else { Refusal::ReadOnly };
         let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail: refusal.detail(), local, code: None });
-        return;
+        return Ordered::Refused;
     }
     let preflight = match &scope {
         Some(scope_name) => {
@@ -1763,7 +1927,7 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
                                 emit_live(
                                     socket.within(room_name.clone()),
                                     "lock_released",
-                                    &serde_json::json!({ "doc": room_name, "scope": scope_name }),
+                                    &serde_json::json!({ "doc": room_name, "scope": scope_name, "reason": "timeout" }),
                                 );
                             }
                             if claims.may_edit() { Ok(()) } else { Err(Refusal::ReadOnly) }
@@ -1783,7 +1947,7 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
     };
     if let Err(refusal) = preflight {
         let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail: refusal.detail(), local, code: None });
-        return;
+        return Ordered::Refused;
     }
 
     // A yrs update that does not decode, or whose ids overflow, is refused here: ordered, it
@@ -1803,8 +1967,12 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
     let Some(sound) = sound else {
         tracing::warn!(room = %claims.rm, peer = %claims.pid, "refused an op with more blocks than a check takes");
         let detail = Refusal::TooLarge { bytes: room::value_bytes(&msg.params) }.detail();
-        let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail, local, code: None });
-        return;
+        if origin == Origin::Commit {
+            refuse_step(socket, claims, StepRefusal { code: STEP_TOO_LARGE, detail, local, ..StepRefusal::default() });
+        } else {
+            let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail, local, code: None });
+        }
+        return Ordered::Refused;
     };
     if !sound {
         tracing::warn!(room = %claims.rm, peer = %claims.pid, "refused an op that is not a valid document update");
@@ -1812,7 +1980,7 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
             "error",
             &ErrorMsg { doc: room_name, detail: "that change is not a valid document update".to_owned(), local, code: Some(CODE_INVALID) },
         );
-        return;
+        return Ordered::Refused;
     }
 
     // Taken before the sequence, and held only while the op is numbered and recorded.
@@ -1836,11 +2004,14 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
     // that was paused or cut off past its lease, and whose scope was granted again since, is
     // refused here and its edit is never numbered, ordered or replayed. The check extends the
     // lease, so nobody can be granted the scope between it and the op being recorded.
-    if let Some(fence) = &msg.fence {
-        let held = {
-            let mut bus = relay.bus.lock().await;
-            bus.check_fence(&claims.rm, &fence.scope, &claims.pid, fence.token).await
-        };
+    //
+    // A step's op (design 2.5) is the grant's one op: refused unless the room still holds that
+    // grant open for this peer (single shot), and checked on the bus without extending the
+    // lease, which nothing extends.
+    //
+    // A step's op is checked further down, after the shadow copy took it (review M-1).
+    if let Some(fence) = msg.fence.as_ref().filter(|_| step_token.is_none()) {
+        let held = relay.bus.lock().await.check_fence(&claims.rm, &fence.scope, &claims.pid, fence.token).await;
         match held {
             Ok(true) => {}
             Ok(false) => {
@@ -1848,14 +2019,14 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
                 tracing::info!(room = %claims.rm, peer = %claims.pid, scope = %fence.scope, token = fence.token, "refused a fenced edit from a peer that no longer holds the lock");
                 let detail = format!("you no longer hold {}; that change was not shared", fence.scope);
                 let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail, local, code: Some(CODE_FENCED) });
-                return;
+                return Ordered::Refused;
             }
             Err(e) => {
                 drop(ordered);
                 tracing::error!(error = %e, room = %claims.rm, "could not check a fence");
                 let _ = socket
                     .emit("error", &ErrorMsg { doc: room_name, detail: "relay could not order that edit".to_owned(), local, code: Some(CODE_RETRY) });
-                return;
+                return Ordered::Retry;
             }
         }
     }
@@ -1898,8 +2069,59 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
                         }
                     };
                     let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail, local, code });
-                    return;
+                    return if code == Some(CODE_RETRY) { Ordered::Retry } else { Ordered::Refused };
                 }
+            }
+        }
+    }
+
+    // A step's op (design 2.5) is the grant's one op: refused unless the room still holds that
+    // grant open for this peer (single shot), and checked on the bus without extending the
+    // lease, which nothing extends. Checked last before the sequence, after the shadow copy
+    // took the op (which can take a while for a large one), and refused when less than the
+    // fence margin is left of the lease: the op could otherwise be ordered after the lease
+    // lapsed on the bus and the step was granted to somebody else (review M-1).
+    if let Some(token) = step_token {
+        let lease = relay.rooms.lock().await.get(&claims.rm).and_then(Room::step).filter(|g| g.is_open_for(&claims.pid, token)).map(|g| g.lease);
+        let held = match lease {
+            None => Ok(false),
+            Some(lease) => {
+                let margin = steps::ms(steps::fence_margin(lease));
+                relay
+                    .bus
+                    .lock()
+                    .await
+                    .holds_fence(&claims.rm, STEP_SCOPE, &claims.pid, token)
+                    .await
+                    .map(|left| left.is_some_and(|left| left >= margin))
+            }
+        };
+        match held {
+            Ok(true) => {}
+            Ok(false) => {
+                unadmit(&relay.gates, &mut ordered, mark).await;
+                drop(ordered);
+                tracing::info!(room = %claims.rm, peer = %claims.pid, token, "refused a step op from a peer that no longer holds the step");
+                let detail = format!("you no longer hold {STEP_SCOPE}; that change was not shared");
+                if origin == Origin::Commit {
+                    refuse_step(
+                        socket,
+                        claims,
+                        StepRefusal { code: craft_collab::proto::STAGE_GRANT_ENDED, detail, local, ..StepRefusal::default() },
+                    );
+                } else {
+                    steps::log::refused(&claims.rm, &claims.uid, CODE_FENCED);
+                    let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail, local, code: Some(CODE_FENCED) });
+                }
+                return Ordered::Refused;
+            }
+            Err(e) => {
+                unadmit(&relay.gates, &mut ordered, mark).await;
+                drop(ordered);
+                tracing::error!(error = %e, room = %claims.rm, "could not check a step's fence");
+                let _ = socket
+                    .emit("error", &ErrorMsg { doc: room_name, detail: "relay could not order that edit".to_owned(), local, code: Some(CODE_RETRY) });
+                return Ordered::Retry;
             }
         }
     }
@@ -1921,14 +2143,15 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
             tracing::error!(error = %e, room = %claims.rm, "could not assign a sequence");
             let _ = socket
                 .emit("error", &ErrorMsg { doc: room_name, detail: "relay could not order that edit".to_owned(), local, code: Some(CODE_RETRY) });
-            return;
+            return Ordered::Retry;
         }
     };
 
-    let outcome = {
+    let step_bytes = step_token.map(|_| decoded_bytes(&msg.params));
+    let (outcome, stepped) = {
         let mut rooms = relay.rooms.lock().await;
         let room = relay.room(&mut rooms, &claims.rm);
-        room.submit(
+        let outcome = room.submit(
             seq,
             Submission {
                 peer_id: claims.pid.clone(),
@@ -1938,10 +2161,35 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
                 scope,
                 local: msg.local,
             },
-        )
+        );
+        // The step's one op is ordered: it carries the token, and the grant is over. Taken out
+        // of the room under the gate, so no second op under the same token gets past the check
+        // above (single shot).
+        match (outcome, step_token) {
+            (Ok(mut op), Some(token)) => {
+                op.step = Some(token);
+                room.stamp_step(seq, token);
+                let grant = room.end_step(Some(&claims.pid), Some(token));
+                (Ok(op), grant)
+            }
+            (outcome, _) => (outcome, None),
+        }
     };
     if outcome.is_err() {
         unadmit(&relay.gates, &mut ordered, mark).await;
+    }
+    // The relay gives the step back itself, still under the gate. Should the bus not answer, the
+    // grant stays in the room marked done (nothing more is ordered under it), and its timer
+    // gives the lease back at the end.
+    if let Some(mut grant) = stepped.filter(|_| outcome.is_ok()) {
+        let released = relay.bus.lock().await.release_fenced(&claims.rm, STEP_SCOPE, &claims.pid, grant.token).await;
+        steps::log::done(&claims.rm, &grant, seq, step_bytes.unwrap_or(0));
+        if let Err(e) = released {
+            tracing::warn!(error = %e, room = %claims.rm, token = grant.token, "could not give a done step back on the bus; its lease ends it");
+            grant.done = true;
+            let mut rooms = relay.rooms.lock().await;
+            relay.room(&mut rooms, &claims.rm).begin_step(grant);
+        }
     }
     drop(ordered);
 
@@ -1960,12 +2208,23 @@ async fn on_submit(socket: SocketRef, Data(msg): Data<SubmitMsg>, State(relay): 
             }
             // To the whole room, sender included. The sender recognises its own
             // op by the echoed local counter and confirms rather than reapplies.
-            emit_live(socket.within(room_name), "op", &OpMsg::new(&claims, &op));
+            emit_live(socket.within(room_name.clone()), "op", &OpMsg::new(claims, &op));
+            // A step's op ends the step: the release follows the op, so a paused editor has
+            // the change before it resumes.
+            if let Some(token) = op.step {
+                emit_live(
+                    socket.within(room_name.clone()),
+                    "lock_released",
+                    &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": "done", "seq": op.seq, "token": token }),
+                );
+            }
         }
         Err(refusal) => {
             let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail: refusal.detail(), local, code: None });
+            return Ordered::Refused;
         }
     }
+    Ordered::Done
 }
 
 #[derive(Debug, Serialize)]
@@ -1979,6 +2238,9 @@ struct OpMsg<'a> {
     params: &'a serde_json::Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<&'a str>,
+    /// A step's op: its grant's fencing token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<u64>,
 }
 
 impl<'a> OpMsg<'a> {
@@ -1991,23 +2253,83 @@ impl<'a> OpMsg<'a> {
             command: &op.command,
             params: &op.params,
             scope: op.scope.as_deref(),
+            step: op.step,
         }
     }
 }
 
-async fn on_lock(socket: SocketRef, Data(msg): Data<ScopeMsg>, State(relay): State<Arc<Relay>>) {
+async fn on_lock(socket: SocketRef, Data(msg): Data<LockMsg>, State(relay): State<Arc<Relay>>) {
     let Some(claims) = live_claims(&socket) else { return };
     let room_name = claims.room();
+    let step = msg.scope == STEP_SCOPE;
 
     if !claims.may_edit() {
-        let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail: Refusal::ReadOnly.detail(), local: None, code: None });
+        if step {
+            refuse_step(&socket, &claims, StepRefusal::scoped(STEP_READ_ONLY, Refusal::ReadOnly.detail(), None));
+        } else {
+            let _ = socket.emit("error", &ErrorMsg { doc: room_name, detail: Refusal::ReadOnly.detail(), local: None, code: None });
+        }
         return;
     }
+    if step && !admit_step(&socket, &relay, &claims).await {
+        return;
+    }
+    // A step is never granted again to its holder, which would hand it a fresh lease (review
+    // I-1): it is told who holds it (itself) and waits for the release like the rest. And steps
+    // go in order (design 12.2, review I-4): a request while another editor has waited longer
+    // is refused in that editor's favour, without asking the bus.
+    if step {
+        let now = std::time::Instant::now();
+        let ahead = {
+            let mut rooms = relay.rooms.lock().await;
+            let room = relay.room(&mut rooms, &claims.rm);
+            if let Some(g) = room.step().filter(|g| g.done) {
+                // Done, but not given back on the bus (it did not answer): the lease still
+                // holds the step until its timer, which then announces the release. Say when
+                // (review N-4); the asker keeps its place in the queue meanwhile.
+                let holder = g.holder.clone();
+                let retry = g.lease_left(now).max(std::time::Duration::from_millis(1));
+                if holder != claims.pid {
+                    room.note_step_wait(&claims.pid, now);
+                }
+                Some((holder, Some(retry)))
+            } else if room.step().is_some_and(|g| g.holder == claims.pid) {
+                Some((claims.pid.clone(), None))
+            } else {
+                let ahead = room.step_queue_ahead(&claims.pid, now);
+                if ahead.is_some() {
+                    room.note_step_wait(&claims.pid, now);
+                }
+                // Named as the step's holder while one runs, as the bus would; else the waiter
+                // the step goes to next, with how long until that waiter's claim lapses (no
+                // release follows if it never claims it, review N-1).
+                ahead.map(|(waiter, retry)| match room.step() {
+                    Some(g) => (g.holder.clone(), None),
+                    None => (waiter, retry),
+                })
+            }
+        };
+        if let Some((holder, retry)) = ahead {
+            let mut denied = serde_json::json!({ "doc": room_name, "scope": msg.scope, "holder": holder });
+            if let Some(retry) = retry {
+                denied["retry_ms"] = serde_json::json!(steps::ms(retry).max(1));
+            }
+            let _ = socket.emit("lock_denied", &denied);
+            return;
+        }
+    }
 
+    let kind = msg.kind();
     let (outcome, lease) = {
         let mut bus = relay.bus.lock().await;
-        (bus.try_lock(&claims.rm, &msg.scope, &claims.pid).await, bus.lock_ttl())
+        if step {
+            let lease = relay.steps.lease_for(msg.slow());
+            (bus.try_claim_for(&claims.rm, &msg.scope, &claims.pid, lease).await, lease)
+        } else {
+            (bus.try_lock(&claims.rm, &msg.scope, &claims.pid).await, bus.lock_ttl())
+        }
     };
+    let lease_ms = steps::ms(lease);
 
     match outcome {
         Ok(LockOutcome::Granted { token }) => {
@@ -2021,47 +2343,478 @@ async fn on_lock(socket: SocketRef, Data(msg): Data<ScopeMsg>, State(relay): Sta
             // connection is still in the room, checked under the rooms lock that `on_disconnect`
             // also takes, so a disconnect either finds the record and releases it, or happens
             // first and is seen here. Otherwise the lease taken above is given back now.
-            let seq = {
+            //
+            // A step's grant is recorded with the room (its token, kind and lease; what it
+            // stages), replacing one whose lease ran out on the bus before this relay's timer.
+            let recorded = {
                 let gate = relay.gate(&claims.rm);
                 let _ordered = gate.lock().await;
                 let mut rooms = relay.rooms.lock().await;
                 match rooms.get_mut(&claims.rm).filter(|room| room.has_conn(&claims.pid, &socket.id.to_string())) {
                     Some(room) => {
                         room.record_lock(&claims.pid, msg.scope.clone());
-                        Some(room.seq())
+                        let stepped = step.then(|| {
+                            let wait = room.take_step_wait(&claims.pid);
+                            let grant = steps::StepGrant::new(&claims.pid, &claims.uid, token, kind.clone(), lease, wait);
+                            let peers = room.other_editors(&claims.pid);
+                            steps::log::granted(&claims.rm, &grant, room.seq(), peers);
+                            room.begin_step(grant)
+                        });
+                        Some((room.seq(), stepped.flatten()))
                     }
                     None => None,
                 }
             };
-            let Some(seq) = seq else {
+            let Some((seq, replaced)) = recorded else {
                 let mut bus = relay.bus.lock().await;
                 let _ = bus.release_fenced(&claims.rm, &msg.scope, &claims.pid, token).await;
                 return;
             };
-            // `token` fences the holder's ordered edits (see `on_submit`); `lease_ms` is how long
-            // the lease lasts unrefreshed, so the holder knows when to refresh it.
-            let lease_ms = u64::try_from(lease.as_millis()).unwrap_or(u64::MAX);
+            if let Some(old) = replaced.filter(|old| !old.done) {
+                // Its lease ended on the bus just before this relay's timer would have said so.
+                let reason = if old.holder == claims.pid { "unlocked" } else { "timeout" };
+                steps::log::released(&claims.rm, &old, reason);
+                emit_live(
+                    socket.within(room_name.clone()),
+                    "lock_released",
+                    &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": reason, "token": old.token }),
+                );
+            }
+            // `token` fences the holder's ordered edits (see `order_submit`); `lease_ms` is how
+            // long the lease lasts unrefreshed (a step's is never refreshed).
             let _ = socket
                 .emit("lock_granted", &serde_json::json!({ "doc": room_name, "scope": msg.scope, "seq": seq, "token": token, "lease_ms": lease_ms }));
-            emit_live(
-                socket.to(room_name.clone()),
-                "presence_lock",
-                &serde_json::json!({ "doc": room_name, "scope": msg.scope, "holder": claims.pid }),
-            );
+            let mut presence =
+                serde_json::json!({ "doc": room_name, "scope": msg.scope, "holder": claims.pid, "token": token, "lease_ms": lease_ms });
+            if let Some(kind) = &kind {
+                presence["kind"] = serde_json::json!(kind);
+            }
+            emit_live(socket.to(room_name.clone()), "presence_lock", &presence);
+            if step {
+                arm_step_timer(socket.clone(), Arc::clone(&relay), claims.clone(), token, lease);
+            }
         }
         Ok(LockOutcome::Held { holder }) => {
             {
                 let mut rooms = relay.rooms.lock().await;
-                relay.room(&mut rooms, &claims.rm).record_holder(msg.scope.clone(), holder.clone());
+                let room = relay.room(&mut rooms, &claims.rm);
+                room.record_holder(msg.scope.clone(), holder.clone());
+                if step && holder != claims.pid {
+                    room.note_step_wait(&claims.pid, std::time::Instant::now());
+                }
             }
             let _ = socket.emit("lock_denied", &serde_json::json!({ "doc": room_name, "scope": msg.scope, "holder": holder }));
         }
         Err(e) => {
-            tracing::error!(error = %e, room = %claims.rm, "lock failed");
+            // Design row 20: the bus did not answer. Nothing was granted; the client asks again.
+            // The refusal names the request's scope and no `local`, so a client reads it as about
+            // this request, never about a submit or the connection.
+            tracing::error!(error = %e, room = %claims.rm, scope = %msg.scope, "lock failed");
             let _ = socket.emit(
                 "error",
-                &ErrorMsg { doc: room_name, detail: "relay could not take that lock".to_owned(), local: None, code: Some(CODE_RETRY) },
+                &ScopedErrorMsg {
+                    doc: room_name,
+                    detail: "relay could not take that lock".to_owned(),
+                    local: None,
+                    code: CODE_RETRY,
+                    scope: Some(msg.scope),
+                    reason: None,
+                    retry_ms: None,
+                },
             );
+        }
+    }
+}
+
+/// Whether a step request from this peer may go to the bus; when not, it was refused here.
+///
+/// In order: a connection that did not name `steps` (an advisory error with no code: it never
+/// asked for a step on purpose), the looping-client guard (`step_rate`), the relay's kill switch
+/// (`step_unavailable` / `off`), the ticket's step right (`step_no_right`), and the room's terms
+/// (`step_unavailable` / `no_saver` or `old_peer`).
+async fn admit_step(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims) -> bool {
+    if !peer_caps(socket).steps() {
+        steps::log::refused(&claims.rm, &claims.uid, "no_caps");
+        let detail = "this editor does not take part in exclusive steps".to_owned();
+        let _ = socket.emit("error", &ErrorMsg { doc: claims.room(), detail, local: None, code: None });
+        return false;
+    }
+    let looping = relay.step_loops.lock().unwrap_or_else(std::sync::PoisonError::into_inner).check(&socket.id.to_string(), std::time::Instant::now());
+    if let Err(pause) = looping {
+        tracing::warn!(room = %claims.rm, uid = %claims.uid, peer = %claims.pid, pause_ms = steps::ms(pause), "a client asks for steps in a loop; pausing its step requests");
+        // A paused client loses its place in the queue, so it holds nobody up while paused.
+        if let Some(room) = relay.rooms.lock().await.get_mut(&claims.rm) {
+            room.take_step_wait(&claims.pid);
+        }
+        let refusal =
+            StepRefusal { retry_ms: Some(steps::ms(pause).max(1)), ..StepRefusal::scoped(STEP_RATE, "too many step requests".to_owned(), None) };
+        refuse_step(socket, claims, refusal);
+        return false;
+    }
+    if !relay.steps.on {
+        let off = craft_collab::proto::REASON_OFF;
+        refuse_step(socket, claims, StepRefusal::scoped(STEP_UNAVAILABLE, "exclusive steps are switched off on this relay".to_owned(), Some(off)));
+        return false;
+    }
+    if !claims.may_step() {
+        let refusal = StepRefusal::scoped(STEP_NO_RIGHT, "this ticket carries no step right".to_owned(), Some(REASON_NO_RIGHT));
+        refuse_step(socket, claims, refusal);
+        return false;
+    }
+    let reason = relay.rooms.lock().await.get(&claims.rm).map_or(Some(craft_collab::proto::REASON_NO_SAVER), |room| room.step_reason(true));
+    if let Some(reason) = reason {
+        refuse_step(socket, claims, StepRefusal::scoped(STEP_UNAVAILABLE, format!("this room takes no steps now ({reason})"), Some(reason)));
+        return false;
+    }
+    true
+}
+
+/// End a step grant when its lease runs out (design 2.5, 3 row 3): the relay releases it and
+/// tells the room, unless its op was ordered (or it was given back) first.
+fn arm_step_timer(socket: SocketRef, relay: Arc<Relay>, claims: Claims, token: u64, lease: std::time::Duration) {
+    // The holder's socket may close while the peer stays on another connection: the room is
+    // told through the server (review M-9), and through this socket only where no server was
+    // handed to the relay (some tests).
+    tokio::spawn(async move {
+        tokio::time::sleep(lease).await;
+        // Under the gate, so a step op being ordered right now either lands first (and the grant
+        // is gone) or finds the grant ended.
+        let gate = relay.gate(&claims.rm);
+        let ordered = gate.lock().await;
+        let ended = relay.rooms.lock().await.get_mut(&claims.rm).and_then(|room| room.end_step(Some(&claims.pid), Some(token)));
+        let Some(grant) = ended else { return };
+        let released = relay.bus.lock().await.release_fenced(&claims.rm, STEP_SCOPE, &claims.pid, token).await;
+        drop(ordered);
+        if let Err(e) = released {
+            tracing::warn!(error = %e, room = %claims.rm, token, "could not give a timed-out step back on the bus; its lease ends it");
+        }
+        // A done grant's `done` release went out with its op. It lingered only because the bus
+        // did not take it back then, and askers since were refused in its name: tell the room
+        // the step is free now (review N-4).
+        if !grant.done {
+            steps::log::released(&claims.rm, &grant, "timeout");
+        }
+        let room_name = claims.room();
+        let targets = match relay.io.get() {
+            Some(io) => io.within(room_name.clone()),
+            None => socket.within(room_name.clone()),
+        };
+        emit_live(targets, "lock_released", &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": "timeout", "token": token }));
+    });
+}
+
+/// What a connection named in its handshake.
+fn peer_caps(socket: &SocketRef) -> steps::PeerCaps {
+    socket.extensions.get::<steps::PeerCaps>().unwrap_or_default()
+}
+
+/// A step refusal, before [`refuse_step`] decides what this peer may be told.
+#[derive(Debug, Default)]
+struct StepRefusal {
+    code: &'static str,
+    detail: String,
+    local: Option<u64>,
+    scope: Option<String>,
+    reason: Option<&'static str>,
+    retry_ms: Option<u64>,
+}
+
+impl StepRefusal {
+    /// A refused step request: it names the step scope.
+    fn scoped(code: &'static str, detail: String, reason: Option<&'static str>) -> StepRefusal {
+        StepRefusal { code, detail, scope: Some(STEP_SCOPE.to_owned()), reason, ..StepRefusal::default() }
+    }
+}
+
+/// Refuse a step request, a step op or a staged step: the step code to a connection that named
+/// `steps`; to any other, an advisory error with no code, which a client from before steps reads
+/// as before (a coded one with no `local` would read as a refused connection). Logged
+/// (`step_refused`, design 5.4).
+fn refuse_step(socket: &SocketRef, claims: &Claims, refusal: StepRefusal) {
+    steps::log::refused(&claims.rm, &claims.uid, refusal.code);
+    send_step_refusal(socket, claims, refusal);
+}
+
+/// [`refuse_step`] for a staged part or a commit: logged the first time on a connection, then
+/// once in [`steps::REFUSAL_LOG_EVERY`] (review M-7), since part streams are not under the
+/// looping guard.
+fn refuse_stage(socket: &SocketRef, relay: &Relay, claims: &Claims, refusal: StepRefusal) {
+    let log = relay.step_loops.lock().unwrap_or_else(std::sync::PoisonError::into_inner).log_refusal(&socket.id.to_string());
+    if log {
+        steps::log::refused(&claims.rm, &claims.uid, refusal.code);
+    }
+    send_step_refusal(socket, claims, refusal);
+}
+
+/// Send a step refusal: what [`refuse_step`] says, without the log line.
+fn send_step_refusal(socket: &SocketRef, claims: &Claims, refusal: StepRefusal) {
+    let doc = claims.room();
+    if peer_caps(socket).steps() {
+        let StepRefusal { code, detail, local, scope, reason, retry_ms } = refusal;
+        let _ = socket.emit("error", &ScopedErrorMsg { doc, detail, local, code, scope, reason, retry_ms });
+    } else {
+        let _ = socket.emit("error", &ErrorMsg { doc, detail: refusal.detail, local: refusal.local, code: None });
+    }
+}
+
+/// Tell every member that named `steps` the room's new step terms (`room_caps`), each with its
+/// own: a member without the step right is told `no_right`.
+fn announce_steps(relay: &Relay, targets: socketioxide::operators::BroadcastOperators, room_name: &str, reason: Option<&'static str>) {
+    for member in targets.sockets() {
+        let Some(claims) = live_claims(&member) else { continue };
+        if !peer_caps(&member).steps() {
+            continue;
+        }
+        let step = step_caps(relay, reason, claims.may_step());
+        let _ = member.emit("room_caps", &serde_json::json!({ "doc": room_name, "step": step }));
+    }
+}
+
+/// A running step as a joiner is told it, from the room's grant.
+struct StepLock {
+    holder: String,
+    kind: Option<String>,
+    token: u64,
+    lease_ms: u64,
+    left_ms: u64,
+}
+
+/// The locks a joiner is told about: the bus's holders, except the step's, which comes from the
+/// room's own grant (kind, token, lease and what is left of it).
+fn lock_entries(locks: &[(String, String)], step: Option<&StepLock>) -> Vec<LockEntry> {
+    let mut entries: Vec<LockEntry> = locks
+        .iter()
+        .filter(|(scope, _)| scope != STEP_SCOPE)
+        .map(|(scope, holder)| LockEntry {
+            scope: scope.clone(),
+            holder: holder.clone(),
+            kind: None,
+            token: None,
+            lease_ms: None,
+            lease_left_ms: None,
+        })
+        .collect();
+    if let Some(step) = step {
+        entries.push(LockEntry {
+            scope: STEP_SCOPE.to_owned(),
+            holder: step.holder.clone(),
+            kind: step.kind.clone(),
+            token: Some(step.token),
+            lease_ms: Some(step.lease_ms),
+            lease_left_ms: Some(step.left_ms),
+        });
+    }
+    entries
+}
+
+/// The step terms one member is told, with the commit total this relay's ops can carry.
+fn step_caps(relay: &Relay, reason: Option<&'static str>, may_step: bool) -> StepCaps {
+    steps::caps_for(&relay.steps, reason, may_step, max_staged_bytes(relay.text_cap) as u64)
+}
+
+/// The decoded bytes of the yrs updates a `crdt.*` op carries (what a step's size is measured
+/// in, `StepCaps::max_bytes`). An op that is not base64 counts its text.
+fn decoded_bytes(params: &serde_json::Value) -> usize {
+    params.get("ops").and_then(serde_json::Value::as_array).map_or(0, |ops| {
+        ops.iter().filter_map(serde_json::Value::as_str).map(|t| craft_collab::update_from_wire(t).map_or(t.len(), |b| b.len())).sum()
+    })
+}
+
+/// What one op can carry, in decoded bytes: the most a staged step's parts may add up to. The
+/// room takes a `crdt.*` op of up to its text cap (or the history budget) of params, and base64
+/// is four bytes for three.
+fn max_staged_bytes(text_cap: usize) -> usize {
+    room::HISTORY_BYTES.max(text_cap).saturating_sub(1024) / 4 * 3
+}
+
+/// A submit, a staged part or a commit, queued in the order its connection sent it.
+enum Staged {
+    Submit(SubmitMsg),
+    Part(StagePartMsg),
+    Commit(CommitMsg),
+}
+
+impl From<SubmitMsg> for Staged {
+    fn from(msg: SubmitMsg) -> Staged {
+        Staged::Submit(msg)
+    }
+}
+
+impl From<StagePartMsg> for Staged {
+    fn from(msg: StagePartMsg) -> Staged {
+        Staged::Part(msg)
+    }
+}
+
+impl From<CommitMsg> for Staged {
+    fn from(msg: CommitMsg) -> Staged {
+        Staged::Commit(msg)
+    }
+}
+
+/// One connection's submits, staged parts and commits, handled in the order they arrived.
+///
+/// socketioxide runs each event's handler on its own task, so two events sent back to back may
+/// be handled in either order: a commit sent right after its last part could be taken before
+/// that part and refused `stage_incomplete`, and a submit a step's update depends on could be
+/// ordered after the step (review I-3). What does run in arrival order is extraction
+/// (socketioxide 0.18 `handler/message.rs`: extractors run in `call`, before the spawn), so
+/// [`InTurn`] queues each message as it is extracted, numbered, and each handler then handles,
+/// under `turn`, every queued message up to its own number. A handler that runs late finds its
+/// message already handled; one that never runs (a later extractor failed) leaves its message to
+/// the next handler, so nothing is skipped and nothing is handled out of order.
+#[derive(Clone, Default)]
+struct StageQueue(Arc<StageQueueInner>);
+
+#[derive(Default)]
+struct StageQueueInner {
+    pending: std::sync::Mutex<(u64, std::collections::VecDeque<(u64, Staged)>)>,
+    turn: Mutex<()>,
+}
+
+/// The extractor that queues a submit, a staged part or a commit on its connection, in arrival
+/// order, and carries the number it was queued under. It must stay the handler's last
+/// extractor: one after it that fails would leave the message queued with no handler of its own
+/// (the next handler on the connection still takes it, see [`StageQueue`]).
+struct InTurn<T>(u64, std::marker::PhantomData<T>);
+
+impl<A, T> socketioxide::handler::FromMessageParts<A> for InTurn<T>
+where
+    A: socketioxide::adapter::Adapter,
+    T: serde::de::DeserializeOwned + Into<Staged>,
+{
+    type Error = <Data<T> as socketioxide::handler::FromMessageParts<A>>::Error;
+
+    fn from_message_parts(
+        s: &Arc<socketioxide::socket::Socket<A>>,
+        v: &mut socketioxide::handler::Value,
+        ack: &Option<i64>,
+    ) -> Result<Self, Self::Error> {
+        let Data(msg) = <Data<T> as socketioxide::handler::FromMessageParts<A>>::from_message_parts(s, v, ack)?;
+        let id = match s.extensions.get::<StageQueue>() {
+            Some(queue) => {
+                let mut pending = queue.0.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                pending.0 += 1;
+                let id = pending.0;
+                pending.1.push_back((id, msg.into()));
+                id
+            }
+            None => 0,
+        };
+        Ok(InTurn(id, std::marker::PhantomData))
+    }
+}
+
+/// Handle this connection's queued messages up to number `upto`, oldest first (see
+/// [`StageQueue`]).
+async fn next_staged(socket: SocketRef, relay: Arc<Relay>, upto: u64) {
+    let Some(queue) = socket.extensions.get::<StageQueue>() else { return };
+    let _turn = queue.0.turn.lock().await;
+    loop {
+        let next = {
+            let mut pending = queue.0.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.1.front().is_some_and(|(id, _)| *id <= upto) { pending.1.pop_front() } else { None }
+        };
+        let Some((_, message)) = next else { break };
+        match message {
+            Staged::Submit(msg) => {
+                if let Some(claims) = live_claims(&socket) {
+                    order_submit(&socket, &relay, &claims, msg, Origin::Submit).await;
+                }
+            }
+            Staged::Part(msg) => stage_part(socket.clone(), msg, relay.clone()).await,
+            Staged::Commit(msg) => commit_staged(socket.clone(), msg, relay.clone()).await,
+        }
+    }
+}
+
+async fn on_stage_part(socket: SocketRef, State(relay): State<Arc<Relay>>, queued: InTurn<StagePartMsg>) {
+    next_staged(socket, relay, queued.0).await;
+}
+
+async fn on_commit(socket: SocketRef, State(relay): State<Arc<Relay>>, queued: InTurn<CommitMsg>) {
+    next_staged(socket, relay, queued.0).await;
+}
+
+/// Keep one part of a step too large for one op (design 13), aside from the room: no peer and
+/// no saver sees it, and it is never ordered or checkpointed until its commit. Nothing answers
+/// a part that is kept; a refused one is answered with a staging code, and drops the parts.
+async fn stage_part(socket: SocketRef, msg: StagePartMsg, relay: Arc<Relay>) {
+    let Some(claims) = live_claims(&socket) else { return };
+    if !peer_caps(&socket).steps() {
+        tracing::debug!(room = %claims.rm, "dropping a staged part from a connection that did not name steps");
+        return;
+    }
+    if !claims.may_edit() {
+        refuse_step(&socket, &claims, StepRefusal::scoped(STEP_READ_ONLY, Refusal::ReadOnly.detail(), None));
+        return;
+    }
+    let decoded = craft_collab::update_from_wire(&msg.bytes);
+    let conn = socket.id.to_string();
+    let (max_part, max_total) = (relay.steps.max_bytes, max_staged_bytes(relay.text_cap));
+    let staged = {
+        let mut rooms = relay.rooms.lock().await;
+        match rooms.get_mut(&claims.rm).and_then(Room::step_mut).filter(|g| g.is_open_for(&claims.pid, msg.grant)) {
+            None => Err(steps::StageError::GrantEnded),
+            Some(grant) => match decoded {
+                Ok(bytes) => grant.stage(&conn, msg.n, msg.of, bytes, max_part, max_total),
+                Err(_) => {
+                    grant.drop_staging_of(&conn);
+                    Err(steps::StageError::Invalid)
+                }
+            },
+        }
+    };
+    if let Err(e) = staged {
+        refuse_stage(&socket, &relay, &claims, StepRefusal::scoped(e.code(), e.detail().to_owned(), None));
+    }
+}
+
+/// Order a staged step's parts as its one op (design 13): refused with `stage_grant_ended` when
+/// the grant is over or fenced out, `stage_incomplete` before every part arrived. The parts are
+/// taken out of the room whatever happens next; a refusal for now (`retry`) has the holder send
+/// them again.
+async fn commit_staged(socket: SocketRef, msg: CommitMsg, relay: Arc<Relay>) {
+    let Some(claims) = live_claims(&socket) else { return };
+    if !peer_caps(&socket).steps() {
+        tracing::debug!(room = %claims.rm, "dropping a commit from a connection that did not name steps");
+        return;
+    }
+    if !claims.may_edit() {
+        refuse_step(&socket, &claims, StepRefusal { local: msg.local, ..StepRefusal::scoped(STEP_READ_ONLY, Refusal::ReadOnly.detail(), None) });
+        return;
+    }
+    let conn = socket.id.to_string();
+    let staged = {
+        let mut rooms = relay.rooms.lock().await;
+        match rooms.get_mut(&claims.rm).and_then(Room::step_mut).filter(|g| g.is_open_for(&claims.pid, msg.grant)) {
+            None => Err(steps::StageError::GrantEnded),
+            Some(grant) => grant.staged_update(&conn),
+        }
+    };
+    let update = match staged {
+        Ok(update) => update,
+        Err(e) => {
+            let refusal = StepRefusal { local: msg.local, ..StepRefusal::scoped(e.code(), e.detail().to_owned(), None) };
+            refuse_stage(&socket, &relay, &claims, refusal);
+            return;
+        }
+    };
+    let params = serde_json::json!({ "scope": craft_collab::DOC_SCOPE, "ops": [craft_collab::update_to_wire(&update)] });
+    let submit = SubmitMsg {
+        local: msg.local,
+        command: craft_collab::CRDT_TEXT.to_owned(),
+        params,
+        scope: None,
+        fence: Some(FenceMsg { scope: STEP_SCOPE.to_owned(), token: msg.grant }),
+    };
+    // The parts stay staged until the op is ordered (the grant ends with them) or refused for
+    // good: a commit refused for now (`retry`) is sent again as it was, with no parts, and finds
+    // them (review I-2).
+    if order_submit(&socket, &relay, &claims, submit, Origin::Commit).await == Ordered::Refused {
+        let mut rooms = relay.rooms.lock().await;
+        if let Some(grant) = rooms.get_mut(&claims.rm).and_then(Room::step_mut).filter(|g| g.is_open_for(&claims.pid, msg.grant)) {
+            grant.drop_staging();
         }
     }
 }
@@ -2069,6 +2822,14 @@ async fn on_lock(socket: SocketRef, Data(msg): Data<ScopeMsg>, State(relay): Sta
 async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): State<Arc<Relay>>) {
     let Some(claims) = live_claims(&socket) else { return };
     let room_name = claims.room();
+    // A step is given back under the room's gate, so a step op being ordered either lands first
+    // (and its grant is over, so this releases nothing) or after the release (refused, fenced).
+    let step = msg.scope == STEP_SCOPE;
+    let gate = step.then(|| relay.gate(&claims.rm));
+    let _ordered = match &gate {
+        Some(gate) => Some(gate.lock().await),
+        None => None,
+    };
 
     let bus_released = {
         let mut bus = relay.bus.lock().await;
@@ -2089,10 +2850,20 @@ async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): 
             None => bus.release(&claims.rm, &msg.scope, &claims.pid).await.unwrap_or(false),
         }
     };
-    let mirror_released = {
+    let (mirror_released, ended) = {
         let mut rooms = relay.rooms.lock().await;
-        relay.room(&mut rooms, &claims.rm).unlock(&claims.pid, &msg.scope)
+        let room = relay.room(&mut rooms, &claims.rm);
+        // A waiter that gives the step up (it holds nothing) leaves the queue (review N-1).
+        if step && room.step().is_none_or(|g| g.holder != claims.pid) && room.forget_step_wait(&claims.pid) {
+            tracing::debug!(room = %claims.rm, peer = %claims.pid, "a step waiter gave up its place");
+        }
+        // The step's grant ends with its parts (design 15.1); with a token, only that grant's.
+        let ended = if step { room.end_step(Some(&claims.pid), msg.token) } else { None };
+        (room.unlock(&claims.pid, &msg.scope) || ended.is_some(), ended)
     };
+    if let Some(grant) = ended.as_ref().filter(|g| !g.done) {
+        steps::log::released(&claims.rm, grant, "unlocked");
+    }
 
     // A real release on the bus is announced, as before. One where the lease had already
     // lapsed on its own in Valkey, so there was nothing left for the bus to delete, but the
@@ -2103,7 +2874,11 @@ async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): 
     // check, so both stay false and nothing broadcasts, which is what keeps a late unlock for a
     // scope somebody else has since claimed a no-op.
     if bus_released || mirror_released {
-        emit_live(socket.within(room_name.clone()), "lock_released", &serde_json::json!({ "doc": room_name, "scope": msg.scope }));
+        emit_live(
+            socket.within(room_name.clone()),
+            "lock_released",
+            &serde_json::json!({ "doc": room_name, "scope": msg.scope, "reason": "unlocked" }),
+        );
     }
 }
 
@@ -2117,9 +2892,14 @@ async fn on_refresh(socket: SocketRef, Data(msg): Data<RefreshMsg>, State(relay)
     if !claims.may_edit() {
         return;
     }
+    // A step's lease is never extended (design 2.5): its refresh only asks whether it holds.
     let held = {
         let mut bus = relay.bus.lock().await;
-        bus.check_fence(&claims.rm, &msg.scope, &claims.pid, msg.token).await
+        if msg.scope == STEP_SCOPE {
+            bus.holds_fence(&claims.rm, &msg.scope, &claims.pid, msg.token).await.map(|left| left.is_some())
+        } else {
+            bus.check_fence(&claims.rm, &msg.scope, &claims.pid, msg.token).await
+        }
     };
     match held {
         Ok(true) => {}
@@ -2214,7 +2994,12 @@ async fn on_ephemeral(socket: SocketRef, Data(msg): Data<EphemeralMsg>, State(re
         return;
     }
 
-    let remembered = {
+    // A paused editor's readiness for one step is passed on and never kept: a joiner never
+    // needs an earlier step's (R1's rule for R2). Bounded like any ephemeral value.
+    let remembered = if msg.kind == STEP_READY_KIND {
+        let bytes = room::value_bytes(&msg.payload);
+        if bytes > room::EPHEMERAL_VALUE_BYTES { Err(Refusal::TooLarge { bytes }) } else { Ok(()) }
+    } else {
         let mut rooms = relay.rooms.lock().await;
         relay.room(&mut rooms, &claims.rm).remember_ephemeral(&claims.pid, &msg.kind, msg.payload.clone())
     };
@@ -2298,9 +3083,26 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
     }
     let room_name = claims.room();
 
-    let (dropped, gone, roster, empty) = {
+    let conn = socket.id.to_string();
+    relay.step_loops.lock().unwrap_or_else(std::sync::PoisonError::into_inner).forget(&conn);
+    // A peer holding a step leaves under the room's gate, as the lease timer and an unlock end a
+    // step (review M-2): a step op being ordered either lands first (and is `done`) or finds the
+    // grant ended, and none is announced after the step was released as `left`. Held until the
+    // step is given back. Any other leave does not wait on the gate: a grant parked on it finds
+    // the connection gone and gives its lease back.
+    // The check is read before the gate: a step granted to this peer in the few milliseconds
+    // between it and the leave still ends outside the gate (accepted in the M-2 re-review).
+    let holds_step = relay.rooms.lock().await.get(&claims.rm).and_then(Room::step).is_some_and(|g| g.holder == claims.pid);
+    let gate = relay.gate(&claims.rm);
+    let ordered = if holds_step { Some(gate.lock().await) } else { None };
+    let (dropped, gone, roster, empty, step, (steps_before, steps_after)) = {
         let mut rooms = relay.rooms.lock().await;
         let Some(room) = rooms.get_mut(&claims.rm) else { return };
+        // Whatever this connection staged goes with its link (design 15.1), even when the peer
+        // stays in the room on another connection: a part whose answer never came counts as
+        // never sent on the client's side.
+        room.drop_staging_of(&conn);
+        let steps_before = room.step_reason(relay.steps.on);
         // Keyed by this socket: a socket the peer has already replaced (a half-open link that
         // only now timed out) leaves nothing and tells nobody, so the roster never loses a
         // peer who is still connected, and a room is never closed with editors in it.
@@ -2308,7 +3110,13 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
             tracing::debug!(peer = %claims.pid, room = %claims.rm, "a replaced socket closed");
             return;
         };
-        let (dropped, gone) = (left.dropped, left.gone);
+        let (mut dropped, gone) = (left.dropped, left.gone);
+        // A step it held ends with it (`left`), its parts included.
+        let step = if gone { room.end_step(Some(&claims.pid), None) } else { None };
+        if step.is_some() && !dropped.iter().any(|s| s == STEP_SCOPE) {
+            dropped.push(STEP_SCOPE.to_owned());
+        }
+        let steps_after = room.step_reason(relay.steps.on);
         let roster = room.peers().to_vec();
         let empty = room.is_empty();
         if empty {
@@ -2329,7 +3137,7 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
                 }
             });
         }
-        (dropped, gone, roster, empty)
+        (dropped, gone, roster, empty, step, (steps_before, steps_after))
     };
 
     // Releasing on disconnect is what makes a lock safe to take at all. One
@@ -2342,15 +3150,27 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
     // nothing left in Valkey to delete, and that must not suppress telling the room, which is
     // exactly the silent-lapse gap this announcement exists to close.
     for scope in &dropped {
+        let grant = step.as_ref().filter(|_| scope == STEP_SCOPE);
         {
             let mut bus = relay.bus.lock().await;
-            let _ = bus.release(&claims.rm, scope, &claims.pid).await;
+            let _ = match grant {
+                // Fenced, so a step this peer was granted again on another relay is not given back.
+                Some(grant) => bus.release_fenced(&claims.rm, scope, &claims.pid, grant.token).await.map(|_| true),
+                None => bus.release(&claims.rm, scope, &claims.pid).await,
+            };
         }
-        emit_live(socket.to(room_name.clone()), "lock_released", &serde_json::json!({ "doc": room_name, "scope": scope }));
+        if let Some(grant) = grant.filter(|g| !g.done) {
+            steps::log::released(&claims.rm, grant, "left");
+        }
+        emit_live(socket.to(room_name.clone()), "lock_released", &serde_json::json!({ "doc": room_name, "scope": scope, "reason": "left" }));
     }
+    drop(ordered);
 
     if gone && !empty {
         emit_live(socket.to(room_name.clone()), "presence", &serde_json::json!({ "doc": room_name, "roster": roster }));
+        if steps_before != steps_after {
+            announce_steps(&relay, socket.to(room_name.clone()), &room_name, steps_after);
+        }
     }
 
     tracing::info!(peer = %claims.pid, room = %claims.rm, locks_dropped = dropped.len(), "peer left");

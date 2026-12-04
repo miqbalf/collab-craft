@@ -2657,7 +2657,7 @@ mod log_cap {
 mod step_fields_compat {
     use serde_json::json;
 
-    use crate::{Handshake, PROTO, ScopeMsg, check_proto, check_schema};
+    use crate::{Handshake, LockMsg, PROTO, check_proto, check_schema};
 
     #[test]
     fn a_handshake_naming_caps_is_read_as_before() {
@@ -2681,8 +2681,18 @@ mod step_fields_compat {
             kind: Some("layout".to_owned()),
         });
         assert_eq!(event, "lock");
-        let msg: ScopeMsg = serde_json::from_value(body).expect("a lock request");
+        let msg: LockMsg = serde_json::from_value(body).expect("a lock request");
         assert_eq!(msg.scope, "doc/step");
+        assert_eq!(msg.kind().as_deref(), Some("layout"));
+        assert!(!msg.slow());
+        // A kind that is not a short code is dropped, never passed on; `slow` counts only as `true`.
+        for (kind, slow) in [(json!("Hello world"), json!("yes")), (json!(7), json!(1)), (json!("x".repeat(17)), json!(null))] {
+            let msg: LockMsg = serde_json::from_value(json!({"scope": "doc/step", "kind": kind, "slow": slow})).expect("read leniently");
+            assert_eq!(msg.kind(), None, "{kind}");
+            assert!(!msg.slow());
+        }
+        let msg: LockMsg = serde_json::from_value(json!({"scope": "doc/step", "slow": true})).unwrap();
+        assert!(msg.slow());
     }
 
     /// A step-aware editor names `steps` beside the saver's `step`; the relay reads both.
@@ -2693,11 +2703,15 @@ mod step_fields_compat {
         assert_eq!(auth["caps"], json!(["steps"]));
         let h: Handshake = serde_json::from_value(auth).expect("a handshake");
         assert!(check_proto(&h).is_ok() && check_schema(&h).is_ok());
+        assert!(crate::steps::PeerCaps(crate::steps::caps_from(h.caps.as_ref())).steps());
+        // A malformed `caps` never refuses the handshake; it reads as none.
+        let h: Handshake = serde_json::from_value(json!({"token": "t", "proto": PROTO, "caps": "steps"})).expect("a handshake");
+        assert!(!crate::steps::PeerCaps(crate::steps::caps_from(h.caps.as_ref())).steps());
     }
 
     /// WordCraft's two schema generations never share a room, whichever came first, and a build
     /// variant (`_x1`, `_x2`) is a different schema too. (A join naming no schema still enters a
-    /// pinned room: refusing it in `wordcraft/2` rooms is R2's.)
+    /// pinned room only up to `wordcraft/1`: see `a_strict_room_refuses_a_join_naming_no_schema`.)
     #[test]
     fn wordcraft_1_and_2_refuse_each_other() {
         use crate::room::{Refusal, Room};

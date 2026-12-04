@@ -42,7 +42,12 @@ pub(crate) async fn start_capped(ping: Option<Duration>, text_cap: usize) -> Opt
 /// The relay as [`start_capped`] builds it, keeping an emptied room for `grace`.
 pub(crate) async fn start_with(ping: Option<Duration>, text_cap: usize, grace: Duration) -> Option<Harness> {
     let valkey = std::env::var("REVIEW_VALKEY_URL").ok()?;
-    let mut bus = Bus::connect(&valkey).await.expect("valkey");
+    Some(start_at(&valkey, ping, text_cap, grace).await)
+}
+
+/// [`start_with`] on the Valkey at `valkey` (a test with a Valkey of its own).
+pub(crate) async fn start_at(valkey: &str, ping: Option<Duration>, text_cap: usize, grace: Duration) -> Harness {
+    let mut bus = Bus::connect(valkey).await.expect("valkey");
     bus.check_writable().await.expect("writable");
     let relay = Arc::new(Relay {
         text_cap,
@@ -52,6 +57,9 @@ pub(crate) async fn start_with(ping: Option<Duration>, text_cap: usize, grace: D
         rooms: Mutex::new(Default::default()),
         gates: Default::default(),
         room_grace: grace,
+        steps: Default::default(),
+        step_loops: Default::default(),
+        io: Default::default(),
     });
     let mut builder = crate::sized(SocketIo::builder(), text_cap);
     if let Some(ping) = ping {
@@ -59,13 +67,14 @@ pub(crate) async fn start_with(ping: Option<Duration>, text_cap: usize, grace: D
     }
     let (layer, io) = builder.with_state(relay.clone()).build_layer();
     io.ns("/", on_connect);
+    let _ = relay.io.set(io.clone());
     let app = axum::Router::new().layer(layer);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Some(Harness { relay, url: format!("http://{addr}"), io })
+    Harness { relay, url: format!("http://{addr}"), io }
 }
 
 pub(crate) fn now() -> i64 {

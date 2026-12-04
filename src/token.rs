@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 /// provider already speaks it, and nothing is lost by matching.
 pub const PERMISSION_READ: u32 = 1;
 pub const PERMISSION_UPDATE: u32 = 2;
+/// The step right (exclusive steps, design 5.1): the holder may take `doc/step`, which pauses
+/// the other editors for one change. Only meaningful with [`PERMISSION_UPDATE`]; the Nextcloud
+/// app signs edit with steps as 7. Not the OCS "create" bit, which a ticket never carried.
+pub const PERMISSION_STEP: u32 = 4;
 
 /// How long a freshly minted token is good for.
 ///
@@ -99,6 +103,12 @@ impl Claims {
         self.perm & PERMISSION_UPDATE != 0
     }
 
+    /// Whether this peer may take a step (`doc/step`): an editor whose ticket carries
+    /// [`PERMISSION_STEP`]. A read ticket never may, whatever bits it names.
+    pub fn may_step(&self) -> bool {
+        self.may_edit() && self.perm & PERMISSION_STEP != 0
+    }
+
     /// The room name, which is also the Valkey key suffix.
     pub fn room(&self) -> String {
         format!("doc:{}", self.rm)
@@ -119,17 +129,16 @@ fn room_is_sane(room: &str) -> bool {
 /// `now` is passed in rather than read from the clock, so this is testable and
 /// so a caller that already knows the time does not read it twice.
 pub fn sign_at(secret: &[u8], room: &str, user: &str, display: &str, may_edit: bool, peer: &str, now: i64) -> Result<String, TokenError> {
+    let perm = if may_edit { PERMISSION_READ | PERMISSION_UPDATE } else { PERMISSION_READ };
+    sign_perm_at(secret, room, user, display, perm, peer, now)
+}
+
+/// [`sign_at`] with the permission bits given as they are (for a step right, [`PERMISSION_STEP`]).
+pub fn sign_perm_at(secret: &[u8], room: &str, user: &str, display: &str, perm: u32, peer: &str, now: i64) -> Result<String, TokenError> {
     if !room_is_sane(room) {
         return Err(TokenError::Room(room.to_owned()));
     }
-    let claims = Claims {
-        rm: room.to_owned(),
-        uid: user.to_owned(),
-        dsp: display.to_owned(),
-        perm: if may_edit { PERMISSION_READ | PERMISSION_UPDATE } else { PERMISSION_READ },
-        exp: now + LIFETIME_SECS,
-        pid: peer.to_owned(),
-    };
+    let claims = Claims { rm: room.to_owned(), uid: user.to_owned(), dsp: display.to_owned(), perm, exp: now + LIFETIME_SECS, pid: peer.to_owned() };
     let payload = serde_json::to_vec(&claims).map_err(|e| TokenError::Payload(e.to_string()))?;
     let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
 
@@ -181,6 +190,20 @@ mod tests {
     use super::*;
 
     const SECRET: &[u8] = b"a-shared-secret-at-least-32-chars-long";
+
+    /// The step right is bit 4, and only with the edit right: a read ticket naming it still
+    /// may not step, and an edit ticket without it may edit but not step.
+    #[test]
+    fn the_step_right_is_bit_four_on_an_edit_ticket() {
+        let claims = |perm| verify(&sign_perm_at(SECRET, "f", "u", "U", perm, "p", 1_000).unwrap(), SECRET, 1_001).unwrap();
+        let full = claims(PERMISSION_READ | PERMISSION_UPDATE | PERMISSION_STEP);
+        assert_eq!(full.perm, 7);
+        assert!(full.may_edit() && full.may_step());
+        let edit = claims(PERMISSION_READ | PERMISSION_UPDATE);
+        assert!(edit.may_edit() && !edit.may_step());
+        let read = claims(PERMISSION_READ | PERMISSION_STEP);
+        assert!(!read.may_edit() && !read.may_step());
+    }
 
     /// A token the current API mints round-trips.
     #[test]
