@@ -123,7 +123,7 @@ pub struct YReplica {
     /// same clock (both panic). So yrs only ever sees an update it can integrate whole.
     /// Each with the id it waits for: it is looked at again once the state vector passes it;
     /// and with the clock ranges its blocks write ([`YReplica::unblock`]).
-    waiting: Vec<(Vec<u8>, (u64, u32), Held)>,
+    waiting: Vec<Wait>,
     /// Parents of recently checked items, for the next check (see the `fits` module).
     seen: crate::fits::Seen,
     /// The document's state vector just after each undo whose step is still on the redo stack,
@@ -279,10 +279,7 @@ impl YReplica {
             Ready::Waiting(need) => {
                 self.wait(update, need);
                 // `wait` may have dropped everything held (past the bounds).
-                return match self.waiting.len().checked_sub(1) {
-                    Some(last) => self.unblock(last),
-                    None => Ok(()),
-                };
+                return self.unblock_marked();
             }
             Ready::Now => {}
         }
@@ -290,18 +287,31 @@ impl YReplica {
         if self.damaged {
             return applied;
         }
-        let before = self.doc.transact().state_vector();
         self.release()?;
-        if !self.waiting.is_empty() && self.doc.transact().state_vector() == before {
-            // Nothing waiting moved: a set that held each other back and waited on what just
-            // landed is still blocked, since each member's own need is inside the set.
-            self.unblock(0)?;
-        }
+        // What `release` looked at again and kept, now waiting on something else: a set that
+        // held each other back and waited on what just landed (or on what `release` itself
+        // applied) is looked at from each of them.
+        self.unblock_marked()?;
         if self.waiting.is_empty() && !self.doc.transact().has_missing_updates() {
             self.held = 0;
             self.held_bytes = 0;
         }
         applied
+    }
+
+    /// Run [`unblock`](Self::unblock) from every waiting update marked to be looked at
+    /// ([`Wait::recheck`]: it just arrived, or [`release`](Self::release) read it again and kept
+    /// it), sharing one index of what the waiting updates write until a merge changes them.
+    fn unblock_marked(&mut self) -> Result<(), LiveError> {
+        let mut index = None;
+        while let Some(from) = self.waiting.iter().position(|w| w.recheck) {
+            self.waiting[from].recheck = false;
+            self.unblock(from, &mut index)?;
+            if self.damaged {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// The waiting update `from` may need what another waiting update holds, which in turn
@@ -310,18 +320,23 @@ impl YReplica {
     /// which waits on the merge's first part, so neither ever lands. Every client before
     /// collab-craft's fix to `Live::chunked` sends such merges after a submit refused for now.
     ///
-    /// The set is found first, without merging: from `from`, each member's need that is not here
-    /// yet and that another waiting update writes ([`Held`]) brings that update in. Only a set
-    /// whose every missing need is written inside it is stuck; that set is merged and checked once (again only if the merge needs one more waiting update), and
-    /// applied as one when ready. A merge joins only content held here already, so it changes
-    /// nothing the parts would not. Work is bounded by what is held ([`MAX_PENDING_BYTES`]).
+    /// The set is found first, without merging: from `from`, each member's missing needs (its
+    /// own need, and every gap below or between the clock ranges it writes) bring in the
+    /// waiting update that writes them ([`Held`]). Only a set whose every missing need is
+    /// written inside it is stuck; that set is merged, and applied as one when ready (merged
+    /// again only if the merge still needs one more waiting update). A merge joins only content held here already, so
+    /// it changes nothing the parts would not. Work is bounded by what is held
+    /// ([`MAX_PENDING_BYTES`]).
     ///
-    /// A set that waits on something not here yet stays, each member now waiting on that, so
-    /// [`release`](Self::release) looks at it again when it lands. A set that can never apply
-    /// (the merge fails or panics on a reused clock, or the merged update is refused, or its
-    /// apply fails) is dropped with everything held, and a resync is raised: never a silent
-    /// stall.
-    fn unblock(&mut self, from: usize) -> Result<(), LiveError> {
+    /// A set that waits on something not here yet stays, the member that needs it now waiting
+    /// on that, so [`release`](Self::release) looks at it again when it lands. A set that can
+    /// never apply (the merge fails or panics on a reused clock, the merge needs a clock a
+    /// member writes, or the merged update is refused, or its apply fails) is
+    /// dropped with everything held, and a resync is raised: never a silent stall.
+    ///
+    /// `index` is which waiting update writes a clock, shared across calls; built here when
+    /// first needed and cleared when a merge changes what waits.
+    fn unblock(&mut self, from: usize, index: &mut Option<Index>) -> Result<(), LiveError> {
         #[cfg(test)]
         if OLD_RECEIVER.with(std::cell::Cell::get) {
             return Ok(());
@@ -332,49 +347,48 @@ impl YReplica {
         let sv = self.doc.transact().state_vector();
         let missing = |need: (u64, u32)| sv.get(&ClientID::new(need.0)) <= need.1;
         // The common case first, with nothing built: what `from` needs is written by no other
-        // waiting update, so it waits as usual.
-        let first = self.waiting[from].1;
-        if !missing(first) || !self.waiting.iter().enumerate().any(|(i, (_, _, held))| i != from && holds(held, first)) {
+        // waiting update, and it writes no clock range past a gap, so it waits as usual.
+        let first = self.waiting[from].need;
+        let gapped = gaps(&self.waiting[from].held, &sv).next().is_some();
+        if !gapped && (!missing(first) || !self.waiting.iter().enumerate().any(|(i, w)| i != from && holds(&w.held, first))) {
             return Ok(());
         }
-        // Which waiting update writes a clock, by its range's client and start.
-        let mut index: BTreeMap<(u64, u32), (u32, usize)> = BTreeMap::new();
-        for (i, (_, _, held)) in self.waiting.iter().enumerate() {
-            for (client, start, end) in held {
-                index.insert((*client, *start), (*end, i));
-            }
-        }
-        let holder = |need: (u64, u32)| {
-            index.range(..=(need.0, need.1)).next_back().filter(|((client, _), (end, _))| *client == need.0 && need.1 < *end).map(|(_, (_, i))| *i)
-        };
+        let built = index.get_or_insert_with(|| index_of(&self.waiting));
         // Follow the needs from `from`. A need not here and written by no waiting update means
-        // the set waits on something still to come, as usual (the common out-of-order case: one
-        // lookup per member, no merge). Only a set whose every missing need it writes itself is
-        // stuck.
+        // the set waits on something still to come (the common out-of-order case: no merge).
+        // Only a set whose every missing need it writes itself is stuck.
         let mut member = vec![false; self.waiting.len()];
         member[from] = true;
         let mut set = vec![from];
         let mut at = 0;
         while at < set.len() {
-            let need = self.waiting[set[at]].1;
+            let m = set[at];
             at += 1;
-            if !missing(need) {
-                continue;
-            }
-            match holder(need) {
-                None => return Ok(()),
-                Some(h) if !member[h] => {
-                    member[h] = true;
-                    set.push(h);
+            let needs: Vec<(u64, u32)> = std::iter::once(self.waiting[m].need).chain(gaps(&self.waiting[m].held, &sv)).collect();
+            for need in needs {
+                if !missing(need) {
+                    continue;
                 }
-                Some(_) => {}
+                match holder(built, need, &member) {
+                    Holder::None => {
+                        // Waits on what is not here yet: this member is looked at again when
+                        // that lands (its own need may sit inside the set).
+                        self.waiting[m].need = need;
+                        return Ok(());
+                    }
+                    Holder::Outside(h) => {
+                        member[h] = true;
+                        set.push(h);
+                    }
+                    Holder::Member => {}
+                }
             }
         }
         if set.len() == 1 {
             return Ok(());
         }
         loop {
-            let parts: Vec<&[u8]> = set.iter().map(|i| self.waiting[*i].0.as_slice()).collect();
+            let parts: Vec<&[u8]> = set.iter().map(|i| self.waiting[*i].update.as_slice()).collect();
             let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| yrs::merge_updates_v1(parts))).ok().and_then(Result::ok);
             let Some(merged) = merged else {
                 log::warn!("collab: {} waiting updates hold each other back and do not merge; dropped, resync needed", set.len());
@@ -382,15 +396,21 @@ impl YReplica {
                 return Ok(());
             };
             match readiness(&self.doc, &merged, &mut self.seen, crate::fits::MAX_STATE_ITEMS) {
-                Ready::Waiting(next) => match holder(next).filter(|h| !member[*h]) {
-                    Some(h) => {
+                Ready::Waiting(next) => match holder(built, next, &member) {
+                    Holder::Outside(h) => {
                         member[h] = true;
                         set.push(h);
                     }
-                    None => {
+                    Holder::Member => {
+                        // The merge needs a clock one of its own parts writes: never ready.
+                        log::warn!("collab: {} waiting updates merged need a clock they write; dropped, resync needed", set.len());
+                        self.drop_held();
+                        return Ok(());
+                    }
+                    Holder::None => {
                         // Waits on what is not here yet: look again when that lands.
                         for m in &set {
-                            self.waiting[*m].1 = next;
+                            self.waiting[*m].need = next;
                         }
                         return Ok(());
                     }
@@ -406,6 +426,8 @@ impl YReplica {
                     for i in set.into_iter().rev() {
                         self.waiting.remove(i);
                     }
+                    // The index no longer matches what waits.
+                    *index = None;
                     let applied = self.apply_now(&merged);
                     if self.damaged {
                         return applied;
@@ -427,9 +449,10 @@ impl YReplica {
         }
     }
 
-    /// Keep `update` until what it needs has landed.
+    /// Keep `update` until what it needs has landed. It is looked at for a stuck set next
+    /// ([`Wait::recheck`]).
     fn wait(&mut self, update: &[u8], need: (u64, u32)) {
-        self.waiting.push((update.to_vec(), need, held_by(update)));
+        self.waiting.push(Wait { update: update.to_vec(), need, held: held_by(update), recheck: true });
         self.held += 1;
         self.held_bytes += update.len();
         if self.held > MAX_PENDING_UPDATES || self.held_bytes > MAX_PENDING_BYTES {
@@ -443,7 +466,8 @@ impl YReplica {
     }
 
     /// Apply what waits and is ready now, until nothing more lands. One that is refused now (its
-    /// parent turned out unable to hold it) is dropped.
+    /// parent turned out unable to hold it) is dropped. One read again and kept (it waits on
+    /// something else now) is marked to be looked at for a stuck set ([`Wait::recheck`]).
     fn release(&mut self) -> Result<(), LiveError> {
         let mut seen = StateVector::default();
         loop {
@@ -452,18 +476,22 @@ impl YReplica {
                 return Ok(());
             }
             let mut keep = Vec::new();
-            for (u, need, held) in std::mem::take(&mut self.waiting) {
+            for mut w in std::mem::take(&mut self.waiting) {
                 // Only what the state vector has passed the need of can have changed.
-                if now.get(&ClientID::new(need.0)) <= need.1 {
-                    keep.push((u, need, held));
+                if now.get(&ClientID::new(w.need.0)) <= w.need.1 {
+                    keep.push(w);
                     continue;
                 }
                 // Already read under its cap when it arrived.
-                match readiness(&self.doc, &u, &mut self.seen, crate::fits::MAX_STATE_ITEMS) {
-                    Ready::Waiting(need) => keep.push((u, need, held)),
+                match readiness(&self.doc, &w.update, &mut self.seen, crate::fits::MAX_STATE_ITEMS) {
+                    Ready::Waiting(need) => {
+                        w.need = need;
+                        w.recheck = true;
+                        keep.push(w);
+                    }
                     Ready::Refused | Ready::TooLarge => log::warn!("collab: a waiting update does not fit the document; dropped"),
                     Ready::Now => {
-                        let applied = self.apply_now(&u);
+                        let applied = self.apply_now(&w.update);
                         if self.damaged {
                             self.waiting = keep;
                             return applied;
@@ -826,6 +854,83 @@ impl Drop for OldReceiver {
     fn drop(&mut self) {
         OLD_RECEIVER.with(|o| o.set(false));
     }
+}
+
+/// An update waiting in [`YReplica`] for something its document lacks.
+#[derive(Clone)]
+struct Wait {
+    update: Vec<u8>,
+    /// The id it waits for: it is read again once the state vector passes it.
+    need: (u64, u32),
+    /// The clock ranges its blocks write.
+    held: Held,
+    /// Look at it for a stuck set ([`YReplica::unblock`]): it just arrived, or it was read
+    /// again and waits on something else now.
+    recheck: bool,
+}
+
+/// Which waiting update writes a clock: per range start (client, clock), every range there
+/// as its end and the waiting update's index. Ranges may nest or repeat (a resend overlaps the
+/// original, a duplicate arrives), so a start keeps them all.
+type Index = BTreeMap<(u64, u32), Vec<(u32, usize)>>;
+
+fn index_of(waiting: &[Wait]) -> Index {
+    let mut index: Index = BTreeMap::new();
+    for (i, w) in waiting.iter().enumerate() {
+        for (client, start, end) in &w.held {
+            index.entry((*client, *start)).or_default().push((*end, i));
+        }
+    }
+    index
+}
+
+/// Who writes a needed clock among the waiting updates.
+enum Holder {
+    /// Nobody: it is still to come.
+    None,
+    /// A waiting update outside the set (by index).
+    Outside(usize),
+    /// Only members of the set.
+    Member,
+}
+
+/// The waiting update that writes `need`, one outside the set (`member`) first. Every range
+/// starting at or below the clock is looked at, so a short range never hides a longer one that
+/// covers it.
+fn holder(index: &Index, need: (u64, u32), member: &[bool]) -> Holder {
+    let mut found = Holder::None;
+    for (_, ranges) in index.range((need.0, 0)..=need).rev() {
+        for (end, i) in ranges {
+            if need.1 < *end {
+                if !member[*i] {
+                    return Holder::Outside(*i);
+                }
+                found = Holder::Member;
+            }
+        }
+    }
+    found
+}
+
+/// The first missing clock of every gap in `held` against `sv`: below each client's first range,
+/// and between its ranges. A waiting update needs all of them, whatever its stored need says.
+fn gaps<'a>(held: &'a [(u64, u32, u32)], sv: &'a StateVector) -> impl Iterator<Item = (u64, u32)> + 'a {
+    let mut by_client: BTreeMap<u64, Vec<(u32, u32)>> = BTreeMap::new();
+    for (client, start, end) in held {
+        by_client.entry(*client).or_default().push((*start, *end));
+    }
+    by_client.into_iter().flat_map(move |(client, mut ranges)| {
+        ranges.sort_unstable();
+        let mut have = sv.get(&ClientID::new(client));
+        let mut out = Vec::new();
+        for (start, end) in ranges {
+            if start > have {
+                out.push((client, have));
+            }
+            have = have.max(end);
+        }
+        out
+    })
 }
 
 /// The clock ranges a waiting update's blocks write: client, start, end (exclusive). A crafted
