@@ -306,6 +306,32 @@ async fn an_app_without_the_route_is_paused_then_tried_again_with_new_steps_only
     assert_eq!(parsed(&posts[1].2)["dropped"].as_u64(), Some(seqs(0).len() as u64), "the gap is reported");
 }
 
+/// N2 review M7: a dropped batch that itself reported a gap gives that gap back with its own
+/// steps, so the next batch that lands reports every step lost, not only the last batch's. Both
+/// ways a batch is dropped at once: refused for good (403) and no route (404).
+#[tokio::test]
+async fn a_dropped_batch_keeps_the_gap_it_carried() {
+    for refusal in [403, 404] {
+        let mut rig = Rig::new(&audited()).await;
+        rig.nc.script_audit(&[refusal, refusal, 200]);
+        let steps = |posts: &[(String, String, Vec<u8>)], i: usize| parsed(&posts[i].2)["steps"].as_array().unwrap().len() as u64;
+        rig.step().await;
+        let posts = rig.posts(1).await;
+        assert_eq!(parsed(&posts[0].2)["dropped"], 0);
+        rig.step().await;
+        let posts = rig.posts(2).await;
+        assert_eq!(parsed(&posts[1].2)["dropped"].as_u64(), Some(steps(&posts, 0)), "{refusal}: the first batch's gap");
+        rig.step().await;
+        let posts = rig.posts(3).await;
+        assert_eq!(posts.len(), 3, "{refusal}");
+        assert_eq!(
+            parsed(&posts[2].2)["dropped"].as_u64(),
+            Some(steps(&posts, 0) + steps(&posts, 1)),
+            "{refusal}: the gap the second batch carried was lost with it"
+        );
+    }
+}
+
 #[tokio::test]
 async fn steps_off_or_no_route_posts_nothing() {
     for settings in [StepSettings { enabled: false, ..audited() }, StepSettings { audit_route: None, ..audited() }] {

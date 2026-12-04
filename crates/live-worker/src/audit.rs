@@ -391,7 +391,10 @@ async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::U
         }
         let n = p.queue.len().min(BATCH_MAX);
         let steps: Vec<StepRecord> = p.queue.drain(..n).collect();
+        // The gap this batch reports. When the batch itself is dropped, that gap is lost with it,
+        // so it goes back into the count together with the batch's own steps (N2 review M7).
         let dropped = std::mem::take(&mut p.dropped);
+        let lost = dropped + steps.len() as u64;
         let body = match serde_json::to_vec(&Batch { v: 1, room: &room, file: &file_name, sent_at: unix_ms(), dropped, steps: &steps }) {
             Ok(b) => b,
             Err(e) => {
@@ -406,14 +409,14 @@ async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::U
                 Ok(()) => break,
                 Err(PostFail::Drop(why)) => {
                     say(&room, format_args!("step audit: the app refused a batch of {} ({why}); dropped", steps.len()));
-                    p.dropped += steps.len() as u64;
+                    p.dropped += lost;
                     break;
                 }
                 Err(PostFail::Unsupported) => {
                     if !std::mem::replace(&mut told_unsupported, true) {
                         say(&room, "step audit: the app has no audit route yet; batches are dropped and tried again later");
                     }
-                    p.dropped += steps.len() as u64;
+                    p.dropped += lost;
                     p.collect(&mut rx, Instant::now() + Duration::from_millis(t.unsupported_pause_ms), false).await;
                     break;
                 }
@@ -424,7 +427,7 @@ async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::U
                         final_tries += 1;
                         if final_tries >= FINAL_TRIES {
                             say(&room, format_args!("step audit: {} steps not delivered ({why})", steps.len() + p.queue.len()));
-                            p.dropped += steps.len() as u64;
+                            p.dropped += lost;
                             if p.closed {
                                 p.answer_flushes();
                                 return;
