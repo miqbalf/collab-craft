@@ -265,7 +265,11 @@ impl YReplica {
             Ready::TooLarge => return Err(LiveError::TooLarge),
             Ready::Waiting(need) => {
                 self.wait(update, need);
-                return self.unblock(need);
+                // `wait` may have dropped everything held (past the bounds).
+                return match self.waiting.len().checked_sub(1) {
+                    Some(last) => self.unblock(last),
+                    None => Ok(()),
+                };
             }
             Ready::Now => {}
         }
@@ -273,7 +277,13 @@ impl YReplica {
         if self.damaged {
             return applied;
         }
+        let before = self.doc.transact().state_vector();
         self.release()?;
+        if !self.waiting.is_empty() && self.doc.transact().state_vector() == before {
+            // Nothing waiting moved: a set that held each other back and waited on what just
+            // landed is still blocked, since each member's own need is inside the set.
+            self.unblock(0)?;
+        }
         if self.waiting.is_empty() && !self.doc.transact().has_missing_updates() {
             self.held = 0;
             self.held_bytes = 0;
@@ -281,28 +291,98 @@ impl YReplica {
         applied
     }
 
-    /// The update just put in `waiting` needs `need`, which may sit in another waiting update
-    /// that in turn needs this one: a peer that sent its own edits again merged across a hole
-    /// (an edit of its own the room ordered alone, between them). The merge has a hole there and
-    /// waits on that edit, which waits on the merge's first part, so neither ever lands. Every
-    /// client before collab-craft's fix to `Live::chunked` sends such merges after a submit
-    /// refused for now.
+    /// The waiting update `from` may need what another waiting update holds, which in turn
+    /// needs it: a peer that sent its own edits again merged across a hole (an edit of its own
+    /// the room ordered alone, between them). The merge has a hole there and waits on that edit,
+    /// which waits on the merge's first part, so neither ever lands. Every client before
+    /// collab-craft's fix to `Live::chunked` sends such merges after a submit refused for now.
     ///
-    /// So the waiting updates that hold what the set needs are merged into it, one at a time,
-    /// up to [`MAX_UNBLOCK`] of them, until the merge is ready, then applied as one. A merge
-    /// joins only content that is already here, so it changes nothing the parts would not; a
-    /// set that never becomes ready is left waiting as it was.
-    fn unblock(&mut self, mut need: (u64, u32)) -> Result<(), LiveError> {
-        let Some(last) = self.waiting.len().checked_sub(1) else { return Ok(()) };
-        let mut set = vec![last];
-        for _ in 0..MAX_UNBLOCK {
-            let holder = self.waiting.iter().enumerate().position(|(i, (_, _, held))| !set.contains(&i) && holds(held, need));
-            let Some(i) = holder else { return Ok(()) };
-            set.push(i);
-            let Ok(merged) = yrs::merge_updates_v1(set.iter().map(|i| self.waiting[*i].0.as_slice())) else { return Ok(()) };
+    /// The set is found first, without merging: from `from`, each member's need that is not here
+    /// yet and that another waiting update writes ([`Held`]) brings that update in. Only a set
+    /// whose every missing need is written inside it is stuck; that set is merged and checked once (again only if the merge needs one more waiting update), and
+    /// applied as one when ready. A merge joins only content held here already, so it changes
+    /// nothing the parts would not. Work is bounded by what is held ([`MAX_PENDING_BYTES`]).
+    ///
+    /// A set that waits on something not here yet stays, each member now waiting on that, so
+    /// [`release`](Self::release) looks at it again when it lands. A set that can never apply
+    /// (the merge fails or panics on a reused clock, or the merged update is refused, or its
+    /// apply fails) is dropped with everything held, and a resync is raised: never a silent
+    /// stall.
+    fn unblock(&mut self, from: usize) -> Result<(), LiveError> {
+        if from >= self.waiting.len() {
+            return Ok(());
+        }
+        let sv = self.doc.transact().state_vector();
+        let missing = |need: (u64, u32)| sv.get(&ClientID::new(need.0)) <= need.1;
+        // The common case first, with nothing built: what `from` needs is written by no other
+        // waiting update, so it waits as usual.
+        let first = self.waiting[from].1;
+        if !missing(first) || !self.waiting.iter().enumerate().any(|(i, (_, _, held))| i != from && holds(held, first)) {
+            return Ok(());
+        }
+        // Which waiting update writes a clock, by its range's client and start.
+        let mut index: BTreeMap<(u64, u32), (u32, usize)> = BTreeMap::new();
+        for (i, (_, _, held)) in self.waiting.iter().enumerate() {
+            for (client, start, end) in held {
+                index.insert((*client, *start), (*end, i));
+            }
+        }
+        let holder = |need: (u64, u32)| {
+            index.range(..=(need.0, need.1)).next_back().filter(|((client, _), (end, _))| *client == need.0 && need.1 < *end).map(|(_, (_, i))| *i)
+        };
+        // Follow the needs from `from`. A need not here and written by no waiting update means
+        // the set waits on something still to come, as usual (the common out-of-order case: one
+        // lookup per member, no merge). Only a set whose every missing need it writes itself is
+        // stuck.
+        let mut member = vec![false; self.waiting.len()];
+        member[from] = true;
+        let mut set = vec![from];
+        let mut at = 0;
+        while at < set.len() {
+            let need = self.waiting[set[at]].1;
+            at += 1;
+            if !missing(need) {
+                continue;
+            }
+            match holder(need) {
+                None => return Ok(()),
+                Some(h) if !member[h] => {
+                    member[h] = true;
+                    set.push(h);
+                }
+                Some(_) => {}
+            }
+        }
+        if set.len() == 1 {
+            return Ok(());
+        }
+        loop {
+            let parts: Vec<&[u8]> = set.iter().map(|i| self.waiting[*i].0.as_slice()).collect();
+            let merged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| yrs::merge_updates_v1(parts))).ok().and_then(Result::ok);
+            let Some(merged) = merged else {
+                log::warn!("collab: {} waiting updates hold each other back and do not merge; dropped, resync needed", set.len());
+                self.drop_held();
+                return Ok(());
+            };
             match readiness(&self.doc, &merged, &mut self.seen, crate::fits::MAX_STATE_ITEMS) {
-                Ready::Waiting(next) => need = next,
-                Ready::Refused | Ready::TooLarge => return Ok(()),
+                Ready::Waiting(next) => match holder(next).filter(|h| !member[*h]) {
+                    Some(h) => {
+                        member[h] = true;
+                        set.push(h);
+                    }
+                    None => {
+                        // Waits on what is not here yet: look again when that lands.
+                        for m in &set {
+                            self.waiting[*m].1 = next;
+                        }
+                        return Ok(());
+                    }
+                },
+                Ready::Refused | Ready::TooLarge => {
+                    log::warn!("collab: {} waiting updates hold each other back and do not fit together; dropped, resync needed", set.len());
+                    self.drop_held();
+                    return Ok(());
+                }
                 Ready::Now => {
                     log::info!("collab: {} waiting updates held each other back; applied together", set.len());
                     set.sort_unstable();
@@ -313,16 +393,21 @@ impl YReplica {
                     if self.damaged {
                         return applied;
                     }
+                    if applied.is_err() {
+                        // Its members are out of `waiting` and not in the document.
+                        log::warn!("collab: waiting updates applied together were refused; dropped, resync needed");
+                        self.drop_held();
+                        return Ok(());
+                    }
                     self.release()?;
                     if self.waiting.is_empty() && !self.doc.transact().has_missing_updates() {
                         self.held = 0;
                         self.held_bytes = 0;
                     }
-                    return applied;
+                    return Ok(());
                 }
             }
         }
-        Ok(())
     }
 
     /// Keep `update` until what it needs has landed.
@@ -699,10 +784,9 @@ fn integrate_checked(doc: &Doc, update: &[u8], checked: bool, seen: &mut crate::
     }
 }
 
-/// The most waiting updates [`YReplica::unblock`] merges into one set.
-const MAX_UNBLOCK: usize = 16;
-
-/// The clock ranges a waiting update's blocks write: client, start, end (exclusive).
+/// The clock ranges a waiting update's blocks write: client, start, end (exclusive). A crafted
+/// update with many skips can make this several times its own size, still within
+/// [`MAX_PENDING_BYTES`] of updates held.
 type Held = Vec<(u64, u32, u32)>;
 
 /// [`Held`] for `update`; nothing when the walk cannot read it.
