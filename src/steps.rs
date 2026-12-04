@@ -53,10 +53,12 @@ pub const LOOP_PAUSE: Duration = Duration::from_secs(5);
 /// must not flood the log.
 pub const REFUSAL_LOG_EVERY: u64 = 100;
 
-/// How long a refused step request keeps its place in the room's queue without asking again
-/// (design 12.2: others queue, in order). Every release starts the count again, so a waiter
-/// behind a long step keeps its place while it waits for the release.
-pub const STEP_WAIT_EXPIRY: Duration = Duration::from_secs(10);
+/// How long a refused step request keeps its place in the room's queue once no step runs
+/// (design 12.2: others queue, in order): from the step's release, or from the waiter's last
+/// request, whichever is later. An honest waiter asks again on the release within a round trip;
+/// one that gave up without saying so holds nobody up for longer than this. While a step runs a
+/// waiter keeps its place however long the step takes (review N-1, N-2).
+pub const STEP_CLAIM_WINDOW: Duration = Duration::from_secs(2);
 
 /// What a step op whose lease is about to lapse needs left of it to be ordered: the lesser of
 /// one second and a quarter of its lease. An op checked with less could be ordered after the

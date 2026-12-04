@@ -2284,19 +2284,27 @@ async fn on_lock(socket: SocketRef, Data(msg): Data<LockMsg>, State(relay): Stat
             let mut rooms = relay.rooms.lock().await;
             let room = relay.room(&mut rooms, &claims.rm);
             if room.step().is_some_and(|g| g.holder == claims.pid) {
-                Some(claims.pid.clone())
+                Some((claims.pid.clone(), None))
             } else {
                 let ahead = room.step_queue_ahead(&claims.pid, now);
                 if ahead.is_some() {
                     room.note_step_wait(&claims.pid, now);
                 }
                 // Named as the step's holder while one runs, as the bus would; else the waiter
-                // the step goes to next.
-                ahead.map(|waiter| room.step().map_or(waiter, |g| g.holder.clone()))
+                // the step goes to next, with how long until that waiter's claim lapses (no
+                // release follows if it never claims it, review N-1).
+                ahead.map(|(waiter, retry)| match room.step() {
+                    Some(g) => (g.holder.clone(), None),
+                    None => (waiter, retry),
+                })
             }
         };
-        if let Some(holder) = ahead {
-            let _ = socket.emit("lock_denied", &serde_json::json!({ "doc": room_name, "scope": msg.scope, "holder": holder }));
+        if let Some((holder, retry)) = ahead {
+            let mut denied = serde_json::json!({ "doc": room_name, "scope": msg.scope, "holder": holder });
+            if let Some(retry) = retry {
+                denied["retry_ms"] = serde_json::json!(steps::ms(retry).max(1));
+            }
+            let _ = socket.emit("lock_denied", &denied);
             return;
         }
     }
@@ -2833,6 +2841,10 @@ async fn on_unlock(socket: SocketRef, Data(msg): Data<UnlockMsg>, State(relay): 
     let (mirror_released, ended) = {
         let mut rooms = relay.rooms.lock().await;
         let room = relay.room(&mut rooms, &claims.rm);
+        // A waiter that gives the step up (it holds nothing) leaves the queue (review N-1).
+        if step && room.step().is_none_or(|g| g.holder != claims.pid) && room.forget_step_wait(&claims.pid) {
+            tracing::debug!(room = %claims.rm, peer = %claims.pid, "a step waiter gave up its place");
+        }
         // The step's grant ends with its parts (design 15.1); with a token, only that grant's.
         let ended = if step { room.end_step(Some(&claims.pid), msg.token) } else { None };
         (room.unlock(&claims.pid, &msg.scope) || ended.is_some(), ended)
@@ -3066,6 +3078,8 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
     // grant ended, and none is announced after the step was released as `left`. Held until the
     // step is given back. Any other leave does not wait on the gate: a grant parked on it finds
     // the connection gone and gives its lease back.
+    // The check is read before the gate: a step granted to this peer in the few milliseconds
+    // between it and the leave still ends outside the gate (accepted in the M-2 re-review).
     let holds_step = relay.rooms.lock().await.get(&claims.rm).and_then(Room::step).is_some_and(|g| g.holder == claims.pid);
     let gate = relay.gate(&claims.rm);
     let ordered = if holds_step { Some(gate.lock().await) } else { None };

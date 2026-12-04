@@ -455,6 +455,9 @@ pub struct Room {
     /// it last asked or last saw a step end. The queue of design 12.2: the step goes to the
     /// waiter refused first ([`Room::step_queue_ahead`]), and a grant logs how long it waited.
     step_waits: HashMap<String, (std::time::Instant, std::time::Instant)>,
+    /// When the last step grant ended: a waiter's claim window runs from here or from its last
+    /// request, whichever is later ([`crate::steps::STEP_CLAIM_WINDOW`]).
+    step_released: Option<std::time::Instant>,
 }
 
 /// The ephemeral kind that records a save: `{seq, etag}`.
@@ -1021,11 +1024,8 @@ impl Room {
         if self.locks.get(craft_collab::proto::STEP_SCOPE).is_some_and(|h| *h == grant.holder) {
             self.locks.remove(craft_collab::proto::STEP_SCOPE);
         }
-        // Every waiter has its full time again to ask, now that the step is free.
-        let now = std::time::Instant::now();
-        for (_, last) in self.step_waits.values_mut() {
-            *last = now;
-        }
+        // Every waiter's claim window starts again, now that the step is free.
+        self.step_released = Some(std::time::Instant::now());
         Some(grant)
     }
 
@@ -1036,17 +1036,32 @@ impl Room {
     }
 
     /// The waiter a step request from `peer` must let go first (design 12.2, in order): the one
-    /// refused earliest, when that is not `peer`. A waiter that has not asked for
-    /// [`crate::steps::STEP_WAIT_EXPIRY`] since its last refusal or the last release lost its
-    /// place, and is forgotten here.
-    pub fn step_queue_ahead(&mut self, peer: &str, now: std::time::Instant) -> Option<String> {
-        self.step_waits.retain(|_, (_, last)| now.saturating_duration_since(*last) <= crate::steps::STEP_WAIT_EXPIRY);
+    /// refused earliest, when that is not `peer`; and, while no step runs, how long until that
+    /// waiter's claim lapses (the asker asks again then).
+    ///
+    /// While a step runs every waiter keeps its place, however long the step takes (review N-2).
+    /// Once none runs, a waiter keeps it for [`crate::steps::STEP_CLAIM_WINDOW`] from the release
+    /// or from its own last request, whichever is later, and is forgotten here after that
+    /// (review N-1): a waiter that gave up without saying so holds nobody up for long.
+    pub fn step_queue_ahead(&mut self, peer: &str, now: std::time::Instant) -> Option<(String, Option<std::time::Duration>)> {
+        let running = self.step.as_ref().is_some_and(|g| !g.done);
+        let released = self.step_released;
+        let closes = |last: std::time::Instant| released.map_or(last, |r| r.max(last)) + crate::steps::STEP_CLAIM_WINDOW;
+        if !running {
+            self.step_waits.retain(|_, (_, last)| now <= closes(*last));
+        }
         let mine = self.step_waits.get(peer).map(|(first, _)| *first);
         self.step_waits
             .iter()
             .filter(|(who, (first, _))| who.as_str() != peer && mine.is_none_or(|mine| *first < mine))
             .min_by_key(|(_, (first, _))| *first)
-            .map(|(who, _)| who.clone())
+            .map(|(who, (_, last))| (who.clone(), (!running).then(|| closes(*last).saturating_duration_since(now))))
+    }
+
+    /// Forget `peer`'s place in the step queue: it gave up (an `unlock` of the step scope from a
+    /// peer that does not hold it).
+    pub fn forget_step_wait(&mut self, peer: &str) -> bool {
+        self.step_waits.remove(peer).is_some()
     }
 
     /// How long `peer` has waited for a step grant, and forget it.
@@ -1506,28 +1521,45 @@ mod tests {
         assert_eq!(r.step_reason(true), None);
     }
 
-    /// Review I-4: the step goes to the waiter refused first; a waiter that stops asking loses
-    /// its place after the expiry, and a release gives every waiter its time again.
+    /// Review I-4, N-1, N-2: the step goes to the waiter refused first. While a step runs, a
+    /// waiter keeps its place however long it runs; once none runs, only for the claim window
+    /// from the release or its last request, and the asker is told when that window closes. A
+    /// waiter that gives up is forgotten at once.
     #[test]
-    fn step_waiters_are_served_in_the_order_they_were_refused() {
+    fn step_waiters_are_served_in_order_and_keep_their_place_only_while_it_counts() {
+        use crate::steps::{STEP_CLAIM_WINDOW, STEP_SLOW_LEASE, StepGrant};
         use std::time::{Duration, Instant};
+        let ahead = |r: &mut Room, who: &str, at: Instant| r.step_queue_ahead(who, at).map(|(w, _)| w);
         let mut r = Room::default();
         let t0 = Instant::now();
         assert_eq!(r.step_queue_ahead("alice", t0), None, "nobody waits");
+        assert!(r.begin_step(StepGrant::new("dave", "dave", 1, None, STEP_SLOW_LEASE, Duration::ZERO)).is_none());
         r.note_step_wait("bob", t0);
         r.note_step_wait("carol", t0 + Duration::from_millis(10));
-        assert_eq!(r.step_queue_ahead("alice", t0).as_deref(), Some("bob"), "alice is not waiting: bob is ahead");
-        assert_eq!(r.step_queue_ahead("carol", t0).as_deref(), Some("bob"));
+        assert_eq!(ahead(&mut r, "alice", t0).as_deref(), Some("bob"), "alice is not waiting: bob is ahead");
+        assert_eq!(ahead(&mut r, "carol", t0).as_deref(), Some("bob"));
         assert_eq!(r.step_queue_ahead("bob", t0), None, "bob is first");
-        // Asking again keeps the first place.
-        r.note_step_wait("bob", t0 + Duration::from_secs(5));
-        assert_eq!(r.step_queue_ahead("carol", t0 + Duration::from_secs(5)).as_deref(), Some("bob"));
-        let waited = r.take_step_wait("bob");
+        // A slow step runs on: nobody loses a place, however long since it last asked (N-2).
+        let deep = t0 + Duration::from_secs(25);
+        assert_eq!(r.step_queue_ahead("alice", deep), Some(("bob".to_owned(), None)), "no retry while a step runs");
+        // The step ends: bob has the claim window to ask again.
+        let released = Instant::now();
+        r.end_step(Some("dave"), Some(1)).unwrap();
+        let (who, retry) = r.step_queue_ahead("alice", released + Duration::from_millis(500)).unwrap();
+        assert_eq!(who, "bob");
+        let retry = retry.expect("told when bob's claim lapses");
+        assert!(retry <= STEP_CLAIM_WINDOW && retry > Duration::from_millis(1_000), "{retry:?}");
+        // Bob never asks again: past the window both stale waiters are gone (N-1).
+        assert_eq!(r.step_queue_ahead("alice", released + STEP_CLAIM_WINDOW + Duration::from_millis(50)), None);
+        // A waiter that gives up is forgotten at once.
+        r.note_step_wait("erin", Instant::now());
+        assert!(r.forget_step_wait("erin"));
+        assert_eq!(r.step_queue_ahead("alice", Instant::now()), None);
+        let waited = {
+            r.note_step_wait("bob", t0);
+            r.take_step_wait("bob")
+        };
         assert!(waited < Duration::from_secs(60));
-        assert_eq!(r.step_queue_ahead("alice", t0 + Duration::from_secs(5)).as_deref(), Some("carol"));
-        // Carol has not asked for longer than the expiry: her place is gone.
-        let late = t0 + Duration::from_millis(10) + crate::steps::STEP_WAIT_EXPIRY + Duration::from_millis(1);
-        assert_eq!(r.step_queue_ahead("alice", late), None);
     }
 
     /// A step grant: begun, its op stamped in the history, ended only by its own holder and

@@ -1061,3 +1061,79 @@ async fn a_step_refresh_that_does_not_hold_is_told_lock_lost() {
     a.send("refresh", json!({ "scope": STEP, "token": token })).await;
     assert_eq!(a.next("lock_lost").await["token"].as_u64(), Some(token), "a refresh after the step ended");
 }
+
+/// Review N-1: a waiter that stopped asking holds a new requester up only for the claim window
+/// after the release: the requester is told when it lapses (`retry_ms`) and is granted then,
+/// well within R1's 10 s give-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn an_abandoned_waiter_holds_nobody_up_past_its_claim_window() {
+    let Some(h) = start().await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-abandoned").await;
+    let mut c = Wire::connect(&h.url, &room, editor("carol")).await;
+    let token = token_of(&a.take().await);
+    b.ask("layout").await;
+    assert_eq!(b.next("lock_denied").await["holder"], "alice");
+    // Bob gives up without a word.
+    let mut text = Replica::seeded(1, "hello");
+    a.submit_step(1, text.insert(0, "x"), token).await;
+    assert_eq!(c.next("lock_released").await["reason"], "done");
+    let released = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    c.ask("layout").await;
+    let denied = c.next("lock_denied").await;
+    assert_eq!(denied["holder"], "bob", "{denied}");
+    let retry = denied["retry_ms"].as_u64().expect("told when bob's claim lapses");
+    assert!(retry > 0 && retry <= 2_000, "{denied}");
+    tokio::time::sleep(Duration::from_millis(retry + 100)).await;
+    c.ask("layout").await;
+    assert!(c.next("lock_granted").await["token"].as_u64().is_some());
+    assert!(released.elapsed() < Duration::from_secs(4), "carol waited {:?}", released.elapsed());
+}
+
+/// Review N-1: a waiter that gives up (`unlock` of the step scope, holding nothing) leaves the
+/// queue at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_waiter_that_unlocks_is_dropped_from_the_queue() {
+    let Some(h) = start().await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-gave-up").await;
+    let mut c = Wire::connect(&h.url, &room, editor("carol")).await;
+    let token = token_of(&a.take().await);
+    b.ask("layout").await;
+    assert_eq!(b.next("lock_denied").await["holder"], "alice");
+    b.send("unlock", json!({ "scope": STEP })).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(room_step_token(&h, &room).await, Some(token), "bob's unlock ended alice's step");
+    let mut text = Replica::seeded(1, "hello");
+    a.submit_step(1, text.insert(0, "x"), token).await;
+    assert_eq!(c.next("lock_released").await["reason"], "done");
+    c.ask("layout").await;
+    assert!(c.next("lock_granted").await["token"].as_u64().is_some(), "bob, who gave up, was still ahead");
+}
+
+/// Review N-2: a waiter behind a slow step keeps its place past any expiry while the step runs,
+/// and is granted first at the release though somebody else asked meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_waiter_keeps_its_place_while_a_slow_step_runs() {
+    let Some(h) = start().await else { return };
+    let (room, _svc, mut a, mut b) = trio(&h, "step-slow-wait").await;
+    let mut c = Wire::connect(&h.url, &room, editor("carol")).await;
+    a.send("lock", json!({ "scope": STEP, "kind": "refs", "slow": true })).await;
+    let token = token_of(&a.next("lock_granted").await);
+    b.ask("layout").await;
+    assert_eq!(b.next("lock_denied").await["holder"], "alice");
+    // Longer than the claim window, with the step still running.
+    tokio::time::sleep(crate::steps::STEP_CLAIM_WINDOW + Duration::from_millis(500)).await;
+    c.ask("layout").await;
+    let denied = c.next("lock_denied").await;
+    assert_eq!(denied["holder"], "alice");
+    assert!(denied.get("retry_ms").is_none(), "no retry while a step runs: {denied}");
+    let mut text = Replica::seeded(1, "hello");
+    a.submit_step(1, text.insert(0, "x"), token).await;
+    assert_eq!(b.next("lock_released").await["reason"], "done");
+    c.ask("layout").await;
+    assert_eq!(c.next("lock_denied").await["holder"], "bob", "bob lost his place during the step");
+    assert!(b.take().await["token"].as_u64().is_some());
+}
