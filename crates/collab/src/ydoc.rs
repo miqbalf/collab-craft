@@ -620,6 +620,9 @@ impl Replica for LiveDoc {
     fn redo_takes_others_text(&self, steps: usize) -> bool {
         LiveDoc::redo_takes_others_text(self, steps)
     }
+    fn own_clock(&self) -> Option<u32> {
+        self.y.own_clock()
+    }
 }
 
 /// The two roots, handed to a local edit alongside its transaction.
