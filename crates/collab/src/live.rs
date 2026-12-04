@@ -307,6 +307,10 @@ const LOCK_RETRIES: u32 = 5;
 /// (`GIVE_UP_MS`), so nothing is asked for after the app stopped waiting.
 const LOCK_RETRY_MOST_MS: f64 = 10_000.0;
 
+/// How many of the latest lock answers judged stale [`Live::stale_answer`] remembers: far more
+/// than one pump reads.
+pub const STALE_ANSWERS_KEPT: usize = 64;
+
 /// The relay refuses a step op that reaches it with less than min(this, lease / 4) of the lease
 /// left (`fenced`): its fence margin.
 pub const FENCE_MARGIN_MS: f64 = 1_000.0;
@@ -321,6 +325,31 @@ pub const MAX_ROUND_TRIP_MS: f64 = 2_000.0;
 /// to [`MIN_ROUND_TRIP_MS`]..[`MAX_ROUND_TRIP_MS`]).
 pub fn step_send_guard(lease_ms: f64, round_trip: Option<f64>) -> f64 {
     FENCE_MARGIN_MS.min(lease_ms / 4.0) + round_trip.map_or(MIN_ROUND_TRIP_MS, |rt| rt.clamp(MIN_ROUND_TRIP_MS, MAX_ROUND_TRIP_MS))
+}
+
+/// Whether a scoped refusal with `code` answers a lock request: no code (a plain lock),
+/// `retry`, or a step request's own refusals. A staging code or `step_too_large` refuses a
+/// step's parts or op, never a request (review INT J-4).
+pub fn answers_lock_request(code: Option<&str>) -> bool {
+    use crate::proto::{STEP_NO_RIGHT, STEP_RATE, STEP_READ_ONLY, STEP_UNAVAILABLE};
+    matches!(code, None | Some(RETRY | STEP_RATE | STEP_UNAVAILABLE | STEP_NO_RIGHT | STEP_READ_ONLY))
+}
+
+/// The scope a lock request's answer from the relay is for, when `msg` is one: a grant, a
+/// denial, or a refusal that answers a request ([`answers_lock_request`]). The relay answers one
+/// link's lock messages in the order they were sent, so these come in request order.
+/// [`Live::stale_answer`] numbers them in that order, from 1, over the link's whole life.
+pub fn lock_answer_scope(msg: &ServerMsg) -> Option<&str> {
+    match msg {
+        ServerMsg::LockGranted { scope, .. } | ServerMsg::LockDenied { scope, .. } => Some(scope),
+        ServerMsg::Error { local: None, scope: Some(scope), code, .. } if answers_lock_request(code.as_deref()) => Some(scope),
+        ServerMsg::Error { local: None, scope: None, code: Some(code), .. }
+            if crate::proto::is_step_refusal(code) && answers_lock_request(Some(code)) =>
+        {
+            Some(STEP_SCOPE)
+        }
+        _ => None,
+    }
 }
 
 /// The lock requests of one scope on the wire ([`Live::lock_asks`]).
@@ -688,6 +717,10 @@ pub struct Live<H, R: Replica = LiveDoc> {
     /// released again under its own token and never adopted; a refusal among them is dropped.
     /// The app's next request is then answered on its own (review INT I-1).
     lock_asks: std::collections::BTreeMap<String, LockAsks>,
+    /// Lock answers heard ([`lock_answer_scope`]), counted over the link's life, and the
+    /// numbers of the recent ones judged stale ([`Live::stale_answer`]).
+    answers_heard: u64,
+    stale_answers: std::collections::BTreeSet<u64>,
     /// This replica joined a room that lost its history holding nothing from before, so the
     /// file it seeded is not the room's: it takes no edit until the room's snapshot restarts it.
     awaiting_snapshot: bool,
@@ -763,6 +796,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
             retry_wait: RETRY_FIRST,
             asked_locks: std::collections::BTreeMap::new(),
             lock_asks: std::collections::BTreeMap::new(),
+            answers_heard: 0,
+            stale_answers: std::collections::BTreeSet::new(),
             awaiting_snapshot: false,
             told_lost: false,
             fence: None,
@@ -1104,6 +1139,11 @@ impl<H: Hub, R: Replica> Live<H, R> {
     /// ([`Work::Reset`]), with no [`LockEvent::Lost`] and no notice. The work goes out at the
     /// next [`pump`](Self::pump).
     fn refuse_step(&mut self, scope: &str, token: u64, detail: String) {
+        self.refuse_step_with(scope, token, crate::proto::STEP_TOO_LARGE, detail);
+    }
+
+    /// [`Live::refuse_step`] with `code`.
+    fn refuse_step_with(&mut self, scope: &str, token: u64, code: &str, detail: String) {
         let mut work = Vec::new();
         if let Some(f) = self.fence.as_mut() {
             f.owed_back = true;
@@ -1113,7 +1153,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         log::info!("collab: {detail}; taking it back");
         work.push(Work::Lock(LockEvent::Failed {
             scope: scope.to_owned(),
-            code: Some(crate::proto::STEP_TOO_LARGE.to_owned()),
+            code: Some(code.to_owned()),
             detail,
             reason: None,
             retry_ms: None,
@@ -1301,6 +1341,64 @@ impl<H: Hub, R: Replica> Live<H, R> {
         let asks = self.lock_asks.entry(scope.to_owned()).or_default();
         asks.out += 1;
         asks.sent_at = now;
+    }
+
+    /// Whether lock answer number `n` ([`lock_answer_scope`], counted from 1 in the order the
+    /// link heard them) was the answer to a request given up, which this link dropped (or gave
+    /// back, for a grant). A host that also reads the link's messages itself skips those. The
+    /// last [`STALE_ANSWERS_KEPT`] are remembered.
+    pub fn stale_answer(&self, n: u64) -> bool {
+        self.stale_answers.contains(&n)
+    }
+
+    /// Judge a message the relay sent before the session takes it: whether it is the answer to
+    /// a lock request given up, which the session must never take. Every lock answer is
+    /// counted, in order, as [`lock_answer_scope`] numbers them.
+    fn judge_answer(&mut self, msg: &ServerMsg) -> bool {
+        let Some(scope) = lock_answer_scope(msg) else { return false };
+        self.answers_heard += 1;
+        if msg.doc() != self.wire.doc() {
+            // Another room's: the session ignores it.
+            return false;
+        }
+        let granted = match msg {
+            // The same grant again (a refresh of the grant held) answers no request.
+            ServerMsg::LockGranted { token: Some(token), .. } if self.grants.get(scope) == Some(token) => return false,
+            // A grant with no token comes from a relay without fencing; for the step scope, one
+            // without steps, and `Steps` never runs unfenced. It cannot be given back under its
+            // own token, and a tokenless unlock might release a newer grant, so it is passed on
+            // as before this counter: the app's own queue gives it back (review INT, concern 3).
+            ServerMsg::LockGranted { token: None, .. } => {
+                let scope = scope.to_owned();
+                self.lock_answered(&scope, true);
+                return false;
+            }
+            ServerMsg::LockGranted { .. } => true,
+            _ => false,
+        };
+        let scope = scope.to_owned();
+        if !self.lock_answered(&scope, granted) {
+            return false;
+        }
+        self.stale_answers.insert(self.answers_heard);
+        while self.stale_answers.len() > STALE_ANSWERS_KEPT {
+            self.stale_answers.pop_first();
+        }
+        match msg {
+            ServerMsg::LockGranted { token: Some(token), .. } => {
+                // Asked for before the scope was given back: nobody waits for it. The unlock
+                // that gave it back may have reached the relay first (then this releases
+                // nothing) or not; either way the grant goes back under its own token, so it
+                // never releases the grant the next request gets.
+                log::info!("collab: {scope} was granted ({token}) for a request given up; giving it back");
+                let unlock = ClientMsg::Unlock { doc: self.wire.doc().to_owned(), scope, token: Some(*token) };
+                if let Err(e) = self.hub.send(unlock) {
+                    log::debug!("collab: the unlock of a grant given up was not sent: {e}");
+                }
+            }
+            _ => log::debug!("collab: dropped the answer to a lock request on {scope} given up"),
+        }
+        true
     }
 
     /// The relay answered a lock request for `scope` (`granted` when with a grant). Whether the
@@ -1558,6 +1656,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     log::info!("collab: the relay named the room {named}");
                     self.wire = Session::new(named);
                 }
+            }
+            if self.judge_answer(&msg) {
+                continue;
             }
             let effects = self.wire.handle(msg);
             for effect in effects {
@@ -1863,10 +1964,8 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 f.inflight = Some(InFlight { update: first, kind, locals: Vec::new() });
                 f.retry = true;
             }
-            log::info!("collab: too little of the step's lease is left to commit it; taking it back");
-            let mut work = Vec::new();
-            self.lose_fence(&fence.scope, fence.token, &mut work);
-            self.deferred.extend(work);
+            let detail = "too little of the step's lease is left to commit it".to_owned();
+            self.refuse_step_with(&fence.scope, fence.token, crate::proto::STEP_TOO_LATE, detail);
             return Ok(());
         }
         // Kept unless it never left for good (too large: the replica broke, and the fence went
@@ -2819,21 +2918,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     self.notices.push("the other editors sent a document this window cannot install; reopen the file".to_owned());
                 }
             }
+            // An answer to a request given up never gets here ([`Live::judge_answer`]), but for a
+            // grant with no token, on purpose: an old relay's, passed on as before (it cannot be
+            // given back under its own token, and `Steps` never runs unfenced).
             Effect::LockHeld { scope, seq, token, lease_ms } => {
-                if self.lock_answered(&scope, true)
-                    && let Some(token) = token
-                {
-                    // Asked for before the scope was given back: nobody waits for it. The
-                    // unlock that gave it back may have reached the relay first (then this
-                    // releases nothing) or not; either way the grant goes back under its own
-                    // token, so it never releases the grant the next request gets.
-                    log::info!("collab: {scope} was granted ({token}) for a request given up; giving it back");
-                    let msg = self.wire.release_grant(&scope, Some(token));
-                    if let Err(e) = self.hub.send(msg) {
-                        log::debug!("collab: the unlock of a grant given up was not sent: {e}");
-                    }
-                    return;
-                }
                 self.asked_locks.remove(&scope);
                 match token {
                     Some(token) => self.fenced_grant(&scope, seq, token, lease_ms, work),
@@ -2847,25 +2935,21 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 work.push(Work::Lock(LockEvent::HeldByOther { scope, holder, kind, token, lease_ms }));
             }
             Effect::LockFailed { scope, code, detail, reason, retry_ms } => {
-                if self.lock_answered(&scope, false) {
-                    log::debug!("collab: a refusal of a lock request given up: {detail}");
-                    return;
-                }
                 if code.as_deref() == Some(RETRY) && self.retry_lock(&scope, retry_ms) {
                     log::info!("collab: the relay refused the lock on {scope} for now; asking again: {detail}");
                     return;
                 }
-                self.asked_locks.remove(&scope);
+                // A refusal of a step's parts or op answers no request: one waiting to be sent
+                // again stays.
+                if answers_lock_request(code.as_deref()) {
+                    self.asked_locks.remove(&scope);
+                }
                 log::info!("collab: the relay refused the lock on {scope}: {detail}");
                 work.push(Work::Lock(LockEvent::Failed { scope, code, detail, reason, retry_ms, token: None }));
             }
             Effect::StepOrdered { token, seq } => work.push(Work::Lock(LockEvent::StepOrdered { token, seq })),
             Effect::RoomCaps { step } => work.push(Work::RoomCaps { step }),
             Effect::LockRefused { scope, holder, retry_ms } => {
-                if self.lock_answered(&scope, false) {
-                    log::debug!("collab: a denial of a lock request given up");
-                    return;
-                }
                 self.asked_locks.remove(&scope);
                 work.push(Work::Lock(LockEvent::Denied { scope, holder, retry_ms }));
             }
@@ -4441,6 +4525,38 @@ mod tests {
         }
     }
 
+    /// Review INT J-4: a refusal of a step's parts (a staging code) answers no lock request. One
+    /// arriving between the unlock and the answer to the request given up uses up nothing: that
+    /// grant is still given back, and the next one taken. The answers judged stale are numbered
+    /// as [`lock_answer_scope`] counts them.
+    #[test]
+    fn a_stage_refusal_is_no_lock_answer() {
+        let (hub, mut live) = step_room();
+        live.lock_step("table", false).unwrap();
+        live.unlock(STEP_SCOPE).unwrap();
+        live.lock_step("table", false).unwrap();
+        hub.0.borrow_mut().sent.clear();
+        let stage_refusal = ServerMsg::Error {
+            doc: "d".to_owned(),
+            detail: "that step's grant has ended".to_owned(),
+            local: None,
+            code: Some(crate::proto::STAGE_GRANT_ENDED.to_owned()),
+            scope: Some(STEP_SCOPE.to_owned()),
+            reason: None,
+            retry_ms: None,
+        };
+        assert_eq!(lock_answer_scope(&stage_refusal), None);
+        hub.deliver(stage_refusal);
+        hub.deliver(step_granted(4));
+        hub.deliver(step_granted(5));
+        let work = live.pump();
+        let sent = std::mem::take(&mut hub.0.borrow_mut().sent);
+        assert!(matches!(sent.as_slice(), [ClientMsg::Unlock { token: Some(4), .. }]), "the stale grant was not given back: {sent:?}");
+        assert!(!work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Granted { token: Some(4), .. }))), "{work:?}");
+        assert_eq!(live.fence().map(|f| f.token), Some(5));
+        assert!(live.stale_answer(1) && !live.stale_answer(2), "the answers are numbered from 1, in order");
+    }
+
     /// Review INT M-9: a step denial naming this client itself (its own last step still
     /// ending) records no remote holder.
     #[test]
@@ -4522,7 +4638,10 @@ mod tests {
         assert!(sent.iter().any(|m| matches!(m, ClientMsg::StagePart { .. })), "the step was not staged");
         assert!(!sent.iter().any(|m| matches!(m, ClientMsg::Commit { .. })), "committed too late");
         let work = live.pump();
-        assert!(work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Lost { token: 4, .. }))), "{work:?}");
+        assert!(
+            work.iter().any(|w| matches!(w, Work::Lock(LockEvent::Failed { code: Some(c), token: Some(4), .. }) if c == crate::proto::STEP_TOO_LATE)),
+            "not told as too late: {work:?}"
+        );
         live.unlock(STEP_SCOPE).unwrap();
         live.pump();
         assert_eq!(text(&live), "hello", "the step was not taken back");

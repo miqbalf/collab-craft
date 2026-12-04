@@ -341,7 +341,13 @@ struct Seen {
     /// (the old link's answers), however the poll batches them. A fenced grant and a lost grant
     /// are `Live`'s own word (it announces a grant when its fence starts) and join this list as
     /// `Live` reports them.
-    lock_events: Vec<LockEvent>,
+    /// Each with its number as a lock answer ([`craft_collab::lock_answer_scope`]), to drop it
+    /// if the link judged it the answer to a request given up ([`craft_collab::Live::stale_answer`]).
+    lock_events: Vec<(LockEvent, Option<u64>)>,
+    /// Lock answers heard, counted from 1 as the link counts them, and the number of the one
+    /// [`Seen::saw`] is reading (its events carry it).
+    answers: u64,
+    answer: Option<u64>,
     /// The step terms the relay gave last (a join's, then each `room_caps`): a change joins
     /// [`Seen::lock_events`] as [`LockEvent::RoomCaps`], in order with the lock answers.
     step_caps: Option<craft_collab::StepCaps>,
@@ -350,7 +356,8 @@ struct Seen {
     dropped_grants: Vec<(String, u64)>,
     /// What the step machine reads ([`step::Feed`]): the [`craft_collab::STEP_SCOPE`] answers of
     /// [`Seen::lock_events`], each step's op and each join, in the same order. Taken by the pump.
-    step_feed: Vec<step::Feed>,
+    /// Each with its lock-answer number, as in [`Seen::lock_events`].
+    step_feed: Vec<(step::Feed, Option<u64>)>,
 }
 
 impl Seen {
@@ -368,9 +375,9 @@ impl Seen {
             LockEvent::RoomCaps { .. } => false,
         };
         if step {
-            self.step_feed.push(step::Feed::Lock(event.clone()));
+            self.step_feed.push((step::Feed::Lock(event.clone()), self.answer));
         }
-        self.lock_events.push(event);
+        self.lock_events.push((event, self.answer));
     }
 
     /// Whether the last join's catch-up is still arriving. Until it has, the replica may
@@ -404,11 +411,21 @@ impl Seen {
     fn room_caps(&mut self, step: Option<craft_collab::StepCaps>) {
         if step != self.step_caps {
             self.step_caps.clone_from(&step);
-            self.lock_events.push(LockEvent::RoomCaps { step });
+            self.lock_events.push((LockEvent::RoomCaps { step }, None));
         }
     }
 
     fn saw(&mut self, m: &ServerMsg) {
+        // Numbered as the link numbers its lock answers, so the ones it dropped are dropped here.
+        self.answer = craft_collab::lock_answer_scope(m).map(|_| {
+            self.answers += 1;
+            self.answers
+        });
+        self.saw_message(m);
+        self.answer = None;
+    }
+
+    fn saw_message(&mut self, m: &ServerMsg) {
         // A submit refused for now is sent again under a new counter (`Live` keeps the update
         // and counts it once), so its old counter leaves `pending` here: kept, it would make a
         // later rejoin with nothing to resend read as owing a resend for good.
@@ -490,7 +507,7 @@ impl Seen {
                 // answer of the link (the run it ended was taken back), so it stays. A fenced
                 // grant never taken leaves a fence nobody would end: noted, to give it back.
                 let dropped = &mut self.dropped_grants;
-                self.lock_events.retain(|e| match e {
+                self.lock_events.retain(|(e, _)| match e {
                     // Not answers of the old link: a lost grant, and the room's step terms.
                     LockEvent::Lost { .. } | LockEvent::RoomCaps { .. } => true,
                     LockEvent::Granted { scope, token: Some(token), .. } => {
@@ -501,9 +518,9 @@ impl Seen {
                 });
                 // The same for the step machine: the old link's answers are stale, a lost grant
                 // is not. Then the join itself, with the step it finds held by somebody else.
-                self.step_feed.retain(|e| matches!(e, step::Feed::Lock(LockEvent::Lost { .. })));
+                self.step_feed.retain(|(e, _)| matches!(e, step::Feed::Lock(LockEvent::Lost { .. })));
                 let step_lock = locks.iter().find(|l| l.scope == craft_collab::STEP_SCOPE && l.holder != *peer).cloned();
-                self.step_feed.push(step::Feed::Joined { step_lock });
+                self.step_feed.push((step::Feed::Joined { step_lock }, None));
                 // What was sent before is never ordered under these counters now: `Live` sends
                 // it again, merged, as it handles the join.
                 if !self.pending.is_empty() {
@@ -868,8 +885,17 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
     /// fence's `Lost`, once its edit is answered.
     /// What came after the join is kept. Feed these to `Ordered::on_lock`, then call
     /// `Ordered::rejoined` if the link rejoined; the order does not matter for correctness.
+    ///
+    /// An answer to a request given up (the app asked again before it came) is not among them:
+    /// the link dropped it, or gave the grant back ([`craft_collab::Live::stale_answer`]).
     pub fn take_lock_events(&mut self) -> Vec<LockEvent> {
-        std::mem::take(&mut lock(&self.seen).lock_events)
+        let events = std::mem::take(&mut lock(&self.seen).lock_events);
+        self.fresh(events)
+    }
+
+    /// `events` without the answers the link judged stale.
+    fn fresh<T>(&self, events: Vec<(T, Option<u64>)>) -> Vec<T> {
+        events.into_iter().filter(|(_, n)| n.is_none_or(|n| !self.live.stale_answer(n))).map(|(e, _)| e).collect()
     }
 
     /// Every local edit has been ordered by the relay: none still in the engine's queue, none
@@ -1783,6 +1809,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
     fn drive_steps(&mut self) {
         self.step_frames = self.step_frames.saturating_add(1);
         let feed = std::mem::take(&mut lock(&self.seen).step_feed);
+        let feed = self.fresh(feed);
         if self.broken.is_some() {
             let now = self.step_now();
             self.steps.replica_broken(now);

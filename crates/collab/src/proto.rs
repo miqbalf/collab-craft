@@ -146,6 +146,11 @@ pub const STEP_RATE: &str = "step_rate";
 /// crosses it, or at the commit). Permanent: sending it again does not help.
 pub const STEP_TOO_LARGE: &str = "step_too_large";
 
+/// [`crate::LockEvent::Failed`] `code` this client raises itself, never sent by the relay: a
+/// staged step whose commit would reach the relay with too little of its lease left was not
+/// committed, and is taken back (its lease ran out, as far as the step is concerned).
+pub const STEP_TOO_LATE: &str = "step_too_late";
+
 /// [`ServerMsg::Error`] `code` on a refused step request: this editor's ticket has no step right
 /// (step design 5.1). Carries the request's `scope`.
 ///

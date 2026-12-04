@@ -1823,3 +1823,35 @@ fn a_release_of_the_step_waited_on_counts_though_its_token_is_lower() {
     s.tick(vec![step_event(released(2))], &bare_ctx(&caps, 20.0));
     assert_eq!(resumes(&s.take_events()), [Resume::Released(Release::Timeout)], "the release of the step waited on was ignored");
 }
+
+/// Review INT J-2: a denial of a request given up (held on the way until bob asked again) is
+/// dropped for the step machine too: bob is told only the new request's answer.
+#[test]
+fn a_denial_of_a_request_given_up_is_not_told() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let (mut b, bhub) = join_with_hub(&room.relay, &room.clock, "bob", Access::Edit, &[craft_collab::CAP_STEPS]);
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("refs", true);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    b.le.take_step_events();
+    // Bob asks; the denial is held on the way, and he gives up before it comes.
+    b.le.step_request("table", false);
+    let held = room.relay.take_lock_msgs(&bhub);
+    assert!(matches!(held.as_slice(), [ServerMsg::LockDenied { .. }]), "{held:?}");
+    room.clock.advance(GIVE_UP_MS + 1.0);
+    b.pump();
+    assert_eq!(answers(&mut b), [LockAnswer::Failed(StepFailure::GaveUp)]);
+    b.le.take_step_events();
+    // The stale denial (made to name somebody else, to tell it apart) comes, then bob's new
+    // request is denied naming alice.
+    room.relay.inject(
+        &bhub,
+        ServerMsg::LockDenied { doc: ROOM.into(), scope: craft_collab::STEP_SCOPE.into(), holder: "carol~stale".into(), retry_ms: None },
+    );
+    b.le.step_request("table", false);
+    b.pump();
+    assert_eq!(answers(&mut b), [LockAnswer::Busy { holder: "alice name".to_owned() }], "the stale denial was told");
+    assert_eq!(denials(&b.le.take_step_events()), ["alice name"]);
+    assert!(!b.le.take_lock_events().iter().any(|e| matches!(e, craft_collab::LockEvent::Denied { holder, .. } if holder == "carol~stale")));
+}

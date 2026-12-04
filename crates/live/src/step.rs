@@ -162,6 +162,7 @@ impl StepFailure {
             Some(craft_collab::STEP_NO_RIGHT) => StepFailure::NoRight,
             Some(craft_collab::STEP_READ_ONLY) => StepFailure::ReadOnly,
             Some(craft_collab::RETRY) => StepFailure::Retry,
+            Some(craft_collab::STEP_TOO_LATE) => StepFailure::Timeout,
             _ => StepFailure::LockLost,
         }
     }

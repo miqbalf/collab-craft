@@ -43,8 +43,9 @@
 //! - **In order** (step design 12.2). A denied request keeps its place in a queue. While no step
 //!   runs, a request from behind a waiter is denied naming that waiter, with `retry_ms` until the
 //!   waiter's claim lapses: [`STEP_CLAIM_WINDOW_MS`] from the release or from the waiter's last
-//!   request, whichever is later, on the relay's clock: a monotonic one from
-//!   [`MemRelay::with_steps`], or the one given with [`MemRelay::set_clock`]. A waiter leaves
+//!   request, whichever is later, on the relay's clock: a manual one that moves only with
+//!   [`MemRelay::advance_clock`] (so a test never depends on how fast it runs), or the one
+//!   given with [`MemRelay::set_clock`]. A waiter leaves
 //!   the queue when granted, when it unlocks the step scope without holding it (it gave up) and
 //!   when its link drops. The relay's `step_rate` pause (which also drops a wait) is not modelled.
 //! - `Joined.locks` names a running step's `lease_left_ms` on that clock.
@@ -165,6 +166,8 @@ struct Relay {
     steps: Option<StepRules>,
     /// The relay's clock ([`MemRelay::set_clock`]), in milliseconds.
     clock: Option<Rc<dyn Fn() -> f64>>,
+    /// The manual clock, used while no [`MemRelay::set_clock`] clock is given.
+    manual_ms: f64,
 }
 
 /// The relay, shared by its hubs.
@@ -383,14 +386,17 @@ impl MemRelay {
     /// A relay that keeps the step rules (see the [module documentation](self)), with the
     /// default terms: [`STEP_MAX_BYTES`], no staging.
     ///
-    /// Its clock is monotonic wall time until [`MemRelay::set_clock`] gives another, as the real
-    /// relay always has one: a waiter's claim lapses.
+    /// Its clock is a manual one at 0 that moves only with [`MemRelay::advance_clock`], until
+    /// [`MemRelay::set_clock`] gives another: a waiter's claim lapses when the test says.
     pub fn with_steps() -> MemRelay {
         let relay = MemRelay::new();
         relay.0.borrow_mut().steps = Some(StepRules { max_bytes: STEP_MAX_BYTES, ..StepRules::default() });
-        let start = std::time::Instant::now();
-        relay.set_clock(move || start.elapsed().as_secs_f64() * 1000.0);
         relay
+    }
+
+    /// Move the relay's manual clock on by `ms` (no effect once [`MemRelay::set_clock`] gave one).
+    pub fn advance_clock(&self, ms: f64) {
+        self.0.borrow_mut().manual_ms += ms;
     }
 
     /// The step terms: the largest op (and part) in bytes, and whether a step may come in parts.
@@ -763,9 +769,9 @@ impl Relay {
         self.broadcast(&ServerMsg::LockReleased { doc: ROOM.into(), scope: STEP_SCOPE.into(), reason: Some(reason), seq, token }, None);
     }
 
-    /// Now on the relay's clock (0 without one).
+    /// Now on the relay's clock (the manual one without [`MemRelay::set_clock`]).
     fn now(&self) -> f64 {
-        self.clock.as_ref().map_or(0.0, |c| c())
+        self.clock.as_ref().map_or(self.manual_ms, |c| c())
     }
 
     /// `at` was refused a step: its wait began at the first refusal in a row, and it asked now.
