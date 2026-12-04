@@ -1861,11 +1861,13 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             }
             return Err(SendError::NotSent(StepFailure::Offline));
         }
-        let before = self.live.unconfirmed_edits();
         let mut made: Option<Result<usize, LocalError>> = None;
         let mut depths = None;
+        // A failure after the step made something leaves it in the replica, unsent.
+        let mut changed = false;
         let sent = self.live.step_edit(|replica| {
             let before = replica.undo_depth();
+            let state = replica.state();
             match make(replica, app, &group) {
                 Ok(updates) => {
                     made = Some(Ok(updates.len()));
@@ -1873,6 +1875,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                     Ok(updates)
                 }
                 Err(e) => {
+                    changed = replica.state() != state;
                     made = Some(Err(e));
                     Ok(Vec::new())
                 }
@@ -1890,6 +1893,19 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                     _ => StepFailure::ReplicaBroken,
                 };
                 return Err(SendError::NotSent(why));
+            }
+            // The step made something in the replica, then failed: what it made is in the replica
+            // and nowhere else, and later edits would follow it. The replica is given up (its
+            // state handed over), never left live with unsent ops.
+            Some(Err(e)) if changed => {
+                log::warn!("live: a step failed after it changed the replica: {e:?}");
+                let edits = self.live.unconfirmed_edits() + 1;
+                if let Some(doc) = self.live.doc() {
+                    app.unmerged(&doc.state(), edits);
+                    self.handed_unmerged = Some(edits);
+                }
+                self.unsent();
+                return Err(SendError::NotSent(StepFailure::ReplicaBroken));
             }
             // The app words these (step design 14): no notice from here.
             Some(Err(LocalError::Refused(why))) => {
@@ -1912,8 +1928,9 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             // Refused here as the relay would (too large for a room that does not stage): the
             // run is already taken back, the app is reset from the room's state next pump.
             Err(_) if self.live.fence().is_none() && self.live.open_fence().is_some() => return Err(SendError::Refused(StepFailure::TooLarge)),
-            // Queued under the fence and handed over, then the hub failed: resent on the rejoin.
-            Err(e) if self.live.unconfirmed_edits() > before => {
+            // Handed over under the fence, then the hub failed: resent on the rejoin, settled by
+            // the room.
+            Err(e) if self.live.step_handed_over() => {
                 log::info!("live: a step went out as the link failed ({e}); the room settles it");
                 Err(SendError::Unknown { why: StepFailure::LinkLost, undo_steps: 0 })
             }
@@ -1946,9 +1963,10 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
     }
 
     /// Undo (`redo` false) or redo this window's newest step as a step, on
-    /// [`LockAnswer::Drained`]: the replica undoes or redoes exactly the replica steps the top
-    /// entry of the history holds, then `extra` adds what the app needs beside it (the inverse
-    /// of its untracked extras, made untracked), and the whole leaves as the step's one op. The
+    /// [`LockAnswer::Drained`]: `extra` first makes what the app needs beside it (the inverse
+    /// of its untracked extras, made untracked; should it fail, nothing else is done), then the
+    /// replica undoes or redoes exactly the replica steps the top entry of the history holds,
+    /// and the whole leaves as the step's one op. The
     /// entry moves to the other history. Prefer it to [`step_with`](Self::step_with) with
     /// [`StepUndo::Undo`] or [`StepUndo::Redo`]: the two histories cannot drift. With nothing to
     /// undo or redo and nothing from `extra`, it is [`StepSent::Unchanged`].
@@ -1965,14 +1983,14 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         .unwrap_or(0);
         let mode = if redo { StepUndo::Redo } else { StepUndo::Undo };
         self.send_step(app, Vec::new(), false, mode, |replica, _, _| {
-            let mut out = Vec::new();
+            // The app's part first: should it fail, the replica's undo has not run yet.
+            let mut out = extra(replica).map_err(|e| LocalError::Failed(e.to_string()))?;
             for _ in 0..top {
                 match if redo { replica.redo() } else { replica.undo() } {
                     Some(update) => out.push(update),
                     None => break,
                 }
             }
-            out.extend(extra(replica).map_err(|e| LocalError::Failed(e.to_string()))?);
             Ok(out)
         })
     }
