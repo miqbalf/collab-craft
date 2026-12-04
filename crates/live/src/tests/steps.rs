@@ -1855,3 +1855,35 @@ fn a_denial_of_a_request_given_up_is_not_told() {
     assert_eq!(denials(&b.le.take_step_events()), ["alice name"]);
     assert!(!b.le.take_lock_events().iter().any(|e| matches!(e, craft_collab::LockEvent::Denied { holder, .. } if holder == "carol~stale")));
 }
+
+/// Review INT K-1: a refusal of a step's parts that comes late (the step was taken back, and
+/// alice asked again at once) answers no request: it does not fail the new one.
+#[test]
+fn a_late_stage_refusal_does_not_fail_the_next_request() {
+    let mut room = Room::new();
+    let (mut a, ahub) = join_with_hub(&room.relay, &room.clock, "alice", Access::Edit, &[craft_collab::CAP_STEPS]);
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    a.le.step_request("table", false);
+    let held = room.relay.take_lock_msgs(&ahub);
+    room.relay.inject(
+        &ahub,
+        ServerMsg::Error {
+            doc: ROOM.into(),
+            detail: "that step's grant has ended; nothing was staged or ordered".into(),
+            local: None,
+            code: Some(craft_collab::STAGE_GRANT_ENDED.into()),
+            scope: Some(craft_collab::STEP_SCOPE.into()),
+            reason: None,
+            retry_ms: None,
+        },
+    );
+    for m in held {
+        room.relay.inject(&ahub, m);
+    }
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    run_step(&mut a, 1, "A").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }));
+    assert!(failures(&a.le.take_step_events()).is_empty());
+}

@@ -456,8 +456,10 @@ impl Seen {
             // A request refused outright (a step the room cannot take now), named by its scope.
             // One refused for now (`retry`) is not: `Live` asks again, and tells the app only
             // when it gives up (taken from its work, below).
+            // A refusal of a step's parts or op (a staging code, `step_too_large`) answers no
+            // request: the running step hears of it from `Live` (review INT K-1).
             ServerMsg::Error { local: None, scope: Some(scope), code, detail, reason, retry_ms, .. }
-                if code.as_deref() != Some(craft_collab::RETRY) =>
+                if code.as_deref() != Some(craft_collab::RETRY) && craft_collab::answers_lock_request(code.as_deref()) =>
             {
                 self.push_lock(LockEvent::Failed {
                     scope: scope.clone(),
@@ -470,7 +472,9 @@ impl Seen {
             }
             // A step code without a scope: still the step's. On the step's own submit it is
             // `Live`'s, which names the grant (taken from its work, below).
-            ServerMsg::Error { local: None, code: Some(code), detail, reason, retry_ms, .. } if craft_collab::is_step_refusal(code) => {
+            ServerMsg::Error { local: None, code: Some(code), detail, reason, retry_ms, .. }
+                if craft_collab::is_step_refusal(code) && craft_collab::answers_lock_request(Some(code)) =>
+            {
                 self.push_lock(LockEvent::Failed {
                     scope: craft_collab::STEP_SCOPE.to_owned(),
                     code: Some(code.clone()),
@@ -557,6 +561,9 @@ impl<H: Hub> Hub for Tap<H> {
         lock(&self.seen).sent(&msg);
         self.hub.send(msg)
     }
+    /// Every message `Live` reads passes here first, once, in order (`Live::pump` is the only
+    /// reader of the hub, and judges each message it is given): [`Seen::saw`] numbers lock
+    /// answers exactly as the link does, so the ones it judged stale can be dropped.
     fn poll(&mut self) -> Vec<ServerMsg> {
         let msgs = self.hub.poll();
         let mut seen = lock(&self.seen);

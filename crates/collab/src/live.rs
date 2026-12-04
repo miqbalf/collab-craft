@@ -308,7 +308,8 @@ const LOCK_RETRIES: u32 = 5;
 const LOCK_RETRY_MOST_MS: f64 = 10_000.0;
 
 /// How many of the latest lock answers judged stale [`Live::stale_answer`] remembers: far more
-/// than one pump reads.
+/// than one pump reads. Past it the oldest are forgotten, and a host's copy of such an answer
+/// is then taken as fresh, as before stale answers were told apart: it fails open.
 pub const STALE_ANSWERS_KEPT: usize = 64;
 
 /// The relay refuses a step op that reaches it with less than min(this, lease / 4) of the lease
@@ -1362,8 +1363,17 @@ impl<H: Hub, R: Replica> Live<H, R> {
             return false;
         }
         let granted = match msg {
-            // The same grant again (a refresh of the grant held) answers no request.
-            ServerMsg::LockGranted { token: Some(token), .. } if self.grants.get(scope) == Some(token) => return false,
+            // The same grant again: the relay never sends one (a re-grant always takes a new
+            // token, and `refresh` is not answered with a grant), so this is only a guard. Were
+            // one to answer a request, the request is no longer out: counted as answered, so the
+            // next unlock does not mark one too many stale; it is never itself taken as stale.
+            ServerMsg::LockGranted { token: Some(token), .. } if self.grants.get(scope) == Some(token) => {
+                if let Some(asks) = self.lock_asks.get_mut(scope) {
+                    asks.out = asks.out.saturating_sub(1);
+                    asks.stale = asks.stale.min(asks.out);
+                }
+                return false;
+            }
             // A grant with no token comes from a relay without fencing; for the step scope, one
             // without steps, and `Steps` never runs unfenced. It cannot be given back under its
             // own token, and a tokenless unlock might release a newer grant, so it is passed on
@@ -1641,6 +1651,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.been_connected |= now;
 
         let mut work = std::mem::take(&mut self.deferred);
+        // The only place the link reads the hub, and every message read is judged
+        // (`judge_answer`) before anything else may skip it: a host that numbers lock answers
+        // as it reads them (craft-live's `Tap`) numbers exactly these, in this order.
         for msg in self.hub.poll() {
             if let (Some(code), ServerMsg::Error { detail, .. }) = (msg.refuses_connection(), &msg) {
                 log::warn!("collab: the relay refused the connection ({code}): {detail}");

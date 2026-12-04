@@ -2676,7 +2676,9 @@ type StageQueue = TurnQueue<Staged>;
 /// answer before it returns. A client that gives a request up and asks again
 /// (`lock`, `unlock`, `lock`) then hears the answers in the order it asked, and can tell the
 /// first one is for the request it gave up (review INT J-1). A queue of its own, so a lock
-/// waiting on the bus never holds up the connection's submits.
+/// waiting on the bus never holds up the connection's submits. Its own lock messages do share
+/// the turn: a lock waiting on the room gate or the bus delays that connection's later
+/// `unlock` and `refresh` by at most that wait (a step's lease still ends on its timer).
 type LockQueue = TurnQueue<LockTurn>;
 
 /// A message of the lock turn.
