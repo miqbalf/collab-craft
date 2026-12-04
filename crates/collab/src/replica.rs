@@ -78,6 +78,12 @@ pub trait Replica: Sized + Send {
     fn undo_depth(&self) -> Option<(usize, usize)> {
         None
     }
+    /// A counter that goes up with every transaction that changed the document (an insert or a
+    /// deletion, local or remote), so a caller can tell whether something changed it without
+    /// encoding its state. `None` from a schema that cannot tell.
+    fn revision(&self) -> Option<u64> {
+        None
+    }
     fn damaged(&self) -> bool;
     /// Updates were dropped because their dependencies never came ([`YReplica::needs_resync`]):
     /// the replica is sound but behind, and wants the room's full state.
@@ -130,6 +136,8 @@ pub struct YReplica {
     /// Kept as long as the redo stack: trimmed to its length after every undo, redo and
     /// tracked local edit.
     undone_at: Vec<StateVector>,
+    /// [`YReplica::revision`]: bumped after every transaction that changed the document.
+    revision: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl YReplica {
@@ -155,6 +163,16 @@ impl YReplica {
         let mut undo = UndoManager::with_options(options);
         scope(&doc, &mut undo);
         undo.include_origin(Origin::from(LOCAL));
+        let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let bump = Arc::clone(&counter);
+        let revision = doc
+            .observe_after_transaction("craft-collab/revision", move |txn| {
+                if txn.before_state() != txn.after_state() || !txn.delete_set().is_empty() {
+                    bump.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|()| counter);
         YReplica {
             undo,
             doc,
@@ -167,7 +185,15 @@ impl YReplica {
             waiting: Vec::new(),
             seen: crate::fits::Seen::default(),
             undone_at: Vec::new(),
+            revision,
         }
+    }
+
+    /// A counter bumped after every transaction that changed the document, deletions included
+    /// (`None` if the hook could not be set).
+    #[must_use]
+    pub fn revision(&self) -> Option<u64> {
+        self.revision.as_ref().map(|r| r.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// A new document with client id `space` holding this replica's whole state, for the

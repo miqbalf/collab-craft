@@ -399,6 +399,9 @@ struct Fenced {
     /// The step's op was ordered (its echo came, by any counter it went out with): the room has
     /// it, so what was held behind it follows only what the room has.
     step_ordered: bool,
+    /// Bytes of free unconfirmed edits the step's op carries a copy of ([`Live::step_edit`]):
+    /// they are counted once, in [`Live::unconfirmed`], not again in the op.
+    backlog_in_step: usize,
     /// [`LockEvent::Lost`] went out for this fence.
     told: bool,
     /// The relay refused the run with a step code ([`LockEvent::Failed`] went out): the app
@@ -466,6 +469,7 @@ impl Fenced {
             held_back: Vec::new(),
             stepped: false,
             step_ordered: false,
+            backlog_in_step: 0,
             told: false,
             refused: false,
             lease_ms,
@@ -810,6 +814,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.fence.as_ref().filter(|f| !f.unlocked).map(Fenced::fence)
     }
 
+    /// Bytes of this replica's free edits the room has not confirmed yet. A step's op carries
+    /// them ([`Live::step_edit`]), so a holder can wait for them before it runs.
+    pub fn backlog_bytes(&self) -> usize {
+        self.unconfirmed_bytes
+    }
+
     /// Whether a step was handed over under the current step grant ([`Live::step_edit`]) and
     /// is not settled yet: sent, or queued to go (again) under its fence. Its outcome is then the
     /// room's to say ([`LockEvent::StepOrdered`], or a refusal and a take-back), whatever the
@@ -841,7 +851,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
         let bytes = if self.hub.connected() { MAX_UNCONFIRMED_BYTES } else { OFFLINE_MAX_BYTES };
         let (fenced, fenced_bytes) = self.fence.as_ref().map_or((0, 0), |f| {
             let parts = f.queue.iter().map(|(u, _)| u).chain(&f.held_back).chain(f.inflight.as_ref().map(|i| &i.update));
-            (f.outstanding(), parts.map(Vec::len).sum::<usize>())
+            // The step's copy of free edits still unconfirmed is counted with those, not twice.
+            let copies = f.backlog_in_step.min(self.unconfirmed_bytes);
+            (f.outstanding(), parts.map(Vec::len).sum::<usize>().saturating_sub(copies))
         });
         self.unconfirmed.len() + fenced >= MAX_UNCONFIRMED_EDITS.saturating_mul(times)
             || self.unconfirmed_bytes + fenced_bytes >= bytes.saturating_mul(times)
@@ -985,8 +997,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
         // where they are too (their resend or echo settles them; an update the room already has
         // merges as a no-op).
         let mut all: Vec<Vec<u8>> = self.unconfirmed.values().cloned().collect();
+        let backlog = self.unconfirmed_bytes;
         if let Some(f) = self.fence.as_mut().filter(|f| !f.stepped) {
             all.append(&mut f.held_back);
+            f.backlog_in_step = backlog;
         }
         all.extend(updates);
         let updates = all;
@@ -2496,6 +2510,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     // can arrive in a rejoin's catch-up): the room's now, so a take-back keeps it.
                     if matches!(i.kind, Queued::Step | Queued::Staged { .. }) {
                         f.step_ordered = true;
+                        f.backlog_in_step = 0;
                     }
                     f.record(&i.update, false);
                     f.retry = false;
@@ -4135,6 +4150,36 @@ mod tests {
         let after = peer_after(&[step, edits]);
         assert_eq!(text_of(&after), "> hello a b c");
         assert_eq!(after.extra("sect").as_deref(), Some("{\"n\":1}"));
+    }
+
+    /// The step's op carries a copy of free edits still unconfirmed: their bytes count once
+    /// toward the buffer's bound, not twice.
+    #[test]
+    fn a_step_carrying_the_backlog_does_not_count_it_twice() {
+        let hub = Flaky::default();
+        hub.up(true);
+        let mut live = Live::new(hub.clone(), "d");
+        live.seed(&[block()]).unwrap();
+        hub.deliver(joined(1));
+        hub.deliver(ServerMsg::RoomCaps { doc: "d".to_owned(), step: Some(StepCaps { available: true, max_bytes: 1 << 22, ..StepCaps::default() }) });
+        live.pump();
+        // A free edit of 600 KiB, refused for now: it waits, unconfirmed.
+        let big = "x".repeat(600 * 1024);
+        live.edit(|d| d.insert_text(1, 5, &big, &Map::new())).unwrap();
+        let free = sent_submits(&hub);
+        hub.deliver(refusal(free[0].0, RETRY));
+        hub.deliver(ServerMsg::LockGranted {
+            doc: "d".to_owned(),
+            scope: STEP_SCOPE.to_owned(),
+            seq: Some(0),
+            token: Some(4),
+            lease_ms: Some(10_000),
+        });
+        live.pump();
+        live.step_edit(two_part_step).unwrap();
+        // Offline the bound is OFFLINE_MAX_BYTES (1 MiB): 600 KiB counted twice would pass it.
+        hub.up(false);
+        assert!(!live.buffer_full(), "the backlog the step carries was counted twice");
     }
 
     /// A free edit waiting to be sent again (refused for now before the grant) does not touch
