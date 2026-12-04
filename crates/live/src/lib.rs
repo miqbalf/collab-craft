@@ -99,6 +99,12 @@ use craft_collab::{ClientMsg, Hub, Live, LiveError, LockEvent, Replica, ServerMs
 use serde_json::{Value, json};
 
 pub mod ordered;
+pub mod step;
+
+pub use step::{
+    DRAIN_MS, HolderPhase, Holding, LockAnswer, ORDER_SLACK_MS, Pause, Release, Resume, STEP_LEASE_MS, STEP_SLOW_LEASE_MS, SendError, StepEvent,
+    StepFailure, WATCHDOG_EXTRA_MS,
+};
 
 /// An in-memory relay for host tests; feature `test-util`, never in a release build.
 #[cfg(any(test, feature = "test-util"))]
@@ -342,9 +348,31 @@ struct Seen {
     /// Fenced grants a join dropped from [`Seen::lock_events`] before the app took them: their
     /// fences are given back, since the app, never told, would not.
     dropped_grants: Vec<(String, u64)>,
+    /// What the step machine reads ([`step::Feed`]): the [`craft_collab::STEP_SCOPE`] answers of
+    /// [`Seen::lock_events`], each step's op and each join, in the same order. Taken by the pump.
+    step_feed: Vec<step::Feed>,
 }
 
 impl Seen {
+    /// A lock answer for the app ([`Seen::lock_events`]), and for the step machine when it is a
+    /// step's.
+    fn push_lock(&mut self, event: LockEvent) {
+        let step = match &event {
+            LockEvent::Granted { scope, .. }
+            | LockEvent::Denied { scope, .. }
+            | LockEvent::Released { scope, .. }
+            | LockEvent::HeldByOther { scope, .. }
+            | LockEvent::Failed { scope, .. }
+            | LockEvent::Lost { scope, .. } => scope == craft_collab::STEP_SCOPE,
+            LockEvent::StepOrdered { .. } => true,
+            LockEvent::RoomCaps { .. } => false,
+        };
+        if step {
+            self.step_feed.push(step::Feed::Lock(event.clone()));
+        }
+        self.lock_events.push(event);
+    }
+
     /// Whether the last join's catch-up is still arriving. Until it has, the replica may
     /// still be replaced by the room's snapshot, and an edit made meanwhile would break it.
     fn catching_up(&self) -> bool {
@@ -403,16 +431,16 @@ impl Seen {
             // A fenced grant is announced by `Live` once its fence starts (a newer grant waits
             // for the old fence to settle), so the app never runs under a fence not yet started.
             ServerMsg::LockGranted { scope, seq, token: None, .. } => {
-                self.lock_events.push(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None });
+                self.push_lock(LockEvent::Granted { scope: scope.clone(), seq: *seq, token: None });
             }
-            ServerMsg::LockDenied { scope, holder, .. } => self.lock_events.push(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
+            ServerMsg::LockDenied { scope, holder, .. } => self.push_lock(LockEvent::Denied { scope: scope.clone(), holder: holder.clone() }),
             // A request refused outright (a step the room cannot take now), named by its scope.
             // One refused for now (`retry`) is not: `Live` asks again, and tells the app only
             // when it gives up (taken from its work, below).
             ServerMsg::Error { local: None, scope: Some(scope), code, detail, reason, retry_ms, .. }
                 if code.as_deref() != Some(craft_collab::RETRY) =>
             {
-                self.lock_events.push(LockEvent::Failed {
+                self.push_lock(LockEvent::Failed {
                     scope: scope.clone(),
                     code: code.clone(),
                     detail: detail.clone(),
@@ -424,7 +452,7 @@ impl Seen {
             // A step code without a scope: still the step's. On the step's own submit it is
             // `Live`'s, which names the grant (taken from its work, below).
             ServerMsg::Error { local: None, code: Some(code), detail, reason, retry_ms, .. } if craft_collab::is_step_refusal(code) => {
-                self.lock_events.push(LockEvent::Failed {
+                self.push_lock(LockEvent::Failed {
                     scope: craft_collab::STEP_SCOPE.to_owned(),
                     code: Some(code.clone()),
                     detail: detail.clone(),
@@ -438,15 +466,15 @@ impl Seen {
                 if self.replay_until.is_some_and(|until| *seq >= until) {
                     self.replay_until = None;
                 }
-                self.lock_events.push(LockEvent::StepOrdered { token: *token, seq: *seq });
+                self.push_lock(LockEvent::StepOrdered { token: *token, seq: *seq });
             }
             ServerMsg::RoomCaps { step, .. } => self.room_caps(step.clone()),
             ServerMsg::LockReleased { scope, reason, seq, .. } => {
-                self.lock_events.push(LockEvent::Released { scope: scope.clone(), reason: *reason, seq: *seq });
+                self.push_lock(LockEvent::Released { scope: scope.clone(), reason: *reason, seq: *seq });
             }
             // This peer's own take is not somebody else's.
             ServerMsg::PresenceLock { scope, holder, kind, token, lease_ms, .. } if self.me.as_ref() != Some(holder) => {
-                self.lock_events.push(LockEvent::HeldByOther {
+                self.push_lock(LockEvent::HeldByOther {
                     scope: scope.clone(),
                     holder: holder.clone(),
                     kind: kind.clone(),
@@ -454,7 +482,7 @@ impl Seen {
                     lease_ms: *lease_ms,
                 });
             }
-            ServerMsg::Joined { peer, seq, space, replay_until, fallback, step, .. } => {
+            ServerMsg::Joined { peer, seq, space, replay_until, fallback, step, locks, .. } => {
                 // The relay released this peer's locks with the old link and told nobody here:
                 // every lock answer heard before this join is stale. A lost grant is not an
                 // answer of the link (the run it ended was taken back), so it stays. A fenced
@@ -469,6 +497,11 @@ impl Seen {
                     }
                     _ => false,
                 });
+                // The same for the step machine: the old link's answers are stale, a lost grant
+                // is not. Then the join itself, with the step it finds held by somebody else.
+                self.step_feed.retain(|e| matches!(e, step::Feed::Lock(LockEvent::Lost { .. })));
+                let step_lock = locks.iter().find(|l| l.scope == craft_collab::STEP_SCOPE && l.holder != *peer).cloned();
+                self.step_feed.push(step::Feed::Joined { step_lock });
                 // What was sent before is never ordered under these counters now: `Live` sends
                 // it again, merged, as it handles the join.
                 if !self.pending.is_empty() {
@@ -660,6 +693,10 @@ pub struct LiveEditing<H: Hub, K: LiveKind> {
     /// waiting. A later break with the same count waiting is taken to be the same edits and does
     /// not hand them over a second time; cleared once nothing is waiting.
     handed_unmerged: Option<usize>,
+    /// Exclusive steps: this window's own step and the pause for others' ([`step`]).
+    steps: step::Steps,
+    /// Pumps so far, the steps' clock without a host clock (60 a second).
+    step_frames: u32,
 }
 
 impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
@@ -700,6 +737,8 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             saver_missing: false,
             lost_offline: None,
             handed_unmerged: None,
+            steps: step::Steps::new(),
+            step_frames: 0,
         })
     }
 
@@ -723,6 +762,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             self.act(work, app);
         }
         self.take_live_notices();
+        self.drive_steps();
         self.update_status();
         if !was_broken {
             self.hand_unmerged_on_break(app);
@@ -1025,7 +1065,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             return;
         }
         log::info!("live: an ordered edit was refused while the link is down; the run failed");
-        lock(&self.seen).lock_events.push(LockEvent::Lost { scope: grant.0.clone(), token: grant.1 });
+        lock(&self.seen).push_lock(LockEvent::Lost { scope: grant.0.clone(), token: grant.1 });
         self.lost_offline = Some(grant);
     }
 
@@ -1113,10 +1153,10 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             // So is a refusal of a step's own op, which `Live` ties to the grant whose run it
             // ends, and a lock request `Live` gave up asking again after refusals for now.
             Work::Lock(event @ (LockEvent::Lost { .. } | LockEvent::Granted { token: Some(_), .. } | LockEvent::Failed { token: Some(_), .. })) => {
-                lock(&self.seen).lock_events.push(event);
+                lock(&self.seen).push_lock(event);
             }
             Work::Lock(event @ LockEvent::Failed { .. }) if matches!(&event, LockEvent::Failed { code: Some(c), .. } if c == craft_collab::RETRY) => {
-                lock(&self.seen).lock_events.push(event);
+                lock(&self.seen).push_lock(event);
             }
             // Other lock answers are read off the wire in `Seen`, in order with the joins: a
             // refusal (`Failed`) and a step's op (`StepOrdered`) included, so `Live`'s copies of
@@ -1343,6 +1383,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                     self.break_with(&reason);
                 }
             }
+            craft_collab::STEP_READY_KIND | craft_collab::STANDBY_KIND => self.steps.ephemeral(origin, kind, payload),
             CURSOR_KIND => match app.caret(payload) {
                 Some(caret) => {
                     self.carets.insert(origin.to_owned(), caret);
@@ -1565,6 +1606,329 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 },
             })
             .collect()
+    }
+}
+
+/// Exclusive steps (step design 2.7): see the [`step`] module for the flow and the contract.
+impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
+    /// Ask for a step: [`craft_collab::STEP_SCOPE`] with `kind` (a short code the other editors
+    /// map to their own text), the long lease when `slow`. The answers come from
+    /// [`step_poll`](Self::step_poll). Refused at once ([`LockAnswer::Failed`]) with a read-only
+    /// ticket, without the link, or where the room does not take steps now
+    /// ([`steps_off_reason`](Self::steps_off_reason) says why). A request while this window's
+    /// step is open is that same request: nothing changes.
+    pub fn step_request(&mut self, kind: &str, slow: bool) {
+        self.with_steps(|s, ctx| s.request(kind, slow, ctx));
+        self.step_outs();
+    }
+
+    /// The room's next word on this window's step, oldest first; see [`LockAnswer`].
+    pub fn step_poll(&mut self) -> Option<LockAnswer> {
+        self.steps.poll_answer()
+    }
+
+    /// Send the edits the engine reported since the last flush (through [`LiveApp::local`]) as
+    /// the step's one fenced op. Call it right after running the command on
+    /// [`LockAnswer::Drained`]; flush what was typed before the command with
+    /// [`flush`](Self::flush) first. Edits reported after an Undo or Redo in the same batch stay
+    /// for the next [`flush`](Self::flush).
+    ///
+    /// `Ok(())`: sent, or nothing changed (then the lock went back at once, and
+    /// [`StepEvent::Done`] says `changed: false`). [`SendError`] says what became of it
+    /// otherwise; the engine's edits are put back where nothing was made. A failure is also told
+    /// once as [`StepEvent::Failed`], and never again by [`step_poll`](Self::step_poll).
+    pub fn step_flush(&mut self, app: &mut impl LiveApp<K>) -> Result<(), SendError> {
+        let mut group = Vec::new();
+        {
+            let mut shared = lock(&self.shared);
+            let queue = std::mem::take(&mut shared.queue);
+            let mut rest = Vec::new();
+            for item in queue {
+                match item {
+                    Local::Edit(edit) if rest.is_empty() => group.push(edit),
+                    other => rest.push(other),
+                }
+            }
+            rest.append(&mut shared.queue);
+            shared.queue = rest;
+        }
+        self.send_step(app, group, true, |replica, app, edits| app.local(replica, edits))
+    }
+
+    /// [`step_flush`](Self::step_flush) for a step made on the replica directly: `edit` makes
+    /// the whole step (every transaction it likes, made untracked by the app if undo must not
+    /// split it) and returns its updates, which leave as the one fenced op. The engine is
+    /// resynced from the replica afterwards.
+    pub fn step_with(
+        &mut self,
+        app: &mut impl LiveApp<K>,
+        edit: impl FnOnce(&mut K::Replica) -> Result<Vec<Vec<u8>>, LiveError>,
+    ) -> Result<(), SendError> {
+        self.send_step(app, Vec::new(), false, |replica, _, _| edit(replica).map_err(|e| LocalError::Failed(e.to_string())))
+    }
+
+    /// Give the step back: before it ran (the request is dropped; a grant that still comes is
+    /// given back), or when the command changed nothing. `token` names the grant (`None`: this
+    /// window's step, whatever its grant). A step already sent is settled by the room, not by
+    /// this. The lock goes back at once; [`StepEvent::Done`] says `changed: false`.
+    pub fn step_release(&mut self, token: Option<u64>) {
+        let now = self.step_now();
+        self.steps.release(token, now);
+        self.step_outs();
+    }
+
+    /// This window's own step, from its request until its last answer.
+    pub fn holding(&self) -> Option<Holding> {
+        let roster = &self.live.roster;
+        self.steps.holding(|peer| roster.iter().find(|p| p.peer == peer).map_or_else(|| uid_of(peer).to_owned(), |p| p.display.clone()))
+    }
+
+    /// Another editor's step this window is paused for, if any.
+    pub fn paused(&self) -> Option<&Pause> {
+        self.steps.paused()
+    }
+
+    /// The step transitions since the last call, oldest first.
+    pub fn take_step_events(&mut self) -> Vec<StepEvent> {
+        self.steps.take_events()
+    }
+
+    /// The page was hidden (`on`) or shown again. A hidden window tells the room once its edits
+    /// are settled (`standby {on: true}`, naming the step it is paused for), so no holder waits
+    /// for it; shown again, it says so at once. Sent from the next pump.
+    pub fn set_standby(&mut self, on: bool) {
+        self.steps.set_standby(on);
+    }
+
+    /// The page is closing: a pause ends at once ([`Resume::Closing`]) and no new one starts.
+    /// Replay what the window kept and [`flush`](Self::flush) right after.
+    pub fn closing(&mut self) {
+        let now = self.step_now();
+        self.steps.closing(now);
+    }
+
+    /// Whether the room takes steps now, as the relay said last.
+    pub fn steps_available(&self) -> bool {
+        self.live.step_caps().is_some_and(|c| c.available)
+    }
+
+    /// Why the room takes no steps now, as the relay's code (`craft_collab::REASON_OLD_PEER`,
+    /// `REASON_NO_SAVER`, `REASON_OFF`, `REASON_NO_RIGHT`, or a later relay's); `None` while
+    /// steps are available or when the relay did not say.
+    pub fn steps_off_reason(&self) -> Option<&str> {
+        self.live.step_caps().filter(|c| !c.available).and_then(|c| c.reason.as_deref())
+    }
+
+    /// The largest step op the room orders in one piece, in bytes (`0`: the room did not say).
+    pub fn step_max_bytes(&self) -> usize {
+        self.live.step_caps().map_or(0, |c| usize::try_from(c.max_bytes).unwrap_or(usize::MAX))
+    }
+
+    /// Whether the room takes a larger step in parts; [`craft_collab::Live::step_edit`] then
+    /// stages it by itself.
+    pub fn step_multipart(&self) -> bool {
+        self.live.step_caps().is_some_and(|c| c.multipart)
+    }
+
+    /// The steps' clock: the host's, or the pumps at 60 a second.
+    fn step_now(&mut self) -> f64 {
+        match self.clock.as_mut() {
+            Some(clock) => clock(),
+            None => f64::from(self.step_frames) * 1000.0 / 60.0,
+        }
+    }
+
+    /// Run `f` on the machine with what it needs from the link now.
+    fn with_steps<T>(&mut self, f: impl FnOnce(&mut step::Steps, &step::Ctx<'_>) -> T) -> T {
+        let now = self.step_now();
+        let me = lock(&self.seen).me.clone();
+        let settled = self.local_settled();
+        let roster: Vec<(String, String, bool)> =
+            self.live.roster.iter().map(|p| (p.peer.clone(), p.display.clone(), p.access == craft_collab::PeerAccess::Edit)).collect();
+        let ctx = step::Ctx {
+            now,
+            applied: self.live.applied(),
+            connected: self.live.connected(),
+            settled,
+            edit: self.access == Access::Edit,
+            me: me.as_deref(),
+            service_uid: &self.service_uid,
+            roster: roster.iter().map(|(p, d, e)| (p.as_str(), d.as_str(), *e)).collect(),
+            caps: self.live.step_caps(),
+        };
+        f(&mut self.steps, &ctx)
+    }
+
+    /// One pump of the step machine: what the link read since the last one, then its timers.
+    fn drive_steps(&mut self) {
+        self.step_frames = self.step_frames.saturating_add(1);
+        let feed = std::mem::take(&mut lock(&self.seen).step_feed);
+        if self.broken.is_some() {
+            let now = self.step_now();
+            self.steps.replica_broken(now);
+        }
+        self.with_steps(|s, ctx| s.tick(feed, ctx));
+        self.step_outs();
+    }
+
+    /// Carry out what the machine asked for.
+    fn step_outs(&mut self) {
+        loop {
+            let outs = self.steps.take_out();
+            if outs.is_empty() {
+                return;
+            }
+            for out in outs {
+                match out {
+                    step::Out::Lock { kind } => match self.live.lock_for(craft_collab::STEP_SCOPE, &kind) {
+                        Ok(()) => {}
+                        Err(craft_collab::Error::Refused(why)) => {
+                            log::info!("live: a step was not asked for: {why}");
+                            let now = self.step_now();
+                            self.steps.lock_refused(now);
+                        }
+                        Err(e) => {
+                            log::debug!("live: a step request did not go out: {e}");
+                            self.steps.ask_failed();
+                        }
+                    },
+                    step::Out::Unlock => {
+                        if let Err(e) = self.live.unlock(craft_collab::STEP_SCOPE) {
+                            log::debug!("live: a step's unlock was not sent: {e}");
+                        }
+                    }
+                    step::Out::Ready { token, seq } => {
+                        if let Err(e) = self.live.send_ephemeral(craft_collab::STEP_READY_KIND, step::ready_payload(token, seq)) {
+                            log::debug!("live: step_ready did not go out: {e}");
+                            self.steps.ready_unsent();
+                        }
+                    }
+                    step::Out::Standby { on, token } => {
+                        if let Err(e) = self.live.send_ephemeral(craft_collab::STANDBY_KIND, step::standby_payload(on, token)) {
+                            log::debug!("live: standby did not go out: {e}");
+                            self.steps.standby_unsent();
+                        }
+                    }
+                    step::Out::Break => self.break_with(BROKEN),
+                }
+            }
+        }
+    }
+
+    /// Send the step `make` makes on the replica (from `group`, the engine's edits) as its one
+    /// fenced op, and tell the machine how it went.
+    fn send_step<A: LiveApp<K>>(
+        &mut self,
+        app: &mut A,
+        group: Vec<K::Edit>,
+        via_local: bool,
+        make: impl FnOnce(&mut K::Replica, &mut A, &[K::Edit]) -> Result<Vec<Vec<u8>>, LocalError>,
+    ) -> Result<(), SendError> {
+        let now = self.step_now();
+        if self.steps.sendable().is_none() {
+            // Not drained (never granted, already sent, given back): nothing of it may go out.
+            if !group.is_empty() {
+                self.put_back(app, group);
+            }
+            return Err(SendError::NotSent(StepFailure::LockLost));
+        }
+        self.steps.ran(now);
+        let outcome = self.send_step_now(app, group, via_local, make);
+        let now = self.step_now();
+        self.steps.sent(outcome, now);
+        self.step_outs();
+        outcome.map(|_| ())
+    }
+
+    fn send_step_now<A: LiveApp<K>>(
+        &mut self,
+        app: &mut A,
+        group: Vec<K::Edit>,
+        via_local: bool,
+        make: impl FnOnce(&mut K::Replica, &mut A, &[K::Edit]) -> Result<Vec<Vec<u8>>, LocalError>,
+    ) -> Result<bool, SendError> {
+        if !self.live.connected() {
+            if !group.is_empty() {
+                self.put_back(app, group);
+            }
+            return Err(SendError::NotSent(StepFailure::Offline));
+        }
+        let before = self.live.unconfirmed_edits();
+        let mut made: Option<Result<usize, LocalError>> = None;
+        let sent = self.live.step_edit(|replica| match make(replica, app, &group) {
+            Ok(updates) => {
+                made = Some(Ok(updates.len()));
+                Ok(updates)
+            }
+            Err(e) => {
+                made = Some(Err(e));
+                Ok(Vec::new())
+            }
+        });
+        let count = match made {
+            // Refused before anything was made: no step lock, too much waiting, a broken replica.
+            None => {
+                if !group.is_empty() {
+                    self.put_back(app, group);
+                }
+                let why = match &sent {
+                    Err(craft_collab::Error::Malformed { detail, .. }) if detail == craft_collab::PAST_BOUND => StepFailure::Retry,
+                    Err(craft_collab::Error::Refused(_)) => StepFailure::LockLost,
+                    _ => StepFailure::ReplicaBroken,
+                };
+                return Err(SendError::NotSent(why));
+            }
+            Some(Err(LocalError::Refused(why))) => {
+                if !group.is_empty() {
+                    self.put_back(app, group);
+                }
+                self.notices.push(why);
+                return Err(SendError::NotSent(StepFailure::NotShared));
+            }
+            Some(Err(LocalError::Failed(e))) => {
+                log::warn!("live: the shared document refused a step: {e}");
+                self.resync(app);
+                self.notices.push(PARTIAL.to_owned());
+                return Err(SendError::NotSent(StepFailure::NotShared));
+            }
+            Some(Ok(0)) => return Ok(false),
+            Some(Ok(count)) => count,
+        };
+        let outcome = match sent {
+            Ok(()) => Ok(true),
+            // Refused here as the relay would (too large for a room that does not stage): the
+            // run is already taken back, the app is reset from the room's state next pump.
+            Err(_) if self.live.fence().is_none() && self.live.open_fence().is_some() => return Err(SendError::Refused(StepFailure::TooLarge)),
+            // Queued under the fence and handed over, then the hub failed: resent on the rejoin.
+            Err(e) if self.live.unconfirmed_edits() > before => {
+                log::info!("live: a step went out as the link failed ({e}); the room settles it");
+                Err(SendError::Unknown(StepFailure::LinkLost))
+            }
+            // In the replica and nowhere else (the merge failed): the replica is given up.
+            Err(e) => {
+                log::warn!("live: a step could not be sent: {e}");
+                self.unsent();
+                return Err(SendError::NotSent(StepFailure::ReplicaBroken));
+            }
+        };
+        let mut s = lock(&self.shared);
+        s.undo.push(count);
+        s.redo.clear();
+        drop(s);
+        if via_local {
+            match app.landed() {
+                Landed::Done => {}
+                Landed::Resync => self.resync(app),
+                Landed::Partial => {
+                    self.resync(app);
+                    self.notices.push(PARTIAL.to_owned());
+                }
+            }
+        } else {
+            self.resync(app);
+        }
+        self.follow_carets(&*app);
+        outcome
     }
 }
 
