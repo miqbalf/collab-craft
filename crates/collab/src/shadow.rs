@@ -68,6 +68,9 @@ pub struct Mark {
 fn roots(schema: Option<&str>) -> &'static [(&'static str, bool)] {
     match schema.map(family) {
         Some("wordcraft/1") => &[("body", false), ("blocks", true)],
+        // Version 2 adds the `extras` root (state outside the blocks, written under a step).
+        // A version 1 room leaves it untyped, as before: its replicas never read it.
+        Some("wordcraft/2") => &[("body", false), ("blocks", true), (crate::ydoc::EXTRAS, true)],
         Some("gridcraft/1") => &[("meta", true), ("sheets", false), ("sheet", true), ("styles", true), ("ops", false)],
         _ => &[],
     }
@@ -495,6 +498,10 @@ mod tests {
         assert_eq!(word, &[("body", false), ("blocks", true)]);
         assert_eq!(roots(Some("wordcraft/1_abc")), word, "the same rule for WordCraft");
         assert!(roots(Some("wordcraft/10")).is_empty() && roots(Some("wordcraft/10_x")).is_empty());
+        let word2 = roots(Some("wordcraft/2"));
+        assert_eq!(word2, &[("body", false), ("blocks", true), ("extras", true)]);
+        assert_eq!(roots(Some("wordcraft/2_x3")), word2, "a WordCraft 2 extras format");
+        assert!(roots(Some("wordcraft/20_x")).is_empty());
         for deck in ["deckcraft/1", "deckcraft/1_0.1.0", "deckcraft/10_x"] {
             assert!(roots(Some(deck)).is_empty(), "DeckCraft names no typed roots, as before: {deck}");
         }
@@ -513,6 +520,45 @@ mod tests {
         for untyped in ["gridcraft/2_x", "gridcraft/10", "gridcraft/10_x", "unknown/1"] {
             assert!(Shadow::new(Some(untyped)).admit(&string_in_sheets).is_ok(), "{untyped}");
         }
+    }
+
+    /// Steps lane R1: a WordCraft 2 copy types the `extras` map, so it admits a step's extras
+    /// write and refuses text straight in that map (which a LiveDoc refuses too). A WordCraft 1
+    /// copy is unchanged: `extras` is untyped there and admitted as before, and junk in the
+    /// typed roots is still refused.
+    #[test]
+    fn a_wordcraft_2_copy_types_the_extras_root() {
+        let seed = [SeedBlock { id: 1, text: "hello".to_owned(), ..SeedBlock::default() }];
+        let mut doc = LiveDoc::seeded(&seed).unwrap();
+        let state = doc.state();
+        doc.set_client(5).unwrap();
+        let write = doc.set_extras(&[("sect", Some(r#"{"w":1}"#)), ("style/Normal", Some("{}"))]).unwrap();
+        let overwrite = doc.set_extras(&[("sect", Some(r#"{"w":2}"#)), ("style/Normal", None)]).unwrap();
+        let text_in_extras = {
+            let raw = yrs::Doc::with_options(yrs::Options {
+                offset_kind: yrs::OffsetKind::Bytes,
+                ..yrs::Options::with_client_id(yrs::block::ClientID::new(78))
+            });
+            let t = raw.get_or_insert_text(crate::ydoc::EXTRAS);
+            yrs::Text::insert(&t, &mut yrs::Transact::transact_mut(&raw), 0, "junk");
+            raw.transact().encode_state_as_update_v1(&StateVector::default())
+        };
+        let string_in_body = [1, 1, 50, 0, 0x04, 1, 4, b'b', b'o', b'd', b'y', 2, 0xc3, 0xa9, 0];
+        for schema in ["wordcraft/2", "wordcraft/2_x1"] {
+            let mut shadow = Shadow::new(Some(schema));
+            shadow.admit(&state).unwrap();
+            shadow.admit(&write).unwrap();
+            shadow.admit(&overwrite).unwrap();
+            assert_eq!(shadow.admit(&text_in_extras), Err(ShadowRefusal::Invalid), "{schema}");
+            assert_eq!(shadow.admit(&string_in_body), Err(ShadowRefusal::Invalid), "{schema}");
+            assert_eq!(LiveDoc::from_state(&shadow.state()).unwrap().extras(), doc.extras(), "{schema}");
+        }
+        let mut old = Shadow::new(Some("wordcraft/1"));
+        old.admit(&state).unwrap();
+        old.admit(&write).unwrap();
+        old.admit(&overwrite).unwrap();
+        assert!(old.admit(&text_in_extras).is_ok(), "a WordCraft 1 copy changed what it takes under extras");
+        assert_eq!(old.admit(&string_in_body), Err(ShadowRefusal::Invalid), "a WordCraft 1 copy stopped refusing junk");
     }
 
     #[test]
