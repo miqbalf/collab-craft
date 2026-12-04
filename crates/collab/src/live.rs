@@ -396,6 +396,9 @@ struct Fenced {
     /// step grant and refuses any other submit under it, so plain edits made after the step
     /// wait in [`Fenced::held_back`] instead of going under the fence.
     stepped: bool,
+    /// The step's op was ordered (its echo came, by any counter it went out with): the room has
+    /// it, so what was held behind it follows only what the room has.
+    step_ordered: bool,
     /// [`LockEvent::Lost`] went out for this fence.
     told: bool,
     /// The relay refused the run with a step code ([`LockEvent::Failed`] went out): the app
@@ -462,6 +465,7 @@ impl Fenced {
             unlocked: false,
             held_back: Vec::new(),
             stepped: false,
+            step_ordered: false,
             told: false,
             refused: false,
             lease_ms,
@@ -806,6 +810,14 @@ impl<H: Hub, R: Replica> Live<H, R> {
         self.fence.as_ref().filter(|f| !f.unlocked).map(Fenced::fence)
     }
 
+    /// Whether a step was handed over under the current step grant ([`Live::step_edit`]) and
+    /// is not settled yet: sent, or queued to go (again) under its fence. Its outcome is then the
+    /// room's to say ([`LockEvent::StepOrdered`], or a refusal and a take-back), whatever the
+    /// hub said when it went out.
+    pub fn step_handed_over(&self) -> bool {
+        self.fence.as_ref().is_some_and(|f| f.stepped && !f.step_ordered && !f.dead && (f.inflight.is_some() || !f.queue.is_empty()))
+    }
+
     /// The client id space this replica mints in: the first the relay granted, kept across
     /// rejoins so the replica's own items, its undo history and an app's minted ids carry on
     /// (a new connection's space is taken only when the room lost its history). An app that
@@ -966,13 +978,18 @@ impl<H: Hub, R: Replica> Live<H, R> {
             return Ok(());
         }
         self.edited = true;
-        // The typing held back since the grant goes in the step's op, ahead of it.
-        let mut updates = updates;
-        if let Some(f) = self.fence.as_mut().filter(|f| !f.stepped && !f.held_back.is_empty()) {
-            let mut all = std::mem::take(&mut f.held_back);
-            all.append(&mut updates);
-            updates = all;
+        // The op is the step against what the room has confirmed of this replica's own edits:
+        // every own update not confirmed yet (a free edit refused for now and waiting for its
+        // resend, or one still in flight) and the typing held back since the grant go in it,
+        // ahead of the step, so it depends on nothing the room may lack. The free ones stay
+        // where they are too (their resend or echo settles them; an update the room already has
+        // merges as a no-op).
+        let mut all: Vec<Vec<u8>> = self.unconfirmed.values().cloned().collect();
+        if let Some(f) = self.fence.as_mut().filter(|f| !f.stepped) {
+            all.append(&mut f.held_back);
         }
+        all.extend(updates);
+        let updates = all;
         let step = match updates.as_slice() {
             [one] => one.clone(),
             many => yrs::merge_updates_v1(many.iter().map(Vec::as_slice)).map_err(|e| Error::malformed("client", e.to_string()))?,
@@ -2264,10 +2281,10 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 }
                 return;
             }
-            if !f.stepped && !f.owed_back && f.queue.is_empty() && !f.held_back.is_empty() {
-                // No step and nothing refused or unsent under the grant (it timed out, or was
-                // lost, before the run): what waited follows only what the room has, so it goes
-                // free instead of being taken back.
+            if (!f.stepped || f.step_ordered) && !f.owed_back && f.queue.is_empty() && !f.held_back.is_empty() {
+                // No step, or the step ordered (its echo came, perhaps in a rejoin's catch-up),
+                // and nothing refused or unsent under the grant: what waited follows only what
+                // the room has, so it goes free instead of being taken back.
                 let held = std::mem::take(&mut f.held_back);
                 for chunk in self.chunked(held) {
                     if self.broken {
@@ -2477,6 +2494,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
                 {
                     // Ordered under the lock, by any counter it went out with (an old one's order
                     // can arrive in a rejoin's catch-up): the room's now, so a take-back keeps it.
+                    if matches!(i.kind, Queued::Step | Queued::Staged { .. }) {
+                        f.step_ordered = true;
+                    }
                     f.record(&i.update, false);
                     f.retry = false;
                     self.retry_wait = RETRY_FIRST;
@@ -4144,6 +4164,11 @@ mod tests {
         let step: Vec<_> = sent_submits(&hub).into_iter().filter(|s| s.2.is_some()).collect();
         assert_eq!(step.len(), 1, "{step:?}");
         assert_eq!(updates_of(&step[0].1).len(), 1);
+        // The step op carries the edit still waiting for its resend: a peer applying the op
+        // alone shows the step whole, with nothing pending.
+        let alone = peer_after(std::slice::from_ref(&step[0].1));
+        assert_eq!(text_of(&alone), "> hello!");
+        assert!(!alone.needs_resync());
         let mut ordered = vec![step[0].1.clone()];
         hub.deliver(ordered_op(1, step[0].0, step[0].1.clone(), Some(4)));
         live.pump();
