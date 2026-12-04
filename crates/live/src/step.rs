@@ -356,6 +356,9 @@ pub(crate) struct Ctx<'a> {
     pub caps: Option<&'a StepCaps>,
     /// The join's catch-up is over ([`craft_collab::Live::catching_up`] false).
     pub caught_up: bool,
+    /// Bytes of this window's own free edits the room has not confirmed
+    /// ([`craft_collab::Live::backlog_bytes`]): the step's op carries them.
+    pub backlog_bytes: usize,
 }
 
 impl Ctx<'_> {
@@ -847,7 +850,11 @@ impl Steps {
         peers.retain(|p| !standby.get(p).and_then(|v| Standby::for_step(v, token)).unwrap_or(false));
         let ready = &self.ready;
         let all = peers.iter().all(|p| ready.get(p).and_then(|v| StepReady::for_step(v, token)).is_some_and(|r| ctx.applied >= r.seq));
-        if all || ctx.now - self.granted_at >= DRAIN_MS {
+        // The op carries this window's own unconfirmed edits: in a room that does not stage,
+        // they could push a step past `max_bytes` alone, so the drain also waits for them to be
+        // confirmed (within the same bound).
+        let backlog_clear = ctx.backlog_bytes == 0 || ctx.caps.is_some_and(|c| c.multipart);
+        if (all && backlog_clear) || ctx.now - self.granted_at >= DRAIN_MS {
             self.own = Own::Running { token };
             self.answers.push_back(LockAnswer::Drained { token });
             self.events.push(StepEvent::Drained { at_ms: ctx.now, token });

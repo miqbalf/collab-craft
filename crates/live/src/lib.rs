@@ -1761,6 +1761,7 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
             roster: roster.iter().map(|(p, d, e)| (p.as_str(), d.as_str(), *e)).collect(),
             caps: self.live.step_caps(),
             caught_up: !self.live.catching_up(),
+            backlog_bytes: self.live.backlog_bytes(),
         };
         f(&mut self.steps, &ctx)
     }
@@ -1867,7 +1868,10 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
         let mut changed = false;
         let sent = self.live.step_edit(|replica| {
             let before = replica.undo_depth();
-            let state = replica.state();
+            // Whether a failing step changed the replica: by its revision counter, or, for a
+            // schema without one, by its whole state.
+            let revision = replica.revision();
+            let state = revision.is_none().then(|| replica.state());
             match make(replica, app, &group) {
                 Ok(updates) => {
                     made = Some(Ok(updates.len()));
@@ -1875,7 +1879,10 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                     Ok(updates)
                 }
                 Err(e) => {
-                    changed = replica.state() != state;
+                    changed = match (revision, replica.revision()) {
+                        (Some(was), Some(now)) => now != was,
+                        _ => state.is_none_or(|state| replica.state() != state),
+                    };
                     made = Some(Err(e));
                     Ok(Vec::new())
                 }
