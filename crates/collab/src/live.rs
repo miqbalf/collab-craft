@@ -3483,7 +3483,8 @@ mod tests {
         let mut d = LiveDoc::seeded(&[block()]).unwrap();
         d.set_client(1).unwrap();
         let u1 = d.insert_text(1, 5, " one", &Map::new()).unwrap();
-        let u2 = d.insert_text(1, 9, " two", &Map::new()).unwrap();
+        // The hole: sent apart, so not in the list. Only its clocks matter here.
+        d.insert_text(1, 9, " two", &Map::new()).unwrap();
         let cut = d.delete_text(1, 9, 4).unwrap();
         let live = Live::new(Hub0::default(), "d");
         assert_eq!(
@@ -3498,7 +3499,6 @@ mod tests {
         let trim = e.delete_text(1, 10, 1).unwrap();
         let typed_and_trimmed = yrs::merge_updates_v1([v2.as_slice(), trim.as_slice()]).unwrap();
         assert_eq!(live.chunked(vec![v1, typed_and_trimmed]).len(), 1, "a delete inside the update's own new blocks split the group");
-        let _ = u2;
     }
 
     /// Review M5: an undo in a resend group. Undoing the group's own edit merges; undoing an edit
