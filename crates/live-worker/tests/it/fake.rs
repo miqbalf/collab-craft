@@ -274,8 +274,13 @@ impl Window {
 
 // ---- the service -----------------------------------------------------------------------------
 
+/// The schema [`FakeService`] names by default.
+pub const SCHEMA: &str = "lines/1";
+
 pub struct FakeService {
     pinned: bool,
+    /// The replica schema it names (a test sets one the relay would refuse).
+    pub schema: String,
     opened: Mutex<Option<Vec<u8>>>,
     /// Whether the document's saves hold everything (a test turns it off: a part held back).
     complete: Arc<AtomicBool>,
@@ -283,7 +288,7 @@ pub struct FakeService {
 
 impl FakeService {
     pub fn new(pinned: bool) -> FakeService {
-        FakeService { pinned, opened: Mutex::new(None), complete: Arc::new(AtomicBool::new(true)) }
+        FakeService { pinned, schema: SCHEMA.to_owned(), opened: Mutex::new(None), complete: Arc::new(AtomicBool::new(true)) }
     }
 
     /// From now on the document's saves hold everything (`true`) or leave a part out (`false`).
@@ -344,5 +349,8 @@ impl DocumentService for FakeService {
     }
     fn pinned_base(&self) -> bool {
         self.pinned
+    }
+    fn schema(&self) -> &str {
+        &self.schema
     }
 }
