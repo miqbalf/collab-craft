@@ -509,19 +509,6 @@ impl YReplica {
         stack.iter().enumerate().rev().take(steps).map(|(i, item)| (item.insertions(), self.undone_at.get(i).filter(|_| known))).collect()
     }
 
-    /// What the newest `steps` undo steps inserted and deleted, newest first.
-    #[must_use]
-    pub fn undo_sets(&self, steps: usize) -> Vec<(&yrs::IdSet, &yrs::IdSet)> {
-        self.undo.undo_stack().iter().rev().take(steps).map(|item| (item.insertions(), item.deletions())).collect()
-    }
-
-    /// What the newest `steps` redo steps hold (the undos they come from inserted and deleted),
-    /// newest first.
-    #[must_use]
-    pub fn redo_sets(&self, steps: usize) -> Vec<(&yrs::IdSet, &yrs::IdSet)> {
-        self.undo.redo_stack().iter().rev().take(steps).map(|item| (item.insertions(), item.deletions())).collect()
-    }
-
     /// Redo the last undone local edit and return the update to send. `None` on a damaged
     /// replica too.
     pub fn redo(&mut self) -> Option<Vec<u8>> {

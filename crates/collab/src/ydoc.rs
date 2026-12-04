@@ -37,7 +37,7 @@
 //!
 //! # Undo
 //!
-//! One yrs `UndoManager` over all three roots, tracking only transactions this replica made
+//! One yrs `UndoManager` over `"body"` and `"blocks"`, tracking only transactions this replica made
 //! through its own edit methods. Updates that arrive through [`LiveDoc::apply`] are never undone. Every
 //! local edit is its own undo step. A `set_client` starts a fresh history.
 //!
@@ -47,22 +47,23 @@
 //! A redo that would take a block an undo put back, after someone else typed in it, is found the
 //! same way ([`LiveDoc::redo_takes_others_text`]).
 //!
-//! Undoing an `"extras"` write puts the key's earlier value back. When someone else has written
-//! that key since, [`LiveDoc::undo_overwrites_others_extras`] names it before the undo runs, so
-//! the app can refuse that undo too ([`LiveDoc::redo_overwrites_others_extras`] for a redo).
+//! `"extras"` is outside the undo manager (step design section 14): a local undo or redo never
+//! writes it, and the manager never keeps an overwritten value alive. An app that undoes a step
+//! builds a new step from its own record of the values before. So a writer keeps no more of an
+//! overwritten value than any receiver does (yrs garbage collection is on).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
 use yrs::types::text::{ChangeKind, YChange};
 use yrs::types::{Attrs, Event, PathSegment};
 use yrs::{
-    Any, Array, ArrayRef, Assoc, BranchID, DeepObservable, Doc, IdSet, IndexedSequence, Map as _, MapPrelim, MapRef, Number, Observable, Origin, Out,
-    ReadTxn, Snapshot, Text, TextPrelim, TextRef, Transact, TransactionMut,
+    Any, Array, ArrayRef, Assoc, BranchID, DeepObservable, Doc, IndexedSequence, Map as _, MapPrelim, MapRef, Number, Observable, Out, ReadTxn,
+    Snapshot, Text, TextPrelim, TextRef, Transact, TransactionMut,
 };
 
-use crate::replica::{REMOTE, Replica, UNTRACKED, YReplica, byte_span, integrate, put_sorted, to_any, to_json};
+use crate::replica::{REMOTE, Replica, YReplica, byte_span, integrate, put_sorted, to_any, to_json};
 
 const BODY: &str = "body";
 const BLOCKS: &str = "blocks";
@@ -170,32 +171,10 @@ pub struct LiveDoc {
     extras: MapRef,
     /// Text and attribute changes the observer saw, drained by [`LiveDoc::apply`].
     seen: Arc<Mutex<Vec<BlockChange>>>,
-    /// Who changed which `"extras"` keys, for the apply report and the undo checks.
-    extras_log: Arc<Mutex<ExtrasLog>>,
-}
-
-/// What the `"extras"` observer keeps.
-#[derive(Default)]
-struct ExtrasLog {
-    /// Keys changed since the last drain, for [`LiveDoc::apply`]'s report.
-    changed: BTreeSet<String>,
-    /// Counts every transaction that changed a key, so changes can be put in order.
-    clock: u64,
-    /// Per key, the [`clock`](Self::clock) of the newest change somebody else made: a remote
-    /// update, or an untracked edit this replica made on the user's behalf (which the user's
-    /// own undo must not erase either).
-    others: HashMap<String, u64>,
-    /// This replica's own tracked changes (edits, undos, redos), oldest first, each with the
-    /// ids it inserted and deleted, so an undo stack item can be matched to the keys it holds.
-    own: Vec<OwnExtras>,
-}
-
-/// One own transaction that changed `"extras"`.
-struct OwnExtras {
-    inserted: IdSet,
-    deleted: IdSet,
-    keys: Vec<String>,
-    at: u64,
+    /// The `"extras"` keys changed since the last drain, for [`LiveDoc::apply`]'s report. The
+    /// only thing the extras observer keeps: a set of key names, emptied on every apply and
+    /// every local edit, so it never grows with the history.
+    extras_changed: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl LiveDoc {
@@ -636,8 +615,8 @@ impl LiveDoc {
 
     /// The `"extras"` keys changed since the last drain, in key order.
     fn drain_extras(&self) -> BTreeSet<String> {
-        match self.extras_log.lock() {
-            Ok(mut log) => std::mem::take(&mut log.changed),
+        match self.extras_changed.lock() {
+            Ok(mut changed) => std::mem::take(&mut *changed),
             Err(_) => BTreeSet::new(),
         }
     }
@@ -645,8 +624,9 @@ impl LiveDoc {
     /// Write `"extras"` entries in one local edit, and return its update.
     ///
     /// Each write is a key and a JSON text (`Some`), or `None` to remove the key. The whole call
-    /// is one transaction, so it is one undo step and one update, and a peer sees all of it or
-    /// none of it. Writes are made in key order whatever order they come in; a key named twice
+    /// is one transaction, so it is one update, and a peer sees all of it or none of it. It is
+    /// never an undo step: `"extras"` is outside the undo manager (see the module
+    /// documentation), so [`undo`](Self::undo) and [`redo`](Self::redo) never write it. Writes are made in key order whatever order they come in; a key named twice
     /// takes its last value; a write that changes nothing (the value it already has, or removing
     /// a key that is not there) is left out, so it leaves nothing in the document's history.
     ///
@@ -716,41 +696,6 @@ impl LiveDoc {
                 _ => None,
             })
             .collect()
-    }
-
-    /// The `"extras"` keys undoing the newest `steps` local edits would put an older value back
-    /// into although somebody else wrote (or removed) them after the first of those edits, in
-    /// key order. Empty when the undo touches no key anyone else has changed since. The app
-    /// refuses such an undo, as it does one that [`undo_takes_others_text`](Self::undo_takes_others_text).
-    /// Asking changes nothing.
-    #[must_use]
-    pub fn undo_overwrites_others_extras(&self, steps: usize) -> Vec<String> {
-        self.overwrites_others_extras(&self.y.undo_sets(steps))
-    }
-
-    /// [`undo_overwrites_others_extras`](Self::undo_overwrites_others_extras) for redoing the
-    /// newest `steps` undone edits: the keys somebody else changed after the undo that the
-    /// redo would take back.
-    #[must_use]
-    pub fn redo_overwrites_others_extras(&self, steps: usize) -> Vec<String> {
-        self.overwrites_others_extras(&self.y.redo_sets(steps))
-    }
-
-    /// The keys the own changes in `items` (an undo or redo stack item's inserted and deleted
-    /// ids) touched that somebody else changed after the earliest of them.
-    fn overwrites_others_extras(&self, items: &[(&IdSet, &IdSet)]) -> Vec<String> {
-        let Ok(log) = self.extras_log.lock() else { return Vec::new() };
-        let mut since: BTreeMap<&str, u64> = BTreeMap::new();
-        for own in &log.own {
-            let ours =
-                items.iter().any(|(inserted, deleted)| !own.inserted.intersect(inserted).is_empty() || !own.deleted.intersect(deleted).is_empty());
-            if ours {
-                for key in &own.keys {
-                    since.entry(key.as_str()).and_modify(|at| *at = (*at).min(own.at)).or_insert(own.at);
-                }
-            }
-        }
-        since.into_iter().filter(|(key, at)| log.others.get(*key).is_some_and(|other| other > at)).map(|(key, _)| key.to_owned()).collect()
     }
 }
 
@@ -864,35 +809,21 @@ fn assemble(doc: Doc, client: Option<u32>) -> LiveDoc {
         }
     });
     let extras = doc.get_or_insert_map(EXTRAS);
-    let extras_log = Arc::new(Mutex::new(ExtrasLog::default()));
-    let log = Arc::clone(&extras_log);
-    let (remote, untracked) = (Origin::from(REMOTE), Origin::from(UNTRACKED));
+    let extras_changed = Arc::new(Mutex::new(BTreeSet::new()));
+    let changed = Arc::clone(&extras_changed);
     extras.observe(OBSERVER, move |txn, event| {
-        let keys: Vec<String> = event.keys(txn).keys().map(|k| k.to_string()).collect();
-        if keys.is_empty() {
-            return;
+        if let Ok(mut changed) = changed.lock() {
+            changed.extend(event.keys(txn).keys().map(|k| k.to_string()));
         }
-        let Ok(mut log) = log.lock() else { return };
-        log.clock += 1;
-        let at = log.clock;
-        let theirs = txn.origin().is_some_and(|o| *o == remote || *o == untracked);
-        if theirs {
-            for key in &keys {
-                log.others.insert(key.clone(), at);
-            }
-        } else {
-            log.own.push(OwnExtras { inserted: txn.insert_set().clone(), deleted: txn.delete_set().clone(), keys: keys.clone(), at });
-        }
-        log.changed.extend(keys);
     });
-    let (b, m, x) = (body.clone(), blocks.clone(), extras.clone());
-    // One undo manager over every root, tracking only this replica's own edits.
+    let (b, m) = (body.clone(), blocks.clone());
+    // One undo manager over the body and the blocks, tracking only this replica's own edits.
+    // `"extras"` stays out of it (step design section 14).
     let y = YReplica::assemble(doc, client, move |doc, undo| {
         undo.expand_scope(doc, &b);
         undo.expand_scope(doc, &m);
-        undo.expand_scope(doc, &x);
     });
-    LiveDoc { y, body, blocks, extras, seen, extras_log }
+    LiveDoc { y, body, blocks, extras, seen, extras_changed }
 }
 
 /// The JSON text under `key`, if the entry holds one.
