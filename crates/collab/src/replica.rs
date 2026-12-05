@@ -35,6 +35,10 @@ pub const REMOTE: &str = "craft-collab/remote";
 /// local edit, never undone.
 pub const UNTRACKED: &str = "craft-collab/untracked";
 
+/// The most gaps a waiting update may have for [`YReplica::unblock`] to look at its needs one
+/// by one before it builds the index of what the waiting updates write.
+const CHEAP_GAPS: usize = 16;
+
 /// How many applied updates may be waiting on missing dependencies before the replica gives up
 /// and raises [`YReplica::needs_resync`].
 pub const MAX_PENDING_UPDATES: usize = 2048;
@@ -379,21 +383,30 @@ impl YReplica {
         }
         let sv = self.doc.transact().state_vector();
         let missing = |need: (u64, u32)| sv.get(&ClientID::new(need.0)) <= need.1;
-        // The common case first, with nothing built: nothing `from` still needs (its stored
-        // need, and every gap below or between its ranges) is written by another waiting update,
-        // so it waits as usual (an update that waits because it starts past the state vector
-        // has a gap below its first range, and takes this path too). It is pointed at the first
-        // need it lacks, as the walk below would, and looked at again when that lands.
+        // The common case first, with nothing built. The walk below returns at the first need of
+        // `from` (its stored need, then each gap below or between its ranges, in that order)
+        // that no waiting update writes, pointing `from` at it; that is checked here the same
+        // way, at one scan of what waits per need, and the walk only runs when every missing
+        // need is written by a waiting update. An update with more gaps than [`CHEAP_GAPS`] (a
+        // crafted one with many skips) goes to the index at once, so the work stays bounded by
+        // building it.
         let first = self.waiting[from].need;
-        let elsewhere = |need: (u64, u32)| missing(need) && self.waiting.iter().enumerate().any(|(i, w)| i != from && holds(&w.held, need));
-        let gapped: Vec<(u64, u32)> = gaps(&self.waiting[from].held, &sv).collect();
-        if !elsewhere(first) && !gapped.iter().any(|g| elsewhere(*g)) {
-            if !missing(first)
-                && let Some(gap) = gapped.first()
-            {
-                self.waiting[from].need = *gap;
+        let gapped: Vec<(u64, u32)> = gaps(&self.waiting[from].held, &sv).take(CHEAP_GAPS + 1).collect();
+        if gapped.len() <= CHEAP_GAPS {
+            let mut lacks = false;
+            for need in std::iter::once(first).chain(gapped) {
+                if !missing(need) {
+                    continue;
+                }
+                lacks = true;
+                if !self.waiting.iter().any(|w| holds(&w.held, need)) {
+                    self.waiting[from].need = need;
+                    return Ok(());
+                }
             }
-            return Ok(());
+            if !lacks {
+                return Ok(());
+            }
         }
         #[cfg(test)]
         INDEX_BUILDS.with(|c| c.set(c.get() + usize::from(index.is_none())));
@@ -1053,6 +1066,9 @@ fn clash(set: &[usize], waiting: &[Wait]) -> Option<(usize, usize)> {
         open.push((client, end, m));
     }
     let mut walked: BTreeMap<usize, Vec<crate::walk::Placed>> = BTreeMap::new();
+    // What each (member, item) writes, read once however many items of other members it
+    // overlaps: one long item against many short ones costs one read of each.
+    let mut read: Read = HashMap::new();
     for (a, b) in pairs {
         for m in [a, b] {
             if let std::collections::btree_map::Entry::Vacant(slot) = walked.entry(m) {
@@ -1062,22 +1078,47 @@ fn clash(set: &[usize], waiting: &[Wait]) -> Option<(usize, usize)> {
                 slot.insert(items);
             }
         }
-        if !agree(&walked[&a], &waiting[a].update, &walked[&b], &waiting[b].update) {
+        let x = Side { member: a, items: &walked[&a], bytes: &waiting[a].update };
+        let y = Side { member: b, items: &walked[&b], bytes: &waiting[b].update };
+        if !agree(&x, &y, &mut read) {
             return Some((a, b));
         }
     }
     None
 }
 
-/// Whether two updates' items (sorted by id) agree at every clock both write. `xb` and `yb`
-/// are the updates' bytes, which the items' content spans point into.
-fn agree(xs: &[crate::walk::Placed], xb: &[u8], ys: &[crate::walk::Placed], yb: &[u8]) -> bool {
+/// What the items of a member of a stuck set write, by (member, item index): [`crate::walk::content`].
+type Read = HashMap<(usize, usize), Option<crate::walk::Content>>;
+
+/// One member's update and its items (sorted by id), for [`agree`].
+struct Side<'a> {
+    member: usize,
+    items: &'a [crate::walk::Placed],
+    bytes: &'a [u8],
+}
+
+/// Whether two updates' items agree at every clock both write.
+fn agree(x: &Side<'_>, y: &Side<'_>, read: &mut Read) -> bool {
     let (mut i, mut j) = (0, 0);
-    while i < xs.len() && j < ys.len() {
-        let (p, q) = (&xs[i], &ys[j]);
+    while i < x.items.len() && j < y.items.len() {
+        let (p, q) = (&x.items[i], &y.items[j]);
         let (p_end, q_end) = (p.id.1.saturating_add(p.len), q.id.1.saturating_add(q.len));
-        if p.id.0 == q.id.0 && p.id.1 < q_end && q.id.1 < p_end && !same_at(p, xb, q, yb, p.id.1.max(q.id.1), p_end.min(q_end)) {
-            return false;
+        if p.id.0 == q.id.0 && p.id.1 < q_end && q.id.1 < p_end {
+            let (lo, hi) = (p.id.1.max(q.id.1), p_end.min(q_end));
+            if !placed_alike(p, q, lo) {
+                return false;
+            }
+            if p.kind > 1 && q.kind > 1 {
+                read.entry((x.member, i)).or_insert_with(|| crate::walk::content(p, x.bytes));
+                read.entry((y.member, j)).or_insert_with(|| crate::walk::content(q, y.bytes));
+                let same = match (read.get(&(x.member, i)), read.get(&(y.member, j))) {
+                    (Some(Some(pc)), Some(Some(qc))) => crate::walk::same_content(p, pc, q, qc, lo, hi),
+                    _ => false,
+                };
+                if !same {
+                    return false;
+                }
+            }
         }
         if (p.id.0, p_end) <= (q.id.0, q_end) {
             i += 1;
@@ -1088,9 +1129,10 @@ fn agree(xs: &[crate::walk::Placed], xb: &[u8], ys: &[crate::walk::Placed], yb: 
     true
 }
 
-/// Whether items `p` (of the update `pb`) and `q` (of `qb`) write the same thing at the clocks
-/// `lo..hi` of their client, which both write.
-fn same_at(p: &crate::walk::Placed, pb: &[u8], q: &crate::walk::Placed, qb: &[u8], lo: u32, hi: u32) -> bool {
+/// Whether items `p` and `q` are alike at clock `lo` of their client, which both write: of the
+/// same kind and type, and placed the same there. A garbage-collected or deleted item is alike
+/// anything (a later state of the same item), and then nothing more is compared.
+fn placed_alike(p: &crate::walk::Placed, q: &crate::walk::Placed, lo: u32) -> bool {
     use crate::walk::Under;
     if p.kind <= 1 || q.kind <= 1 {
         return true;
@@ -1106,7 +1148,7 @@ fn same_at(p: &crate::walk::Placed, pb: &[u8], q: &crate::walk::Placed, qb: &[u8
             (Under::Beside(Some((x.id.0, lo - 1)), right), None)
         }
     };
-    p.kind == q.kind && p.type_ref == q.type_ref && under_at(p) == under_at(q) && crate::walk::same_content(p, pb, q, qb, lo, hi)
+    p.kind == q.kind && p.type_ref == q.type_ref && under_at(p) == under_at(q)
 }
 
 /// The clock ranges a waiting update's blocks write: client, start, end (exclusive). A crafted
@@ -2580,5 +2622,154 @@ mod tests {
         assert!(matches!(holder(&index, (1, 99), &member), Holder::Member));
         assert!(matches!(holder(&index, (2, 499), &member), Holder::Outside(50)));
         assert!(matches!(holder(&index, (2, 500), &member), Holder::None));
+    }
+
+    /// The clash check over `updates`, as one stuck set of waiting updates.
+    fn clash_of(updates: &[&[u8]]) -> Option<(usize, usize)> {
+        let waiting: Vec<Wait> = updates.iter().map(|u| Wait { update: u.to_vec(), need: (0, 0), held: held_by(u), recheck: false }).collect();
+        clash(&(0..waiting.len()).collect::<Vec<_>>(), &waiting)
+    }
+
+    fn var(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    /// A v1 update of client 1 from clock 0, written by hand: one string item per chunk, the
+    /// first beside client 9's clock 0, each next one beside the end of the one before (as a
+    /// peer typing one character at a time writes them, never squashed).
+    fn chunked_text(chunks: &[String]) -> Vec<u8> {
+        let mut out = vec![1];
+        var(&mut out, chunks.len() as u64);
+        var(&mut out, 1);
+        var(&mut out, 0);
+        let mut clock = 0u64;
+        for (k, chunk) in chunks.iter().enumerate() {
+            out.push(0x84);
+            let origin = if k == 0 { (9, 0) } else { (1, clock - 1) };
+            var(&mut out, origin.0);
+            var(&mut out, origin.1);
+            var(&mut out, chunk.len() as u64);
+            out.extend_from_slice(chunk.as_bytes());
+            clock += chunk.encode_utf16().count() as u64;
+        }
+        out.push(0);
+        out
+    }
+
+    /// PF review I-1: one long item against many short ones at the same clocks reads each item's
+    /// content once, not the long one again for every short one.
+    #[test]
+    fn a_long_item_against_many_short_ones_is_read_once() {
+        const N: usize = 2_000;
+        let long = chunked_text(&["a".repeat(N)]);
+        let short = chunked_text(&vec!["a".to_owned(); N]);
+        let decoded = || crate::walk::DECODED.with(std::cell::Cell::get);
+        let before = decoded();
+        assert_eq!(clash_of(&[&long, &short]), None, "the same text split otherwise");
+        assert_eq!(decoded() - before, N + 1, "an item was read more than once");
+        let mut other = vec!["a".to_owned(); N];
+        other[N - 1] = "b".to_owned();
+        let before = decoded();
+        assert!(clash_of(&[&long, &chunked_text(&other)]).is_some(), "other text at the last clock");
+        assert!(decoded() - before <= N + 1);
+    }
+
+    /// The update a transaction on `doc` made: what it holds past `before`.
+    fn since(doc: &yrs::Doc, before: &yrs::StateVector) -> Vec<u8> {
+        doc.transact().encode_state_as_update_v1(before)
+    }
+
+    /// PF review minor 3: `any` content (kind 8) split at other clocks is compared value by
+    /// value. An array of four values pushed at once, and the same values pushed two and two by
+    /// the same client: honest. The second half with another value: a clash.
+    #[test]
+    fn any_values_split_at_other_clocks_are_compared_value_by_value() {
+        use yrs::Array;
+        let whole = {
+            let doc = yrs::Doc::with_client_id(1);
+            let a = doc.get_or_insert_array("a");
+            a.insert_range(&mut doc.transact_mut(), 0, ["v1", "v2", "v3", "v4"]);
+            since(&doc, &yrs::StateVector::default())
+        };
+        let half = |last: &str| {
+            let doc = yrs::Doc::with_client_id(1);
+            let a = doc.get_or_insert_array("a");
+            a.insert_range(&mut doc.transact_mut(), 0, ["v1", "v2"]);
+            let sv = doc.transact().state_vector();
+            a.insert_range(&mut doc.transact_mut(), 2, ["v3".to_owned(), last.to_owned()]);
+            since(&doc, &sv)
+        };
+        let (_, items) = crate::walk::items(&half("v4")).unwrap();
+        assert_eq!((items[0].id, items[0].len, items[0].kind), ((1, 2), 2, 8), "a split any item");
+        assert_eq!(clash_of(&[&whole, &half("v4")]), None);
+        assert!(clash_of(&[&whole, &half("zz")]).is_some());
+    }
+
+    /// PF review minor 2: yrs replaces both halves of a surrogate pair it splits with U+FFFD. A
+    /// copy of "a😀b" split inside the pair (another client typed there) agrees with the
+    /// original; other text at those clocks does not.
+    #[test]
+    fn a_surrogate_pair_split_by_yrs_agrees_with_the_original() {
+        use yrs::updates::decoder::Decode;
+        let utf16 =
+            |client: u64| Doc::with_options(Options { client_id: ClientID::new(client), offset_kind: OffsetKind::Utf16, ..Default::default() });
+        let typed = |text: &str| {
+            let doc = utf16(1);
+            doc.get_or_insert_text("t").insert(&mut doc.transact_mut(), 0, text);
+            since(&doc, &yrs::StateVector::default())
+        };
+        let original = typed("a😀b");
+        let doc = utf16(2);
+        let t = doc.get_or_insert_text("t");
+        doc.transact_mut().apply_update(Update::decode_v1(&original).unwrap()).unwrap();
+        t.insert(&mut doc.transact_mut(), 2, "X");
+        let split = doc.transact().encode_state_as_update_v1(&yrs::StateVector::default());
+        let (_, items) = crate::walk::items(&split).unwrap();
+        assert!(items.iter().filter(|i| i.id.0 == 1).count() > 1, "the original was not split: {items:?}");
+        assert_eq!(clash_of(&[&original, &split]), None, "an honest split inside a pair");
+        assert!(clash_of(&[&typed("a😀c"), &split]).is_some(), "other text after the pair");
+        assert!(clash_of(&[&typed("azzb"), &split]).is_some(), "other units where the pair was");
+    }
+
+    /// PF review I-3: yrs keeps a map in a `HashMap`, so `merge_updates_v1` writes an `any` map
+    /// value, and an embed's JSON, with its keys in another order. The original and a merge of
+    /// it are the same content.
+    #[test]
+    fn a_map_value_and_an_embed_written_again_by_a_merge_are_no_clash() {
+        use yrs::Array;
+        let map = || {
+            let entries = (0..10).map(|k| (format!("k{k}"), yrs::Any::from(format!("v{k}"))));
+            yrs::Any::Map(std::sync::Arc::new(entries.collect()))
+        };
+        let doc = yrs::Doc::with_client_id(1);
+        doc.get_or_insert_array("a").push_back(&mut doc.transact_mut(), map());
+        let src = std::collections::HashMap::from([
+            ("src".to_owned(), yrs::Any::from("pic.png")),
+            ("w".to_owned(), yrs::Any::from(120.0)),
+            ("h".to_owned(), yrs::Any::from(80.0)),
+        ]);
+        doc.get_or_insert_text("t").insert_embed(&mut doc.transact_mut(), 0, yrs::Any::Map(std::sync::Arc::new(src)));
+        let original = since(&doc, &yrs::StateVector::default());
+        let mut reordered = false;
+        for _ in 0..20 {
+            let merged = yrs::merge_updates_v1([original.as_slice()]).unwrap();
+            reordered |= merged != original;
+            assert_eq!(clash_of(&[&original, &merged]), None, "the same map, keys in another order");
+        }
+        assert!(reordered, "the merge never wrote the keys in another order (the test proves nothing)");
+        let other = {
+            let doc = yrs::Doc::with_client_id(1);
+            let mut changed = map();
+            if let yrs::Any::Map(m) = &mut changed {
+                std::sync::Arc::make_mut(m).insert("k3".into(), yrs::Any::from("other"));
+            }
+            doc.get_or_insert_array("a").push_back(&mut doc.transact_mut(), changed);
+            since(&doc, &yrs::StateVector::default())
+        };
+        assert!(clash_of(&[&original, &other]).is_some(), "another value under a key");
     }
 }

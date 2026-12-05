@@ -5636,4 +5636,60 @@ mod tests {
         let ins3 = d.insert_text(1, 0, "ab", &Map::new()).unwrap();
         assert_eq!(live.own_ats(&[del, unreadable, ins3]), vec![Some(8), None, Some(8)]);
     }
+
+    /// PF review I-2: a waiting update with more gaps than the cheap path looks at goes to the
+    /// index at once; one with a few gaps none of which is held does not. Both still land once
+    /// their holes are filled.
+    #[test]
+    fn an_update_with_many_gaps_goes_to_the_index_and_lands() {
+        let (a, u) = edits(1, 40);
+        let builds = || crate::replica::INDEX_BUILDS.with(std::cell::Cell::get);
+        let mut c = LiveDoc::seeded(&[block()]).unwrap();
+        c.set_client(9).unwrap();
+        let before = builds();
+        c.apply(&merged(&[&u[0], &u[2], &u[4]])).unwrap();
+        assert_eq!(builds(), before, "two gaps nobody holds built an index");
+        let mut b = LiveDoc::seeded(&[block()]).unwrap();
+        b.set_client(9).unwrap();
+        let evens: Vec<&Vec<u8>> = u.iter().step_by(2).collect();
+        let before = builds();
+        b.apply(&merged(&evens)).unwrap();
+        assert_eq!(builds(), before + 1, "nineteen gaps were looked at one by one");
+        for odd in u.iter().skip(1).step_by(2) {
+            b.apply(odd).unwrap();
+        }
+        assert!(!b.needs_resync());
+        assert_eq!(text_of(&b), text_of(&a));
+    }
+
+    /// PF review I-3, end to end: a block attribute whose value is a map, and a run format whose
+    /// value is a map, ordered alone, then sent again by an old sender merged across a hole, so
+    /// the original and the merge (which writes the maps' keys in its own order) wait together
+    /// in one stuck set. No clash, no resync, and the receiver shows the writer's document.
+    #[test]
+    fn map_values_written_again_by_an_old_senders_merge_are_no_clash() {
+        let picture: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "picture": {"src": "pic.png", "w": 120, "h": 80, "alt": "a cat", "crop": {"l": 1, "t": 2, "r": 3, "b": 4}}
+        }))
+        .unwrap();
+        for _ in 0..8 {
+            let mut d = LiveDoc::seeded(&[block()]).unwrap();
+            d.set_client(1).unwrap();
+            let e0 = d.insert_text(1, 5, " one", &Map::new()).unwrap();
+            let e1 = d.set_attrs(1, &picture).unwrap();
+            let e2 = d.insert_text(1, 9, " two", &Map::new()).unwrap();
+            let e3 = d.format(1, 0, 3, &picture).unwrap();
+            let clashes = crate::replica::CLASHES.with(std::cell::Cell::get);
+            let mut b = LiveDoc::seeded(&[block()]).unwrap();
+            b.set_client(9).unwrap();
+            // e1 alone (it waits on e0), e2 alone (it waits on e1), then the old sender's merge of
+            // e0, e1 and e3 across the hole at e2.
+            for update in [&e1, &e2, &merged(&[&e0, &e1, &e3])] {
+                b.apply(update).unwrap();
+            }
+            assert_eq!(crate::replica::CLASHES.with(std::cell::Cell::get), clashes, "an honest map was taken for a clash");
+            assert!(!b.needs_resync(), "a resync was raised");
+            assert_eq!(b.block(1), d.block(1));
+        }
+    }
 }

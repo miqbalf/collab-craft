@@ -350,61 +350,147 @@ impl Reader<'_> {
     }
 }
 
-/// Whether items `p` (of the update `pb`) and `q` (of `qb`), of the same kind and client, write
-/// the same content at the clocks `lo..hi` they share.
-///
-/// Items under the same id and length compare their content bytes as encoded. Items split at
-/// different clocks (an original next to an old sender's merged chunk, which yrs squashed) are
-/// compared clock by clock: a string (kind 4) by its UTF-16 code units, which is how yrs counts
-/// its clocks, and `any` content (kind 8) value by value, one value per clock. Every other kind
-/// is one clock long, so two such items that share a clock have the same id and length; any
-/// other pair does not agree. Neither does content this cannot read again.
-pub(crate) fn same_content(p: &Placed, pb: &[u8], q: &Placed, qb: &[u8], lo: u32, hi: u32) -> bool {
-    if p.id == q.id && p.len == q.len {
-        return pb.get(p.content.clone()).is_some_and(|x| qb.get(q.content.clone()) == Some(x));
-    }
+/// What an item writes, read once from its content bytes ([`content`]) so that two items can be
+/// compared at the clocks they share ([`same_content`]), whatever clocks they were split at.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Content {
+    /// A string (kind 4): its UTF-16 code units, one per clock, which is how yrs counts them.
+    Units(Vec<u16>),
+    /// One byte string per clock: each value of `any` content (kind 8), or the one-clock binary
+    /// (3), type (7) and doc (9) items. Every `any` map is written with its keys sorted: yrs
+    /// keeps a map in a `HashMap`, so `merge_updates_v1` (which decodes and encodes again) writes
+    /// the same map with its keys in another order.
+    Values(Vec<Vec<u8>>),
+    /// An embed (5) or a format (6), one clock: its JSON read as values (a format's key first),
+    /// so key order does not count, for the same reason.
+    Json(Vec<serde_json::Value>),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Items this thread's [`content`] calls read (a test's measure of the work a clash check does).
+    pub(crate) static DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What item `p` of the update `bytes` writes; `None` when its content cannot be read again, or
+/// for a garbage-collected or deleted item, which writes nothing to compare.
+pub(crate) fn content(p: &Placed, bytes: &[u8]) -> Option<Content> {
+    #[cfg(test)]
+    DECODED.with(|n| n.set(n.get() + 1));
+    let raw = bytes.get(p.content.clone())?;
+    let mut r = Reader { bytes: raw, at: 0, items: None, cap: 0, over: false, count_cap: usize::MAX };
+    let read = match p.kind {
+        4 => Content::Units(r.text()?.encode_utf16().collect()),
+        8 => {
+            let mut values = Vec::new();
+            for _ in 0..r.u32()? {
+                let mut out = Vec::new();
+                r.canon(0, &mut out)?;
+                values.push(out);
+            }
+            Content::Values(values)
+        }
+        5 => Content::Json(vec![serde_json::from_str(r.text()?).ok()?]),
+        6 => {
+            let key = r.text()?.to_owned();
+            Content::Json(vec![serde_json::Value::String(key), serde_json::from_str(r.text()?).ok()?])
+        }
+        9 => {
+            let at = r.at;
+            r.string()?;
+            let mut out = raw.get(at..r.at)?.to_vec();
+            r.canon(0, &mut out)?;
+            Content::Values(vec![out])
+        }
+        3 | 7 => {
+            r.at = raw.len();
+            Content::Values(vec![raw.to_vec()])
+        }
+        _ => return None,
+    };
+    (r.at == raw.len()).then_some(read)
+}
+
+/// Whether items `p` and `q`, of the same kind and client, whose content is `pc` and `qc`
+/// ([`content`]), write the same thing at the clocks `lo..hi` they share. Every clock is
+/// compared, so two items split at different clocks (an original next to an old sender's merged
+/// chunk, which yrs squashed) are compared too. A string unit U+FFFD agrees with a lone half of
+/// a surrogate pair: yrs replaces both halves of a pair it splits with U+FFFD, so an honest copy
+/// that was split there and the original differ only in that.
+pub(crate) fn same_content(p: &Placed, pc: &Content, q: &Placed, qc: &Content, lo: u32, hi: u32) -> bool {
     if lo >= hi || lo < p.id.1 || lo < q.id.1 {
         return false;
     }
     let (from_p, from_q, n) = ((lo - p.id.1) as usize, (lo - q.id.1) as usize, (hi - lo) as usize);
-    match p.kind {
-        4 => match (string_units(pb, &p.content), string_units(qb, &q.content)) {
-            (Some(x), Some(y)) => x.get(from_p..from_p + n).is_some_and(|x| y.get(from_q..from_q + n) == Some(x)),
+    match (pc, qc) {
+        (Content::Units(x), Content::Units(y)) => match (x.get(from_p..from_p + n), y.get(from_q..from_q + n)) {
+            (Some(x), Some(y)) => x.iter().zip(y).all(|(a, b)| same_unit(*a, *b)),
             _ => false,
         },
-        8 => match (any_values(pb, &p.content), any_values(qb, &q.content)) {
-            (Some(x), Some(y)) => x.get(from_p..from_p + n).is_some_and(|x| y.get(from_q..from_q + n) == Some(x)),
-            _ => false,
-        },
+        (Content::Values(x), Content::Values(y)) => x.get(from_p..from_p + n).is_some_and(|x| y.get(from_q..from_q + n) == Some(x)),
+        // One clock long: sharing a clock means sharing the item.
+        (Content::Json(x), Content::Json(y)) => x == y,
         _ => false,
     }
 }
 
-/// A reader over `bytes` from `at`, for content read once already.
-fn reader_at(bytes: &[u8], at: usize) -> Reader<'_> {
-    Reader { bytes, at, items: None, cap: 0, over: false, count_cap: usize::MAX }
+/// Two UTF-16 units at one clock agree: the same unit, or U+FFFD against a surrogate half.
+fn same_unit(a: u16, b: u16) -> bool {
+    let half = |u: u16| (0xD800..=0xDFFF).contains(&u);
+    a == b || (a == 0xFFFD && half(b)) || (b == 0xFFFD && half(a))
 }
 
-/// A string item's content (its byte length, then UTF-8) as UTF-16 code units.
-fn string_units(bytes: &[u8], content: &std::ops::Range<usize>) -> Option<Vec<u16>> {
-    let mut r = reader_at(bytes, content.start);
-    let n = r.u32()?;
-    let start = r.at;
-    r.take(u64::from(n))?;
-    let s = std::str::from_utf8(bytes.get(start..r.at)?).ok()?;
-    (r.at == content.end).then(|| s.encode_utf16().collect())
-}
-
-/// An `any` item's content (a count, then the values) as each value's bytes, one per clock.
-fn any_values<'a>(bytes: &'a [u8], content: &std::ops::Range<usize>) -> Option<Vec<&'a [u8]>> {
-    let mut r = reader_at(bytes, content.start);
-    let mut out = Vec::new();
-    for _ in 0..r.u32()? {
-        let start = r.at;
-        r.any(0)?;
-        out.push(bytes.get(start..r.at)?);
+impl Reader<'_> {
+    /// A string (its byte length, then UTF-8), as text.
+    fn text(&mut self) -> Option<&str> {
+        let n = self.u32()?;
+        let at = self.at;
+        self.take(u64::from(n))?;
+        std::str::from_utf8(self.bytes.get(at..self.at)?).ok()
     }
-    (r.at == content.end).then_some(out)
+
+    /// One `any` value, written to `out` the same way whatever order its maps' keys came in:
+    /// each map's entries sorted by key. Everything else is copied as it is.
+    fn canon(&mut self, depth: usize, out: &mut Vec<u8>) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let bytes = self.bytes;
+        let start = self.at;
+        match self.byte()? {
+            118 => {
+                let n = self.u32()?;
+                out.extend_from_slice(bytes.get(start..self.at)?);
+                let mut entries = Vec::new();
+                for _ in 0..n {
+                    let key = self.at;
+                    self.string()?;
+                    let key = bytes.get(key..self.at)?;
+                    let mut value = Vec::new();
+                    self.canon(depth + 1, &mut value)?;
+                    entries.push((key, value));
+                }
+                entries.sort_unstable();
+                for (key, value) in entries {
+                    out.extend_from_slice(key);
+                    out.extend_from_slice(&value);
+                }
+            }
+            117 => {
+                let n = self.u32()?;
+                out.extend_from_slice(bytes.get(start..self.at)?);
+                for _ in 0..n {
+                    self.canon(depth + 1, out)?;
+                }
+            }
+            _ => {
+                self.at = start;
+                self.any(depth)?;
+                out.extend_from_slice(bytes.get(start..self.at)?);
+            }
+        }
+        Some(())
+    }
 }
 
 /// Reads `bytes` (a yrs update, v1) the way yrs 0.28 does, refusing any clock past
