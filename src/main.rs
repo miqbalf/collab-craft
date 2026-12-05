@@ -1591,6 +1591,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
             Ok(()) => {
                 room.pin_schema(schema);
                 room.set_step_member(&peer_id, &socket.id.to_string(), member);
+                room.set_conn_schema(&socket.id.to_string(), schema);
                 for (scope, holder) in &locks {
                     // The room's own grant is newer than the bus read made before the join.
                     if scope == STEP_SCOPE && room.step().is_some() {

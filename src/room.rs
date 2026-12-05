@@ -373,6 +373,12 @@ pub fn is_crdt_command(command: &str) -> bool {
     command.starts_with("crdt.")
 }
 
+/// The family of a replica schema name: up to the first `_` (`"wordcraft/2"` for
+/// `"wordcraft/2_x3"` and for `"wordcraft/2"` itself). The shadow replica's rule.
+pub fn schema_family(schema: &str) -> &str {
+    schema.split_once('_').map_or(schema, |(family, _)| family)
+}
+
 /// One document.
 ///
 /// The sequence is NOT assigned here. It comes from an `INCR` against the
@@ -448,6 +454,10 @@ pub struct Room {
     /// from that connection's handshake. Kept per connection, so an older connection of the
     /// same peer is judged too; gone with the connection.
     step_members: HashMap<String, (String, crate::steps::StepMember)>,
+    /// connection -> the full replica schema string it named (`"wordcraft/2_x3"`), when it
+    /// named one. Steps need every editor and the saver to name the identical string; the join
+    /// itself only compares families (see [`Room::check_schema`]). Gone with the connection.
+    conn_schemas: HashMap<String, String>,
     /// The step grant this room holds, if any: who, under which token, and what it staged.
     /// The bus is the authority on the lease; this is what only this relay knows about it.
     step: Option<crate::steps::StepGrant>,
@@ -592,17 +602,21 @@ impl Room {
     }
 
     /// Whether a join naming replica schema `schema` may enter: one naming none always may (a
-    /// client from before the field) and pins nothing; one naming the schema the room is pinned
-    /// to may; one naming another is refused, so two apps' (or two versions') updates never mix
-    /// in one room. Pinning is [`Room::pin_schema`], once the join went through.
+    /// client from before the field, or the production document worker) and pins nothing; one
+    /// naming the same schema FAMILY as the room is pinned to may (`wordcraft/2` for
+    /// `wordcraft/2_x3`, see [`schema_family`]); one naming another family is refused, so two
+    /// apps' (or two versions') updates never mix in one room. Pinning is [`Room::pin_schema`],
+    /// once the join went through.
     ///
-    /// The strict rule (step design 2.5): a room pinned to a strict family (`wordcraft/2` and
-    /// later, [`crate::steps::is_strict_schema`]) refuses a join that names none, since such a
-    /// client would neither pause for a step nor keep what one wrote.
+    /// A join that names none, or another format of the family, is admitted in a strict room
+    /// too (review C-1, I-2): keeping everyone able to type and the room saved matters more
+    /// than steps. It costs steps only: [`Room::step_reason`] turns them off with `old_peer`
+    /// while such a peer is in the room (step design 2.5, 14, 15: the absence of the capability
+    /// marks an old editor), and never grants one to a peer that is not step-capable on the
+    /// identical full schema.
     pub fn check_schema(&self, schema: Option<&str>) -> Result<(), Refusal> {
         match (schema, &self.schema) {
-            (Some(asked), Some(pinned)) if asked != pinned => Err(Refusal::Schema { pinned: pinned.clone() }),
-            (None, Some(pinned)) if crate::steps::is_strict_schema(pinned) => Err(Refusal::Schema { pinned: pinned.clone() }),
+            (Some(asked), Some(pinned)) if schema_family(asked) != schema_family(pinned) => Err(Refusal::Schema { pinned: pinned.clone() }),
             _ => Ok(()),
         }
     }
@@ -612,6 +626,14 @@ impl Room {
         if let (Some(schema), None) = (schema, &self.schema) {
             self.schema = Some(schema.to_owned());
         }
+    }
+
+    /// Record the full schema string connection `conn` named, if it named one.
+    pub fn set_conn_schema(&mut self, conn: &str, schema: Option<&str>) {
+        match schema {
+            Some(s) => self.conn_schemas.insert(conn.to_owned(), s.to_owned()),
+            None => self.conn_schemas.remove(conn),
+        };
     }
 
     /// The replica schema the room is pinned to, if any.
@@ -733,6 +755,7 @@ impl Room {
             return None;
         }
         self.step_members.remove(conn);
+        self.conn_schemas.remove(conn);
         if !conns.is_empty() {
             return Some(Left { dropped: Vec::new(), gone: false });
         }
@@ -750,6 +773,10 @@ impl Room {
     /// Remove a peer and everything it held. Returns the scopes it held.
     fn release(&mut self, peer_id: &str) -> Vec<String> {
         self.peers.retain(|p| p.peer != peer_id);
+        let gone: Vec<String> = self.step_members.iter().filter(|(_, (peer, _))| peer == peer_id).map(|(c, _)| c.clone()).collect();
+        for conn in gone {
+            self.conn_schemas.remove(&conn);
+        }
         self.step_members.retain(|_, (peer, _)| peer != peer_id);
         self.step_waits.remove(peer_id);
         // Their camera and selection go with them. A marker left behind would show somebody
@@ -974,20 +1001,44 @@ impl Room {
 
     /// Why this room takes no steps now, or `None` when it does (see
     /// [`crate::steps::room_reason`]). Every connection of every member counts, so a peer is
-    /// judged by its oldest build; a member that named no schema in a strict room counts as an
-    /// older editor.
+    /// judged by its oldest build; in a strict room a member that named no schema counts as an
+    /// older editor (a no-schema saver is no saver), and so does everybody when the editors and
+    /// the saver do not all name the identical full schema string (`wordcraft/2_x3` against
+    /// `wordcraft/2_x4`): a family-only match is admitted but takes no steps (review I-2).
+    ///
+    /// Precedence: switched off, then no saver, then an older or different-format peer
+    /// (`old_peer`). So a room whose only saver names no schema reads `no_saver`, and one
+    /// with a step-capable saver and a no-schema or other-format editor reads `old_peer`.
     pub fn step_reason(&self, on: bool) -> Option<&'static str> {
         let strict = self.schema.as_deref().is_some_and(crate::steps::is_strict_schema);
-        let judged = |m: &crate::steps::StepMember| if strict && !m.schema { crate::steps::StepMember { steps: false, ..*m } } else { *m };
+        let judged = |m: &crate::steps::StepMember| {
+            if strict && !m.schema { crate::steps::StepMember { steps: false, saver: false, ..*m } } else { *m }
+        };
         let mut members: Vec<(bool, crate::steps::StepMember)> = Vec::new();
+        // The full schema strings of the editors and the saver, from every connection.
+        let mut named: Vec<&str> = Vec::new();
         for p in &self.peers {
             let before = members.len();
-            members.extend(self.step_members.values().filter(|(peer, _)| *peer == p.peer).map(|(_, m)| (p.may_edit, judged(m))));
+            for (conn, (peer, m)) in &self.step_members {
+                if *peer != p.peer {
+                    continue;
+                }
+                members.push((p.may_edit, judged(m)));
+                if ((p.may_edit && !m.service) || m.saver)
+                    && let Some(s) = self.conn_schemas.get(conn)
+                {
+                    named.push(s);
+                }
+            }
             if members.len() == before {
                 members.push((p.may_edit, judged(&crate::steps::StepMember::default())));
             }
         }
-        crate::steps::room_reason(on, members.iter().map(|(may_edit, m)| (*may_edit, m)))
+        let reason = crate::steps::room_reason(on, members.iter().map(|(may_edit, m)| (*may_edit, m)));
+        if reason.is_none() && strict && named.iter().any(|s| *s != named[0]) {
+            return Some(craft_collab::proto::REASON_OLD_PEER);
+        }
+        reason
     }
 
     /// Editors in the room other than `peer` (who a step by `peer` pauses).
@@ -1454,21 +1505,64 @@ mod tests {
         assert_eq!(r.since(2), None, "nothing replays across the jump");
     }
 
-    /// The strict schema rule (step design 2.5): a room pinned to `wordcraft/2` or later refuses
-    /// a join that names no schema; a `wordcraft/1` or `gridcraft/1` room still lets it in, and
-    /// an unpinned room still takes it.
+    /// The schema rule (reviews C-1, I-2): a join naming no schema is admitted in any room,
+    /// strict or not; one naming the same family (another `_x<N>`) too; another family is refused.
     #[test]
-    fn a_strict_room_refuses_a_join_naming_no_schema() {
+    fn a_pinned_room_admits_no_schema_and_the_same_family_and_refuses_another_family() {
         let mut r = Room::default();
         assert_eq!(r.check_schema(None), Ok(()), "unpinned");
-        r.pin_schema(Some("wordcraft/2_x1"));
-        assert_eq!(r.check_schema(None), Err(Refusal::Schema { pinned: "wordcraft/2_x1".to_owned() }));
-        assert_eq!(r.check_schema(Some("wordcraft/2_x1")), Ok(()));
+        r.pin_schema(Some("wordcraft/2_x3"));
+        assert_eq!(r.check_schema(None), Ok(()), "no schema, strict room");
+        assert_eq!(r.check_schema(Some("wordcraft/2_x3")), Ok(()));
+        assert_eq!(r.check_schema(Some("wordcraft/2_x4")), Ok(()), "same family");
+        assert_eq!(r.check_schema(Some("wordcraft/2")), Ok(()), "same family, bare");
+        assert_eq!(r.check_schema(Some("wordcraft/1")), Err(Refusal::Schema { pinned: "wordcraft/2_x3".to_owned() }));
+        assert!(r.check_schema(Some("wordcraft/20_x1")).is_err(), "wordcraft/20 is not wordcraft/2");
+        assert!(r.check_schema(Some("gridcraft/2_x3")).is_err());
         for open in ["wordcraft/1_x1", "gridcraft/1"] {
             let mut r = Room::default();
             r.pin_schema(Some(open));
             assert_eq!(r.check_schema(None), Ok(()), "{open}");
         }
+    }
+
+    /// Steps need every editor and the saver on the identical full schema string; a family-only
+    /// match is admitted but turns steps off with `old_peer`, and a no-schema peer too. Nothing
+    /// in a strict room grants a step beside a peer that is not step-capable on the same string.
+    #[test]
+    fn steps_need_the_identical_full_schema_and_a_capable_saver() {
+        use crate::steps::StepMember;
+        let reason_old = Some(craft_collab::proto::REASON_OLD_PEER);
+        let able = StepMember { steps: true, schema: true, ..StepMember::default() };
+        let svc = StepMember { saver: true, service: true, steps: false, schema: true };
+        let mut r = Room::default();
+        let join = |r: &mut Room, id: &str, conn: &str, uid: &str, m: StepMember, schema: Option<&str>| {
+            r.check_schema(schema).unwrap();
+            r.join_as(Peer { uid: uid.to_owned(), ..peer(id) }, conn).unwrap();
+            r.pin_schema(schema);
+            r.set_step_member(id, conn, m);
+            r.set_conn_schema(conn, schema);
+        };
+        join(&mut r, "svc", "s", "craft_office", svc, Some("wordcraft/2_x3"));
+        join(&mut r, "alice", "a", "alice", able, Some("wordcraft/2_x3"));
+        assert_eq!(r.step_reason(true), None, "all x3 with a step-capable saver");
+        join(&mut r, "bob", "b", "bob", able, Some("wordcraft/2_x4"));
+        assert_eq!(r.step_reason(true), reason_old, "x4 editor beside x3");
+        r.leave_as("bob", "b").unwrap();
+        assert_eq!(r.step_reason(true), None, "the other format left");
+        join(&mut r, "olga", "o", "olga", StepMember { schema: false, steps: false, ..able }, None);
+        assert_eq!(r.step_reason(true), reason_old, "a no-schema editor");
+        r.leave_as("olga", "o").unwrap();
+        assert_eq!(r.step_reason(true), None, "the old peer left");
+        // The saver on another format than the editors.
+        r.leave_as("svc", "s").unwrap();
+        join(&mut r, "svc", "s2", "craft_office", svc, Some("wordcraft/2_x4"));
+        assert_eq!(r.step_reason(true), reason_old, "x4 saver beside x3 editors");
+        // A no-schema saver is no saver, even one naming the step capability.
+        r.leave_as("svc", "s2").unwrap();
+        join(&mut r, "svc", "s3", "craft_office", StepMember { schema: false, ..svc }, None);
+        assert_eq!(r.step_reason(true), Some(craft_collab::proto::REASON_NO_SAVER), "no_saver comes before old_peer");
+        assert_eq!(r.step_reason(false), Some(craft_collab::proto::REASON_OFF));
     }
 
     /// A room's step terms follow who is in it: no saver, then an older editor, then open; a

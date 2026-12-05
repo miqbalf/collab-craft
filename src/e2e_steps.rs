@@ -729,16 +729,105 @@ async fn an_older_reader_sees_a_step_as_an_ordinary_lock_and_op() {
     assert_eq!(r.next("lock_released").await["reason"], "done");
 }
 
-/// The strict schema rule on the wire: a room pinned to `wordcraft/2_x1` refuses a join that
-/// names no schema (`schema`, disconnected); one naming the schema enters.
+/// The schema rule on the wire (review C-1, I-2): a room pinned to `wordcraft/2_x1` admits a
+/// join that names no schema, and one naming another format of the family; one naming another
+/// family (`wordcraft/1`) is refused (`schema`, disconnected); the pinned schema enters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs REVIEW_VALKEY_URL"]
-async fn a_strict_room_refuses_a_schemaless_join() {
+async fn a_strict_room_refuses_another_family_and_admits_the_rest() {
     let Some(h) = start().await else { return };
     let (room, _svc, _a, _b) = trio(&h, "step-strict").await;
-    let refused = Wire::try_connect(&h.url, &room, old("olga")).await.err().expect("refused");
+    let refused = Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("olga") }.with_schema("wordcraft/1")).await.err().expect("refused");
     assert_eq!(refused["code"], "schema", "{refused}");
     assert!(Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("olga") }.with_schema(SCHEMA)).await.is_ok());
+    assert!(Wire::try_connect(&h.url, &room, old("nils")).await.is_ok(), "a join naming no schema is admitted");
+    assert!(
+        Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("xavi") }.with_schema("wordcraft/2_x9")).await.is_ok(),
+        "another format of the family"
+    );
+}
+
+const X3: &str = "wordcraft/2_x3";
+const X4: &str = "wordcraft/2_x4";
+
+fn step_terms(v: &Value) -> (Option<bool>, Option<&str>) {
+    (v["step"]["available"].as_bool(), v["step"]["reason"].as_str())
+}
+
+/// The production document worker (no schema, no caps) joins a room that a new web editor
+/// pinned to `wordcraft/2_x3`: it is admitted, saves (`saved` is acknowledged), and steps stay
+/// off with a reason (`no_saver`: it names no `step` capability).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_worker_naming_no_schema_joins_a_pinned_room_saves_and_steps_stay_off() {
+    let Some(h) = start().await else { return };
+    let room = unique_room("step-oldworker");
+    let mut a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
+    let worker = Who { pid: "svc", uid: "craft_office", perm: EDIT, caps: &[], schema: None };
+    let mut svc = Wire::connect(&h.url, &room, worker).await;
+    let mut text = Replica::seeded(1, "hello");
+    a.submit(1, text.insert(5, "!")).await;
+    let seq = a.next("op").await["seq"].as_u64().expect("seq");
+    svc.send("saved", json!({ "seq": seq })).await;
+    assert_eq!(svc.next("saved_ack").await["seq"].as_u64(), Some(seq), "the room is saved");
+    let b = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("bob") }).await;
+    assert_eq!(step_terms(&b.joined), (Some(false), Some("no_saver")));
+    a.ask("layout").await;
+    let refused = a.next("error").await;
+    assert_eq!((refused["code"].as_str(), refused["reason"].as_str()), (Some("step_unavailable"), Some("no_saver")));
+}
+
+/// A no-schema editor (an old tab or the desktop) enters a pinned room with a step-capable
+/// saver: admitted, steps go off (`old_peer`), and come back when it leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_schemaless_editor_in_a_pinned_room_turns_steps_off_until_it_leaves() {
+    let Some(h) = start().await else { return };
+    let room = unique_room("step-oldeditor");
+    let _svc = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..saver() }).await;
+    let mut a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
+    assert_eq!(step_terms(&a.joined), (Some(true), None), "all x3 with a step-capable saver");
+    let o = Wire::connect(&h.url, &room, old("olga")).await;
+    assert!(o.joined.get("step").is_none());
+    let caps = a.next("room_caps").await;
+    assert_eq!((caps["step"]["available"].as_bool(), caps["step"]["reason"].as_str()), (Some(false), Some("old_peer")));
+    a.ask("layout").await;
+    assert_eq!(a.next("error").await["reason"], "old_peer");
+    o.client.disconnect().await.expect("disconnects");
+    assert_eq!(a.next("room_caps").await["step"]["available"], true);
+    assert!(a.take().await["token"].as_u64().is_some());
+}
+
+/// A `_x4` editor joins a `_x3` room: the family matches, so it is admitted, but steps need
+/// the identical full string, so they go off (`old_peer`) for everybody until it leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn another_format_of_the_family_is_admitted_and_turns_steps_off() {
+    let Some(h) = start().await else { return };
+    let room = unique_room("step-x4");
+    let _svc = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..saver() }).await;
+    let mut a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
+    assert_eq!(step_terms(&a.joined), (Some(true), None));
+    let b = Wire::connect(&h.url, &room, Who { schema: Some(X4), ..editor("bob") }).await;
+    assert_eq!(step_terms(&b.joined), (Some(false), Some("old_peer")));
+    let caps = a.next("room_caps").await;
+    assert_eq!((caps["step"]["available"].as_bool(), caps["step"]["reason"].as_str()), (Some(false), Some("old_peer")));
+    a.ask("layout").await;
+    assert_eq!(a.next("error").await["reason"], "old_peer");
+    b.client.disconnect().await.expect("disconnects");
+    assert_eq!(a.next("room_caps").await["step"]["available"], true);
+    assert!(a.take().await["token"].as_u64().is_some());
+}
+
+/// Another family is still refused: `wordcraft/1` into a `wordcraft/2` room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn another_family_is_still_refused() {
+    let Some(h) = start().await else { return };
+    let room = unique_room("step-family");
+    let _a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
+    let refused = Wire::try_connect(&h.url, &room, Who { schema: Some("wordcraft/1"), ..editor("bob") }).await.err().expect("refused");
+    assert_eq!(refused["code"], "schema", "{refused}");
 }
 
 impl<'a> Who<'a> {
