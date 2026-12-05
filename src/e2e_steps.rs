@@ -102,7 +102,8 @@ struct Wire {
     joined: Value,
 }
 
-const EVENTS: [&str; 12] = [
+const EVENTS: [&str; 13] = [
+    "saved_ack",
     "op",
     "lock_granted",
     "lock_denied",
