@@ -1316,7 +1316,8 @@ mod joins_during_steps {
     /// The holder is told its step ended, and an op fenced by the ended grant is refused and
     /// never ordered.
     async fn assert_ended(h: &Harness, room: &str, a: &mut Wire, b: &mut Wire, token: u64) {
-        let released = a.next("lock_released").await;
+        // Well inside the 10 s lease: the lease timer's own release would not do.
+        let released = a.next_within("lock_released", Duration::from_secs(3)).await.expect("the grant ended at the join, not at its lease");
         assert_eq!((released["scope"].as_str(), released["token"].as_u64()), (Some(STEP), Some(token)), "{released}");
         assert_eq!(lease_holder(h, room).await, None, "the lease was given back");
         assert_eq!(room_step_token(h, room).await, None, "the room holds no grant");
@@ -1333,9 +1334,8 @@ mod joins_during_steps {
         let Some(h) = start().await else { return };
         let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-granted").await;
         let _o = Wire::connect(&h.url, &room, old("olga")).await;
+        assert_eq!(b.next("room_caps").await["step"]["reason"], "old_peer");
         assert_ended(&h, &room, &mut a, &mut b, token).await;
-        let caps = b.next("room_caps").await;
-        assert_eq!(caps["step"]["reason"], "old_peer");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
