@@ -769,6 +769,7 @@ async fn a_worker_naming_no_schema_joins_a_pinned_room_saves_and_steps_stay_off(
     a.submit(1, text.insert(5, "!")).await;
     let seq = a.next("op").await["seq"].as_u64().expect("seq");
     // The saver checkpoints (a snapshot op right after the edit) and reports the save.
+    assert_eq!(svc.next("op").await["seq"].as_u64(), Some(seq), "the worker hears the edit");
     svc.submit(1, text.snapshot()).await;
     assert_eq!(svc.next("op").await["seq"].as_u64(), Some(seq + 1));
     svc.send("saved", json!({ "seq": seq })).await;
