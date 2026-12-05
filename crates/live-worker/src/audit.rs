@@ -399,6 +399,7 @@ async fn run(files: RoomFiles, route: String, file_name: String, mut rx: mpsc::U
             Ok(b) => b,
             Err(e) => {
                 say(&room, format_args!("step audit: a batch could not be encoded ({e}); dropped"));
+                p.dropped += lost;
                 continue;
             }
         };

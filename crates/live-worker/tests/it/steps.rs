@@ -154,7 +154,12 @@ fn audited() -> StepSettings {
     StepSettings { audit_timing: quick(), ..StepSettings::default() }
 }
 
+/// Rigs run one at a time: `flush_audits` flushes every room's poster in this process, so a
+/// test that calls it would send another test's batch out of its window, or hurry its retries.
+static RIGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct Rig {
+    _one_at_a_time: std::sync::MutexGuard<'static, ()>,
     nc: FakeNextcloud,
     room: Room<Tap, FakeService>,
     alice: Window,
@@ -166,6 +171,7 @@ struct Rig {
 
 impl Rig {
     async fn new(settings: &StepSettings) -> Rig {
+        let one_at_a_time = RIGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, None, None).await;
         let relay = MemRelay::new();
         let mark = Rc::new(Cell::new(false));
@@ -180,7 +186,7 @@ impl Rig {
             room.step().await;
             alice.pump();
         }
-        Rig { nc, room, alice, relay, clock, mark, n: 0 }
+        Rig { _one_at_a_time: one_at_a_time, nc, room, alice, relay, clock, mark, n: 0 }
     }
 
     /// Alice changes the text as a step: the worker sees the grant and the op.
@@ -405,6 +411,29 @@ async fn the_audit_is_flushed_before_the_room_is_closed() {
     assert_eq!(rig.nc.closes(), 1, "the room closed");
     assert!(!rig.nc.audit_posts().is_empty(), "the step was posted before the close");
     assert_eq!(rig.nc.late_audit_posts(), 0, "nothing came after the grant was gone");
+}
+
+/// N2 review M7, the last drop path: a batch that carried a gap is given up while flushing (the
+/// app answers 503 until the final tries run out). The next batch that lands reports both the
+/// gap and the given-up batch's own steps.
+#[tokio::test]
+async fn a_batch_given_up_while_flushing_keeps_the_gap_it_carried() {
+    let mut rig = Rig::new(&slow()).await;
+    rig.nc.script_audit(&[403, 503, 503, 503, 200]);
+    let steps = |posts: &[(String, String, Vec<u8>)], i: usize| parsed(&posts[i].2)["steps"].as_array().unwrap().len() as u64;
+    rig.step().await;
+    flush_audits(Duration::from_secs(5)).await;
+    assert_eq!(rig.nc.audit_posts().len(), 1, "the first batch, refused for good");
+    rig.step().await;
+    flush_audits(Duration::from_secs(10)).await;
+    let posts = rig.nc.audit_posts();
+    assert_eq!(posts.len(), 4, "the second batch, tried until the final tries ran out");
+    assert_eq!(parsed(&posts[1].2)["dropped"].as_u64(), Some(steps(&posts, 0)));
+    rig.step().await;
+    flush_audits(Duration::from_secs(5)).await;
+    let posts = rig.posts(5).await;
+    assert_eq!(posts.len(), 5);
+    assert_eq!(parsed(&posts[4].2)["dropped"].as_u64(), Some(steps(&posts, 0) + steps(&posts, 1)), "the gap the given-up batch carried was lost");
 }
 
 #[tokio::test]
