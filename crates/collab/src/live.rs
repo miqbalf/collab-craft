@@ -2912,7 +2912,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
                     f.record(&i.update, false);
                     f.retry = false;
                     // No retry is owed now: a later refusal arms the backoff afresh.
-                    self.retry_at = None;
+                    if self.retrying.is_empty() {
+                        self.retry_at = None;
+                    }
                     self.retry_wait = RETRY_FIRST;
                 }
                 self.first_of_catchup(seq);

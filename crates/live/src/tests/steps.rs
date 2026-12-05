@@ -788,6 +788,53 @@ fn an_error_before_delivery_gives_no_ordered_until_a_real_echo() {
     same(&[&a, &b, &room.saver]);
 }
 
+/// M-5a: an unfenced edit still in its backoff (refused for now) is not sent early when a fenced
+/// edit's Confirmed arrives: that Confirmed clears only a backoff nothing is waiting on.
+#[test]
+fn a_fenced_confirmed_does_not_send_an_unfenced_edit_early() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    room.relay.refuse_next_submits(2);
+    a.set(2, "twounfenced");
+    a.pump();
+    assert!(a.le.live().backlog_bytes() > 0, "the edit was not refused");
+    a.le.lock("grid/struct").unwrap();
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    a.set(1, "fenced");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_ne!(b.line(1), "one", "the fenced edit was not ordered");
+    assert_eq!(b.line(2), "two", "the unfenced edit went before its backoff was over");
+    room.clock.advance(300.0);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_ne!(b.line(2), "two", "the unfenced edit never went");
+    same(&[&a, &b, &room.saver]);
+}
+
+/// M-5b: a step is confirmed after a send that errored after delivery (its backoff was armed),
+/// then a refusal for now arrives much later: its backoff starts fresh from then, not from the
+/// stale deadline of the first.
+#[test]
+fn a_backoff_armed_by_a_confirmed_step_does_not_shorten_the_next() {
+    let (mut room, mut a, mut b, _token, _seq) = holder_in_room(None);
+    room.relay.lose_answer(a.le.hub(), true);
+    assert!(matches!(run_step(&mut a, 1, "in"), Err(SendError::Unknown { .. })));
+    room.relay.lose_answer(a.le.hub(), false);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.line(1), "in");
+    // Much later, a free edit is refused for now.
+    room.clock.advance(5_000.0);
+    room.relay.refuse_next_submits(2);
+    a.set(2, "twolater");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(b.line(2), "two", "the refused edit went at once, on the first backoff's old deadline");
+    room.clock.advance(300.0);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_ne!(b.line(2), "two", "the refused edit never went");
+    same(&[&a, &b, &room.saver]);
+}
+
 /// CD-2: an extras-only step (n == 0) clears Redo as a plain edit does.
 #[test]
 fn an_extras_only_step_clears_redo() {
