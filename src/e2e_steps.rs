@@ -1439,4 +1439,28 @@ mod joins_during_steps {
         let a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
         assert_eq!(step_terms(&a.joined), (Some(false), Some("old_peer")));
     }
+
+    /// README: a saver that names no schema, in a room that already holds a step's op, is
+    /// replayed the body text too, and its checkpoint is accepted (saved): body text is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_schemaless_saver_after_a_step_is_replayed_the_body_and_saves_it() {
+        let Some(h) = start().await else { return };
+        let (room, svc, mut a, _b) = trio(&h, "step-old-saver").await;
+        let token = token_of(&a.take().await);
+        let mut text = Replica::seeded(1, "hello");
+        a.submit_step(1, text.insert(0, "x"), token).await;
+        a.next("lock_released").await;
+        a.submit(2, text.insert(6, "!")).await;
+        let body_seq = a.next("op").await["seq"].as_u64().expect("seq");
+        svc.client.disconnect().await.expect("disconnects");
+        let worker = Who { pid: "svc2", uid: "craft_office", perm: EDIT, caps: &[], schema: None };
+        let mut w = Wire::connect(&h.url, &room, worker).await;
+        let heard = w.drain(Duration::from_secs(1)).await;
+        assert!(heard.iter().any(|(e, _)| e == "text_ops" || e == "op"), "no replay: {heard:?}");
+        w.submit(1, text.snapshot()).await;
+        assert_eq!(w.next("op").await["seq"].as_u64(), Some(body_seq + 1));
+        w.send("saved", json!({ "seq": body_seq })).await;
+        assert_eq!(w.next("saved_ack").await["seq"].as_u64(), Some(body_seq), "the body text was saved");
+    }
 }

@@ -412,7 +412,8 @@ and the grant record cannot slip a step in.
 **Known limit after a rollback.** A saver that names no schema (the old worker) is admitted and
 may save. If it replaces the worker after a rollout, step-only changes (the `extras` root:
 styles, settings, numbering and the like) written since the rollout may be dropped from the
-saved file. Body text is never dropped. Refusing the save would risk losing typing, which is
+saved file. Body text is kept: the saver is replayed every body op and its checkpoint is
+accepted (tested). Refusing the save would risk losing typing, which is
 worse.
 
 ## Known limits

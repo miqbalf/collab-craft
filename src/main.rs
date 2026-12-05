@@ -1689,6 +1689,22 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     // id and drop its locks.
     socket.extensions.insert(JoinedRoom);
 
+    // The grant a join ended (review I-2) is given back and announced before anything below that
+    // can return early (a socket that cannot take its catch-up), or the holder would keep a lease
+    // the room no longer knows until it ran out (R2-M1).
+    if let Some(grant) = ended {
+        let released = relay.bus.lock().await.release_fenced(&claims.rm, STEP_SCOPE, &grant.holder, grant.token).await;
+        if let Err(e) = released {
+            tracing::warn!(error = %e, room = %claims.rm, token = grant.token, "could not give an ended step back on the bus; its lease ends it");
+        }
+        steps::log::released(&claims.rm, &grant, craft_collab::proto::REASON_OLD_PEER);
+        emit_live(
+            socket.to(room_name.clone()),
+            "lock_released",
+            &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": "timeout", "token": grant.token }),
+        );
+    }
+
     let _ = socket.emit(
         "joined",
         &JoinedMsg {
@@ -1765,18 +1781,6 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     }
 
     emit_live(socket.to(room_name.clone()), "presence", &serde_json::json!({ "doc": room_name, "roster": roster }));
-    if let Some(grant) = ended {
-        let released = relay.bus.lock().await.release_fenced(&claims.rm, STEP_SCOPE, &grant.holder, grant.token).await;
-        if let Err(e) = released {
-            tracing::warn!(error = %e, room = %claims.rm, token = grant.token, "could not give an ended step back on the bus; its lease ends it");
-        }
-        steps::log::released(&claims.rm, &grant, "timeout");
-        emit_live(
-            socket.to(room_name.clone()),
-            "lock_released",
-            &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": "timeout", "token": grant.token }),
-        );
-    }
     if steps_before != steps_after {
         announce_steps(&relay, socket.to(room_name.clone()), &room_name, steps_after);
     }
@@ -2409,20 +2413,20 @@ async fn lock(socket: SocketRef, msg: LockMsg, relay: Arc<Relay>) {
                     // The room's terms are read again under the gate (review I-1): a join since
                     // `admit_step` may have made it `old_peer`, and no step is granted beside an
                     // editor that cannot pause.
-                    Some(room) if step && room.step_reason(relay.steps.on).is_some() => {
-                        Some(Err(room.step_reason(relay.steps.on).unwrap_or_default()))
-                    }
-                    Some(room) => {
-                        room.record_lock(&claims.pid, msg.scope.clone());
-                        let stepped = step.then(|| {
-                            let wait = room.take_step_wait(&claims.pid);
-                            let grant = steps::StepGrant::new(&claims.pid, &claims.uid, token, kind.clone(), lease, wait);
-                            let peers = room.other_editors(&claims.pid);
-                            steps::log::granted(&claims.rm, &grant, room.seq(), peers);
-                            room.begin_step(grant)
-                        });
-                        Some(Ok((room.seq(), stepped.flatten())))
-                    }
+                    Some(room) => match step.then(|| room.step_reason(relay.steps.on)).flatten() {
+                        Some(reason) => Some(Err(reason)),
+                        None => {
+                            room.record_lock(&claims.pid, msg.scope.clone());
+                            let stepped = step.then(|| {
+                                let wait = room.take_step_wait(&claims.pid);
+                                let grant = steps::StepGrant::new(&claims.pid, &claims.uid, token, kind.clone(), lease, wait);
+                                let peers = room.other_editors(&claims.pid);
+                                steps::log::granted(&claims.rm, &grant, room.seq(), peers);
+                                room.begin_step(grant)
+                            });
+                            Some(Ok((room.seq(), stepped.flatten())))
+                        }
+                    },
                     None => None,
                 }
             };
