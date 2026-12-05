@@ -90,6 +90,8 @@ struct Conn {
     tokens: Vec<String>,
     /// Sends from this connection fail, as a link that broke under the sender.
     send_fails: bool,
+    /// Sends from this connection reach the relay, then report an error: the answer was lost.
+    answer_lost: bool,
     /// The id space its replica keeps, named on every rejoin ([`Hub::set_space`]).
     space: u32,
     /// The link dropped after the hub read its inbox: what was already read is still handed
@@ -205,6 +207,7 @@ impl MemRelay {
             inbox: VecDeque::new(),
             tokens: Vec::new(),
             send_fails: false,
+            answer_lost: false,
             space: 0,
             read_ahead: false,
             drops_after: None,
@@ -265,6 +268,14 @@ impl MemRelay {
     pub fn fail_sends(&self, hub: &MemHub, fail: bool) {
         if let Some(c) = self.0.borrow_mut().conns.get_mut(hub.at) {
             c.send_fails = fail;
+        }
+    }
+
+    /// While `lose`, every send from `hub` is delivered to the relay, then returns an error: the
+    /// bytes arrived and the sender is told they did not.
+    pub fn lose_answer(&self, hub: &MemHub, lose: bool) {
+        if let Some(c) = self.0.borrow_mut().conns.get_mut(hub.at) {
+            c.answer_lost = lose;
         }
     }
 
@@ -521,6 +532,9 @@ impl Hub for MemHub {
             return Err(craft_collab::Error::Refused("the link failed".into()));
         }
         self.relay.0.borrow_mut().handle(self.at, msg);
+        if self.relay.0.borrow().conns.get(self.at).is_some_and(|c| c.answer_lost) {
+            return Err(craft_collab::Error::Refused("the answer was lost".into()));
+        }
         let due = {
             let mut r = self.relay.0.borrow_mut();
             match r.conns.get_mut(self.at).and_then(|c| c.drops_after_sends.as_mut()) {

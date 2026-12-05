@@ -637,6 +637,73 @@ fn an_unknown_send_is_settled_by_the_room_never_silently() {
     assert_eq!(a.line(1), "one");
 }
 
+/// CD-1: the hub delivered the step, then reported an error. The counter is kept, so the room's
+/// echo is the holder's own order: the step is ordered once (no resend under a new counter),
+/// the holder gets its ordered event, its next Undo is sent, and the peers converge.
+#[test]
+fn a_step_delivered_before_the_send_errs_is_ordered_once_and_undone() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    let seq = room.relay.seq();
+    a.le.step_request("layout", false);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    room.relay.lose_answer(a.le.hub(), true);
+    let sent = run_step(&mut a, 1, "in");
+    room.relay.lose_answer(a.le.hub(), false);
+    let Err(SendError::Unknown { undo_steps, .. }) = sent else { panic!("{sent:?}") };
+    assert!(undo_steps > 0);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    // Let any retry backoff run out: nothing may go out a second time.
+    room.clock.advance(60_000.0);
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 1, "the step was ordered more than once");
+    assert!(answers(&mut a).contains(&LockAnswer::Ordered { token }), "the holder never saw its step ordered");
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    assert_eq!(b.line(1), "in");
+    same(&[&a, &b, &room.saver]);
+    // The holder's next Undo goes out.
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let undone = a.le.step_undo(&mut a.engine, false, |_| Ok(Vec::new()));
+    assert!(matches!(undone, Ok(StepSent::Sent { .. })), "{undone:?}");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 2, "the Undo was not sent");
+    assert_eq!(b.line(1), "one");
+    same(&[&a, &b, &room.saver]);
+}
+
+/// CD-2: an extras-only step (n == 0) clears Redo as a plain edit does.
+#[test]
+fn an_extras_only_step_clears_redo() {
+    let mut room = Room::new();
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    // A body step, then Undo as a step: Redo now holds it.
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let before = a.engine.doc.clone();
+    a.engine.doc[0].1 = "made".to_owned();
+    a.le.queue().push((before, a.engine.doc.clone()));
+    assert!(matches!(a.le.step_flush(&mut a.engine, StepUndo::Edit), Ok(StepSent::Sent { .. })));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    a.le.step_request("table", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert!(matches!(a.le.step_undo(&mut a.engine, false, |_| Ok(Vec::new())), Ok(StepSent::Sent { .. })));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    // An extras-only step.
+    a.le.step_request("refs", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    let extras = a.le.step_with(&mut a.engine, StepUndo::Edit, |r| Ok(vec![r.untracked(|r| r.set_extras(&[("refs/1", Some("\"x\""))]))?]));
+    assert_eq!(extras, Ok(StepSent::Sent { undo_steps: 0 }));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    let mut history = a.le.queue().history_hook();
+    assert!(!history(true), "Redo found the undone step after an extras-only step");
+    same(&[&a, &b, &room.saver]);
+}
+
 /// Section 15 merge condition: a sent step whose answer never comes on a live link is not
 /// released silently at the lease: the replica is given up for a resync from the room.
 #[test]

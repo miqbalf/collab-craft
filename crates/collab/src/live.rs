@@ -710,6 +710,10 @@ pub struct Live<H, R: Replica = LiveDoc> {
     clock: Option<std::sync::Arc<dyn Fn() -> f64 + Send + Sync>>,
     /// The wait before the next resend, doubling from [`RETRY_FIRST`] to [`RETRY_MOST`].
     retry_wait: Duration,
+    /// The counter of the fenced submit or commit most recently handed to the hub, kept even
+    /// when the hub then reported an error: the bytes may have been delivered, and the room
+    /// echoes that counter ([`Live::send_fenced`]).
+    sent_local: Option<u64>,
     /// Lock requests not answered yet, by scope: one refused for now goes again.
     asked_locks: std::collections::BTreeMap<String, AskedLock>,
     /// Lock requests on the wire, by scope. The relay answers one link's lock messages in
@@ -795,6 +799,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             retry_at: None,
             clock: None,
             retry_wait: RETRY_FIRST,
+            sent_local: None,
             asked_locks: std::collections::BTreeMap::new(),
             lock_asks: std::collections::BTreeMap::new(),
             answers_heard: 0,
@@ -1970,6 +1975,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
         if let Some(f) = self.fence.as_mut() {
             f.queue = queue;
         }
+        self.sent_local = None;
         let local = self.send_fenced_one(&first, kind, fence.clone(), true);
         if matches!(local, Ok(None)) && kind != Queued::Edit {
             // Too late to commit: never ordered now, so the step is taken back with the fence.
@@ -1984,7 +1990,12 @@ impl<H: Hub, R: Replica> Live<H, R> {
         // Kept unless it never left for good (too large: the replica broke, and the fence went
         // with it). One the hub could not send goes again after the backoff, or on the rejoin.
         if let Some(f) = self.fence.as_mut() {
-            let locals: Vec<u64> = local.as_ref().ok().copied().flatten().into_iter().collect();
+            // After an error too: the hub may have delivered the bytes before it failed, and the
+            // room then echoes this counter, which must count as the step's own order.
+            let locals: Vec<u64> = match &local {
+                Ok(l) => l.iter().copied().collect(),
+                Err(_) => self.sent_local.take().into_iter().collect(),
+            };
             f.sent.extend(locals.iter().copied());
             f.inflight = Some(InFlight { update: first, kind, locals });
             if local.is_err() {
@@ -2026,6 +2037,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             self.refuse_step(&fence.scope, fence.token, "the room no longer takes a step in parts".to_owned());
             return;
         }
+        self.sent_local = None;
         match self.send_fenced_one(&update, kind, fence, false) {
             Ok(Some(local)) => {
                 if let Some(f) = self.fence.as_mut() {
@@ -2038,7 +2050,15 @@ impl<H: Hub, R: Replica> Live<H, R> {
             Ok(None) => {}
             Err(e) => {
                 log::warn!("collab: an edit made under the lock could not be sent again: {e}");
+                let lost = self.sent_local.take();
                 if let Some(f) = self.fence.as_mut().filter(|f| f.inflight.is_some()) {
+                    // Maybe delivered before the error: its echo still counts.
+                    if let Some(local) = lost {
+                        f.sent.insert(local);
+                        if let Some(i) = f.inflight.as_mut() {
+                            i.locals.push(local);
+                        }
+                    }
                     f.retry = true;
                     if self.retry_at.is_none() {
                         self.retry_at = self.retry_clock().map(|now| now + self.retry_wait.as_secs_f64() * 1000.0);
@@ -2077,6 +2097,7 @@ impl<H: Hub, R: Replica> Live<H, R> {
             return Ok(None);
         }
         let (local, commit) = self.wire.commit(fence.token);
+        self.sent_local = Some(local);
         self.hub.send(commit)?;
         Ok(Some(local))
     }
@@ -2105,6 +2126,9 @@ impl<H: Hub, R: Replica> Live<H, R> {
         }
         // Past the buffer's bounds, the next local edit is refused (`Live::buffer_full`); what
         // is held here is never dropped for it.
+        if let (Some(local), true) = (local, fenced) {
+            self.sent_local = Some(local);
+        }
         self.hub.send(msg)?;
         Ok(local)
     }

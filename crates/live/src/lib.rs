@@ -2082,8 +2082,9 @@ impl<H: Hub, K: LiveKind> LiveEditing<H, K> {
                 let n = added(false, None);
                 if n > 0 {
                     s.undo.push(n);
-                    s.redo.clear();
                 }
+                // Whatever the step sent ends Redo, an extras-only one too, as a plain edit does.
+                s.redo.clear();
                 n
             }
             StepUndo::Undo => {
