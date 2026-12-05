@@ -674,6 +674,120 @@ fn a_step_delivered_before_the_send_errs_is_ordered_once_and_undone() {
     same(&[&a, &b, &room.saver]);
 }
 
+/// A holder with an open step, `terms` the room's (max bytes, staging) when given.
+fn holder_in_room(terms: Option<u64>) -> (Room, Window, Window, u64, u64) {
+    let mut room = Room::new();
+    if let Some(part) = terms {
+        room.relay.set_step_terms(part, true);
+    }
+    let mut a = editor(&room.relay, &room.clock, "alice");
+    let mut b = editor(&room.relay, &room.clock, "bob");
+    pump_all(&mut [&mut room.saver, &mut a, &mut b]);
+    let seq = room.relay.seq();
+    a.le.step_request("layout", false);
+    let token = until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    (room, a, b, token, seq)
+}
+
+/// Let the retry backoff run, in steps well inside the 10 s lease, pumping everyone.
+fn wait_out_backoff(clock: &Clock, ws: &mut [&mut Window]) {
+    for _ in 0..12 {
+        clock.advance(400.0);
+        pump_all(ws);
+    }
+}
+
+fn ordered_count(answers: &[LockAnswer], token: u64) -> usize {
+    answers.iter().filter(|a| **a == LockAnswer::Ordered { token }).count()
+}
+
+/// I-1a: the first send never left; the resend is delivered and then errs. Its counter is the
+/// only one the room orders, so the echo counts only if the errored resend kept it: the room
+/// has one op, and the holder sees Ordered exactly once.
+#[test]
+fn a_resend_that_errs_after_delivery_is_ordered_once() {
+    let (mut room, mut a, mut b, token, seq) = holder_in_room(None);
+    room.relay.fail_sends(a.le.hub(), true);
+    assert!(matches!(run_step(&mut a, 1, "in"), Err(SendError::Unknown { .. })));
+    room.relay.fail_sends(a.le.hub(), false);
+    room.relay.lose_answer(a.le.hub(), true);
+    // Only the holder runs, so the echo is not read before the backoff has to be waited out.
+    room.clock.advance(400.0);
+    a.pump();
+    room.relay.lose_answer(a.le.hub(), false);
+    wait_out_backoff(&room.clock.clone(), &mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 1, "more than one op");
+    let got = answers(&mut a);
+    assert_eq!(ordered_count(&got, token), 1, "{got:?}");
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    assert_eq!(b.line(1), "in");
+    same(&[&a, &b, &room.saver]);
+}
+
+/// I-1b: a staged step whose commit errs after delivery (the parts went fine) is ordered once.
+#[test]
+fn a_staged_commit_that_errs_after_delivery_is_ordered_once_and_undone() {
+    let (mut room, mut a, mut b, token, seq) = holder_in_room(Some(16));
+    room.relay.lose_answer(a.le.hub(), true);
+    let sent = run_step(&mut a, 1, "a step in several parts of at most sixteen bytes");
+    room.relay.lose_answer(a.le.hub(), false);
+    assert!(matches!(sent, Err(SendError::Unknown { .. })), "{sent:?}");
+    wait_out_backoff(&room.clock.clone(), &mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 1, "more than one op");
+    let got = answers(&mut a);
+    assert_eq!(ordered_count(&got, token), 1, "{got:?}");
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    same(&[&a, &b, &room.saver]);
+    a.le.step_request("layout", false);
+    until_drained(&mut a, &mut [&mut b, &mut room.saver]);
+    assert!(matches!(a.le.step_undo(&mut a.engine, false, |_| Ok(Vec::new())), Ok(StepSent::Sent { .. })));
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 2, "the Undo was not sent");
+    same(&[&a, &b, &room.saver]);
+}
+
+/// I-1c: a staged step whose first part never left (no counter yet), then a delivered resend:
+/// ordered once, and no counter of the failed first send is taken for it.
+#[test]
+fn a_failure_before_any_counter_then_a_delivered_step_is_ordered_once() {
+    let (mut room, mut a, mut b, token, seq) = holder_in_room(Some(16));
+    room.relay.fail_sends(a.le.hub(), true);
+    let sent = run_step(&mut a, 1, "a step in several parts of at most sixteen bytes");
+    assert!(matches!(sent, Err(SendError::Unknown { .. })), "{sent:?}");
+    pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq);
+    assert_eq!(ordered_count(&answers(&mut a), token), 0);
+    room.relay.fail_sends(a.le.hub(), false);
+    wait_out_backoff(&room.clock.clone(), &mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 1);
+    let got = answers(&mut a);
+    assert_eq!(ordered_count(&got, token), 1, "{got:?} {:?}", a.le.take_step_events());
+    assert!(failures(&a.le.take_step_events()).is_empty());
+    same(&[&a, &b, &room.saver]);
+}
+
+/// I-2: an error before delivery (`fail_sends`) is no order: no Ordered without a real echo, the
+/// room holds nothing; once the link works the resend is ordered exactly once.
+#[test]
+fn an_error_before_delivery_gives_no_ordered_until_a_real_echo() {
+    let (mut room, mut a, mut b, token, seq) = holder_in_room(None);
+    room.relay.fail_sends(a.le.hub(), true);
+    assert!(matches!(run_step(&mut a, 1, "in"), Err(SendError::Unknown { .. })));
+    for _ in 0..6 {
+        room.clock.advance(400.0);
+        pump_all(&mut [&mut a, &mut b, &mut room.saver]);
+    }
+    assert_eq!(room.relay.seq(), seq, "something was delivered");
+    assert_eq!(ordered_count(&answers(&mut a), token), 0, "Ordered with no echo");
+    room.relay.fail_sends(a.le.hub(), false);
+    wait_out_backoff(&room.clock.clone(), &mut [&mut a, &mut b, &mut room.saver]);
+    assert_eq!(room.relay.seq(), seq + 1);
+    let got = answers(&mut a);
+    assert_eq!(ordered_count(&got, token), 1, "{got:?} {:?}", a.le.take_step_events());
+    assert_eq!(b.line(1), "in");
+    same(&[&a, &b, &room.saver]);
+}
+
 /// CD-2: an extras-only step (n == 0) clears Redo as a plain edit does.
 #[test]
 fn an_extras_only_step_clears_redo() {

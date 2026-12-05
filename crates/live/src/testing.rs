@@ -272,7 +272,8 @@ impl MemRelay {
     }
 
     /// While `lose`, every send from `hub` is delivered to the relay, then returns an error: the
-    /// bytes arrived and the sender is told they did not.
+    /// bytes arrived and the sender is told they did not. A staged step's parts are not touched: only
+    /// the commit (or a submit) is lost.
     pub fn lose_answer(&self, hub: &MemHub, lose: bool) {
         if let Some(c) = self.0.borrow_mut().conns.get_mut(hub.at) {
             c.answer_lost = lose;
@@ -531,8 +532,9 @@ impl Hub for MemHub {
         if self.relay.0.borrow().conns.get(self.at).is_some_and(|c| c.send_fails) {
             return Err(craft_collab::Error::Refused("the link failed".into()));
         }
+        let part = matches!(msg, ClientMsg::StagePart { .. });
         self.relay.0.borrow_mut().handle(self.at, msg);
-        if self.relay.0.borrow().conns.get(self.at).is_some_and(|c| c.answer_lost) {
+        if !part && self.relay.0.borrow().conns.get(self.at).is_some_and(|c| c.answer_lost) {
             return Err(craft_collab::Error::Refused("the answer was lost".into()));
         }
         let due = {
