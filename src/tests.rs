@@ -2712,18 +2712,22 @@ mod step_fields_compat {
         assert!(!crate::steps::PeerCaps(crate::steps::caps_from(h.caps.as_ref())).steps());
     }
 
-    /// WordCraft's two schema generations never share a room, whichever came first, and a build
-    /// variant (`_x1`, `_x2`) is a different schema too. (A join naming no schema still enters a
-    /// pinned room only up to `wordcraft/1`: see `a_strict_room_refuses_a_join_naming_no_schema`.)
+    /// WordCraft's two schema generations never share a room, whichever came first. A build
+    /// variant of the same generation (`_x1`, `_x2`) is the same family: it enters, and costs
+    /// steps only (see `steps_need_the_identical_full_schema_and_a_capable_saver`), and a join
+    /// naming no schema enters too (see `a_pinned_room_admits_no_schema_and_the_same_family...`).
     #[test]
     fn wordcraft_1_and_2_refuse_each_other() {
         use crate::room::{Refusal, Room};
-        for (first, other) in [("wordcraft/2_x1", "wordcraft/1_x1"), ("wordcraft/1_x1", "wordcraft/2_x1"), ("wordcraft/2_x1", "wordcraft/2_x2")] {
+        for (first, other) in [("wordcraft/2_x1", "wordcraft/1_x1"), ("wordcraft/1_x1", "wordcraft/2_x1"), ("wordcraft/2_x1", "wordcraft/1")] {
             let mut r = Room::default();
             r.pin_schema(Some(first));
             assert!(matches!(r.check_schema(Some(other)), Err(Refusal::Schema { .. })), "{other} entered a {first} room");
             assert!(r.check_schema(Some(first)).is_ok());
         }
+        let mut r = Room::default();
+        r.pin_schema(Some("wordcraft/2_x1"));
+        assert!(r.check_schema(Some("wordcraft/2_x2")).is_ok(), "a build variant of the family");
     }
 
     /// The client's schema rule (`craft_collab::is_schema_name`, used by the worker before it

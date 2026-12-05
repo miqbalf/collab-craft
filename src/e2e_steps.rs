@@ -768,6 +768,9 @@ async fn a_worker_naming_no_schema_joins_a_pinned_room_saves_and_steps_stay_off(
     let mut text = Replica::seeded(1, "hello");
     a.submit(1, text.insert(5, "!")).await;
     let seq = a.next("op").await["seq"].as_u64().expect("seq");
+    // The saver checkpoints (a snapshot op right after the edit) and reports the save.
+    svc.submit(1, text.snapshot()).await;
+    assert_eq!(svc.next("op").await["seq"].as_u64(), Some(seq + 1));
     svc.send("saved", json!({ "seq": seq })).await;
     assert_eq!(svc.next("saved_ack").await["seq"].as_u64(), Some(seq), "the room is saved");
     let b = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("bob") }).await;
