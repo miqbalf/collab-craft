@@ -1301,3 +1301,142 @@ async fn a_done_step_the_bus_kept_is_released_when_its_lease_ends() {
     b.ask("layout").await;
     assert!(b.next("lock_granted").await["token"].as_u64().is_some());
 }
+
+/// Grants ended by a join (review I-2) and the grant race (review I-1).
+mod joins_during_steps {
+    use super::*;
+
+    /// A holder in a room with a saver and a second editor, its grant live.
+    async fn granted(h: &Harness, tag: &str) -> (String, Wire, Wire, Wire, u64) {
+        let (room, svc, mut a, b) = trio(h, tag).await;
+        let token = token_of(&a.take().await);
+        (room, svc, a, b, token)
+    }
+
+    /// The holder is told its step ended, and an op fenced by the ended grant is refused and
+    /// never ordered.
+    async fn assert_ended(h: &Harness, room: &str, a: &mut Wire, b: &mut Wire, token: u64) {
+        let released = a.next("lock_released").await;
+        assert_eq!((released["scope"].as_str(), released["token"].as_u64()), (Some(STEP), Some(token)), "{released}");
+        assert_eq!(lease_holder(h, room).await, None, "the lease was given back");
+        assert_eq!(room_step_token(h, room).await, None, "the room holds no grant");
+        let mut text = Replica::seeded(1, "hello");
+        a.submit_step(1, text.insert(0, "x"), token).await;
+        assert_eq!(a.next("error").await["code"], "fenced");
+        assert!(b.next_within("op", Duration::from_millis(500)).await.is_none(), "a fenced op landed after the grant ended");
+    }
+
+    /// A no-schema editor joins while a step is granted and while it has staged parts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_schemaless_editor_joining_ends_a_granted_step() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-granted").await;
+        let _o = Wire::connect(&h.url, &room, old("olga")).await;
+        assert_ended(&h, &room, &mut a, &mut b, token).await;
+        let caps = b.next("room_caps").await;
+        assert_eq!(caps["step"]["reason"], "old_peer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_schemaless_editor_joining_ends_a_draining_step_and_drops_its_parts() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-drain").await;
+        a.stage(token, 1, 2, &[1, 2, 3]).await;
+        let _o = Wire::connect(&h.url, &room, old("olga")).await;
+        assert_ended(&h, &room, &mut a, &mut b, token).await;
+        a.commit(token, 2).await;
+        assert!(b.next_within("op", Duration::from_millis(500)).await.is_none(), "staged parts survived the ended grant");
+    }
+
+    /// After the step's op the grant is done: a later join ends nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_schemaless_editor_joining_after_the_op_ends_nothing() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, a, mut b, token) = granted(&h, "step-join-after").await;
+        let mut text = Replica::seeded(1, "hello");
+        a.submit_step(1, text.insert(0, "x"), token).await;
+        assert_eq!(b.next("op").await["step"].as_u64(), Some(token));
+        assert_eq!(b.next("lock_released").await["reason"], "done");
+        let _o = Wire::connect(&h.url, &room, old("olga")).await;
+        let heard = b.drain(Duration::from_millis(500)).await;
+        assert!(heard.iter().all(|(e, body)| e != "lock_released" || body["reason"] != "timeout"), "{heard:?}");
+    }
+
+    /// An editor on another format of the family joining mid-step ends it too, and so does a
+    /// saver on another format.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn another_format_joining_mid_step_ends_it() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-x4").await;
+        let _x = Wire::connect(&h.url, &room, Who { schema: Some(X4), ..editor("xavi") }).await;
+        assert_ended(&h, &room, &mut a, &mut b, token).await;
+
+        let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-x4-saver").await;
+        let _s = Wire::connect(&h.url, &room, Who { pid: "svc2", schema: Some(X4), ..saver() }).await;
+        assert_ended(&h, &room, &mut a, &mut b, token).await;
+    }
+
+    /// The holder's own peer reconnecting on a build without steps, the old connection still
+    /// registered, ends the grant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_same_peer_reconnect_without_steps_ends_the_step() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-same").await;
+        let _again = Wire::connect(&h.url, &room, old("alice")).await;
+        assert_ended(&h, &room, &mut a, &mut b, token).await;
+    }
+
+    /// Review I-1: a join lands between the step's admission and its grant (the bus has granted,
+    /// the room has not recorded): no grant is recorded, the lease is given back, the asker is
+    /// refused with the reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_join_between_admission_and_grant_refuses_the_step() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, mut a, _b) = trio(&h, "step-race").await;
+        let (reached, go) = crate::grant_hold::set(&room);
+        a.ask("layout").await;
+        reached.notified().await;
+        let _o = Wire::connect(&h.url, &room, old("olga")).await;
+        go.notify_one();
+        let refused = a.next("error").await;
+        assert_eq!((refused["code"].as_str(), refused["reason"].as_str()), (Some("step_unavailable"), Some("old_peer")), "{refused}");
+        assert!(a.next_within("lock_granted", Duration::from_millis(500)).await.is_none());
+        assert_eq!(lease_holder(&h, &room).await, None, "the lease was given back");
+        assert_eq!(room_step_token(&h, &room).await, None);
+    }
+
+    /// A no-schema editor that names the `steps` capability is not step-capable in a strict
+    /// room: `old_peer` for everybody, and its own request is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn a_schemaless_editor_naming_the_steps_cap_is_old_in_a_strict_room() {
+        let Some(h) = start().await else { return };
+        let (room, _svc, mut a, _b) = trio(&h, "step-nschema-caps").await;
+        let mut o = Wire::connect(&h.url, &room, Who { schema: None, ..editor("olga") }).await;
+        assert_eq!(step_terms(&o.joined), (Some(false), Some("old_peer")));
+        assert_eq!(a.next("room_caps").await["step"]["reason"], "old_peer");
+        o.ask("layout").await;
+        assert_eq!(o.next("error").await["reason"], "old_peer");
+    }
+
+    /// Pin order: a no-schema steps-capable editor first (unpinned room), then a saver naming
+    /// `_x3` pins the room: `room_caps` goes `old_peer`, not available.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs REVIEW_VALKEY_URL"]
+    async fn pinning_the_room_after_a_schemaless_editor_joined_reads_old_peer() {
+        let Some(h) = start().await else { return };
+        let room = unique_room("step-pin-order");
+        let mut o = Wire::connect(&h.url, &room, Who { schema: None, ..editor("olga") }).await;
+        let _svc = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..saver() }).await;
+        let caps = o.next("room_caps").await;
+        assert_eq!((caps["step"]["available"].as_bool(), caps["step"]["reason"].as_str()), (Some(false), Some("old_peer")), "{caps}");
+        let a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
+        assert_eq!(step_terms(&a.joined), (Some(false), Some("old_peer")));
+    }
+}

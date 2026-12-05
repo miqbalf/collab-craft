@@ -78,9 +78,12 @@ fn roots(schema: Option<&str>) -> &'static [(&'static str, bool)] {
 
 /// A replica schema's family and version: the name up to its first `_`, or all of it. `"gridcraft/1"`
 /// for `"gridcraft/1_abc"` and for `"gridcraft/1"` itself; `"gridcraft/10"` for
-/// `"gridcraft/10_x"`.
-fn family(schema: &str) -> &str {
-    schema.split_once('_').map_or(schema, |(family, _)| family)
+/// `"gridcraft/10_x"`. A name that starts with `_` has no family part, so it is its own family.
+pub fn family(schema: &str) -> &str {
+    match schema.split_once('_') {
+        Some((family, _)) if !family.is_empty() => family,
+        _ => schema,
+    }
 }
 
 fn fresh(schema: Option<&str>) -> YReplica {

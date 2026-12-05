@@ -373,12 +373,6 @@ pub fn is_crdt_command(command: &str) -> bool {
     command.starts_with("crdt.")
 }
 
-/// The family of a replica schema name: up to the first `_` (`"wordcraft/2"` for
-/// `"wordcraft/2_x3"` and for `"wordcraft/2"` itself). The shadow replica's rule.
-pub fn schema_family(schema: &str) -> &str {
-    schema.split_once('_').map_or(schema, |(family, _)| family)
-}
-
 /// One document.
 ///
 /// The sequence is NOT assigned here. It comes from an `INCR` against the
@@ -604,7 +598,7 @@ impl Room {
     /// Whether a join naming replica schema `schema` may enter: one naming none always may (a
     /// client from before the field, or the production document worker) and pins nothing; one
     /// naming the same schema FAMILY as the room is pinned to may (`wordcraft/2` for
-    /// `wordcraft/2_x3`, see [`schema_family`]); one naming another family is refused, so two
+    /// `wordcraft/2_x3`, see [`craft_collab::shadow::family`]); one naming another family is refused, so two
     /// apps' (or two versions') updates never mix in one room. Pinning is [`Room::pin_schema`],
     /// once the join went through.
     ///
@@ -616,7 +610,9 @@ impl Room {
     /// identical full schema.
     pub fn check_schema(&self, schema: Option<&str>) -> Result<(), Refusal> {
         match (schema, &self.schema) {
-            (Some(asked), Some(pinned)) if schema_family(asked) != schema_family(pinned) => Err(Refusal::Schema { pinned: pinned.clone() }),
+            (Some(asked), Some(pinned)) if craft_collab::shadow::family(asked) != craft_collab::shadow::family(pinned) => {
+                Err(Refusal::Schema { pinned: pinned.clone() })
+            }
             _ => Ok(()),
         }
     }
@@ -1005,6 +1001,10 @@ impl Room {
     /// older editor (a no-schema saver is no saver), and so does everybody when the editors and
     /// the saver do not all name the identical full schema string (`wordcraft/2_x3` against
     /// `wordcraft/2_x4`): a family-only match is admitted but takes no steps (review I-2).
+    ///
+    /// `old_peer` therefore also names a different-format editor or saver (a worker on `_x4`
+    /// beside `_x3` editors): the user text for `old_peer` ("reload") does not fit when the odd
+    /// one out is the saver; the WordCraft text table should say so (the wire is unchanged).
     ///
     /// Precedence: switched off, then no saver, then an older or different-format peer
     /// (`old_peer`). So a room whose only saver names no schema reads `no_saver`, and one
@@ -1519,6 +1519,13 @@ mod tests {
         assert_eq!(r.check_schema(Some("wordcraft/1")), Err(Refusal::Schema { pinned: "wordcraft/2_x3".to_owned() }));
         assert!(r.check_schema(Some("wordcraft/20_x1")).is_err(), "wordcraft/20 is not wordcraft/2");
         assert!(r.check_schema(Some("gridcraft/2_x3")).is_err());
+        // A name with an empty family part is its own family (review M-3): `_a` does not admit `_b`.
+        let mut r = Room::default();
+        r.pin_schema(Some("_a"));
+        assert!(r.check_schema(Some("_b")).is_err());
+        assert_eq!(r.check_schema(Some("_a")), Ok(()));
+        assert_eq!(craft_collab::shadow::family("_a"), "_a");
+        assert_eq!(craft_collab::shadow::family("wordcraft/2_x3"), "wordcraft/2");
         for open in ["wordcraft/1_x1", "gridcraft/1"] {
             let mut r = Room::default();
             r.pin_schema(Some(open));

@@ -394,6 +394,27 @@ variants gained fields (see below), so literals and exhaustive matches need upda
   fences like the relay, and `MemRelay::lapse(scope)`, `refreshes()` and `holder(scope)` let a
   test run a lease out.
 
+## Replica schema and exclusive steps
+
+A join names its replica schema (`wordcraft/2_x3`). The relay pins the room to the first one
+named and compares **families** (the name up to the first `_`): another family is refused
+(`schema`); another format of the family (`_x4` beside `_x3`) and a join that names no schema
+(the production worker, old tabs, the desktop) are admitted, so nobody is locked out and the
+room stays saved.
+
+Steps are what that costs. A step runs only when every editor and the saver name the identical
+full schema string and the saver names the `step` capability. A member that names none, or
+another string, turns steps off with `old_peer` (reason order: `off`, `no_saver`, `old_peer`),
+and a step already granted ends when such a member joins (`lock_released`, the holder tries
+again). A grant is also checked again under the room's gate, so a join between the bus grant
+and the grant record cannot slip a step in.
+
+**Known limit after a rollback.** A saver that names no schema (the old worker) is admitted and
+may save. If it replaces the worker after a rollout, step-only changes (the `extras` root:
+styles, settings, numbering and the like) written since the rollout may be dropped from the
+saved file. Body text is never dropped. Refusing the save would risk losing typing, which is
+worse.
+
 ## Known limits
 
 Phase 1 of live co-editing ships with these. Each is a decision, not an oversight.

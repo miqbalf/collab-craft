@@ -67,9 +67,10 @@ pub fn fence_margin(lease: Duration) -> Duration {
     (lease / 4).min(Duration::from_secs(1))
 }
 
-/// The replica schema families whose rooms refuse a join that names no schema (design 2.5):
-/// `wordcraft/2` and later. A pinned room of such a family holds `extras`, which a client from
-/// before steps would neither keep nor save.
+/// The replica schema families whose rooms judge a member that names no schema an older editor
+/// (design 2.5): `wordcraft/2` and later. Such a room holds `extras`, which a client from
+/// before steps would neither keep nor save. The join itself is admitted (review C-1): such a
+/// member only turns steps off (`old_peer`), and a no-schema service is no saver.
 const STRICT_FAMILIES: &[(&str, u32)] = &[("wordcraft", 2)];
 
 /// The relay's step settings.
@@ -134,8 +135,9 @@ impl PeerCaps {
     }
 }
 
-/// Whether a join that names no schema is refused in a room pinned to `pinned`: the family is
-/// on the strict list at or past its version (`wordcraft/2`, `wordcraft/2_x1`, `wordcraft/3`).
+/// Whether a room pinned to `pinned` is strict: its family is on the strict list at or past its
+/// version (`wordcraft/2`, `wordcraft/2_x1`, `wordcraft/3`). In a strict room a member naming no
+/// schema, or another full schema string than the others, is not step-capable (it is admitted).
 pub fn is_strict_schema(pinned: &str) -> bool {
     let Some((family, rest)) = pinned.split_once('/') else { return false };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();

@@ -186,6 +186,33 @@ const CODE_INVALID: &str = "invalid";
 const CODE_FENCED: &str = "fenced";
 use token::Claims;
 
+/// Test-only pause between the bus granting a step lease and the relay recording the grant, to
+/// let a test land a join in that window (review I-1).
+#[cfg(test)]
+mod grant_hold {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::Notify;
+
+    type Hold = (Arc<Notify>, Arc<Notify>);
+    static HOLDS: LazyLock<Mutex<HashMap<String, Hold>>> = LazyLock::new(Default::default);
+
+    /// Hold the next grant in `room`: `.0` fires when the grant is held, `.1` lets it go on.
+    pub fn set(room: &str) -> Hold {
+        let hold: Hold = Default::default();
+        HOLDS.lock().unwrap().insert(room.to_owned(), hold.clone());
+        hold
+    }
+
+    pub async fn pass(room: &str) {
+        let hold = HOLDS.lock().unwrap().remove(room);
+        if let Some((reached, go)) = hold {
+            reached.notify_one();
+            go.notified().await;
+        }
+    }
+}
+
 const DEFAULT_VALKEY: &str = "redis://valkey:6379/6";
 const DEFAULT_BIND: &str = "0.0.0.0:9444";
 
@@ -1600,6 +1627,13 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
                     room.record_holder(scope.clone(), holder.clone());
                 }
                 let steps_after = room.step_reason(relay.steps.on);
+                // A grant that is live when the room turns `old_peer` ends here (review I-2): the
+                // joiner cannot pause for it. The holder is told below and tries again.
+                let ended = if steps_before.is_none() && steps_after.is_some() && room.step().is_some_and(|g| !g.done) {
+                    room.end_step(None, None)
+                } else {
+                    None
+                };
                 // The step a joiner is told about is the room's own, read under the gate: a grant
                 // recorded since the bus read above is listed, one ended since is not (review M-3).
                 let step_lock = room.step().filter(|g| !g.done).map(|g| StepLock {
@@ -1622,7 +1656,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
                 } else {
                     catch_up(room, baseline)
                 };
-                Ok((catch, room.peers().to_vec(), room.ephemeral(), (steps_before, steps_after, step_lock)))
+                Ok((catch, room.peers().to_vec(), room.ephemeral(), (steps_before, steps_after, step_lock, ended)))
             }
             Err(refusal) => Err(refusal),
         };
@@ -1630,7 +1664,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     };
 
     drop(rooms);
-    let (CatchUp { seq, replay, texts, history_lost }, roster, ephemeral, (steps_before, steps_after, step_lock)) = match joined {
+    let (CatchUp { seq, replay, texts, history_lost }, roster, ephemeral, (steps_before, steps_after, step_lock, ended)) = match joined {
         Ok(joined) => joined,
         Err(refusal) => {
             drop(ordered);
@@ -1731,6 +1765,18 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     }
 
     emit_live(socket.to(room_name.clone()), "presence", &serde_json::json!({ "doc": room_name, "roster": roster }));
+    if let Some(grant) = ended {
+        let released = relay.bus.lock().await.release_fenced(&claims.rm, STEP_SCOPE, &grant.holder, grant.token).await;
+        if let Err(e) = released {
+            tracing::warn!(error = %e, room = %claims.rm, token = grant.token, "could not give an ended step back on the bus; its lease ends it");
+        }
+        steps::log::released(&claims.rm, &grant, "timeout");
+        emit_live(
+            socket.to(room_name.clone()),
+            "lock_released",
+            &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": "timeout", "token": grant.token }),
+        );
+    }
     if steps_before != steps_after {
         announce_steps(&relay, socket.to(room_name.clone()), &room_name, steps_after);
     }
@@ -2353,11 +2399,19 @@ async fn lock(socket: SocketRef, msg: LockMsg, relay: Arc<Relay>) {
             //
             // A step's grant is recorded with the room (its token, kind and lease; what it
             // stages), replacing one whose lease ran out on the bus before this relay's timer.
+            #[cfg(test)]
+            grant_hold::pass(&claims.rm).await;
             let recorded = {
                 let gate = relay.gate(&claims.rm);
                 let _ordered = gate.lock().await;
                 let mut rooms = relay.rooms.lock().await;
                 match rooms.get_mut(&claims.rm).filter(|room| room.has_conn(&claims.pid, &socket.id.to_string())) {
+                    // The room's terms are read again under the gate (review I-1): a join since
+                    // `admit_step` may have made it `old_peer`, and no step is granted beside an
+                    // editor that cannot pause.
+                    Some(room) if step && room.step_reason(relay.steps.on).is_some() => {
+                        Some(Err(room.step_reason(relay.steps.on).unwrap_or_default()))
+                    }
                     Some(room) => {
                         room.record_lock(&claims.pid, msg.scope.clone());
                         let stepped = step.then(|| {
@@ -2367,15 +2421,24 @@ async fn lock(socket: SocketRef, msg: LockMsg, relay: Arc<Relay>) {
                             steps::log::granted(&claims.rm, &grant, room.seq(), peers);
                             room.begin_step(grant)
                         });
-                        Some((room.seq(), stepped.flatten()))
+                        Some(Ok((room.seq(), stepped.flatten())))
                     }
                     None => None,
                 }
             };
-            let Some((seq, replaced)) = recorded else {
+            let Some(recorded) = recorded else {
                 let mut bus = relay.bus.lock().await;
                 let _ = bus.release_fenced(&claims.rm, &msg.scope, &claims.pid, token).await;
                 return;
+            };
+            let (seq, replaced) = match recorded {
+                Ok(recorded) => recorded,
+                Err(reason) => {
+                    let _ = relay.bus.lock().await.release_fenced(&claims.rm, &msg.scope, &claims.pid, token).await;
+                    let detail = format!("this room takes no steps now ({reason})");
+                    refuse_step(&socket, &claims, StepRefusal::scoped(STEP_UNAVAILABLE, detail, Some(reason)));
+                    return;
+                }
             };
             if let Some(old) = replaced.filter(|old| !old.done) {
                 // Its lease ended on the bus just before this relay's timer would have said so.
