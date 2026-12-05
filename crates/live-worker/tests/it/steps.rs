@@ -156,10 +156,12 @@ fn audited() -> StepSettings {
 
 /// Rigs run one at a time: `flush_audits` flushes every room's poster in this process, so a
 /// test that calls it would send another test's batch out of its window, or hurry its retries.
-static RIGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The lock is not re-entrant: a test must never hold two `Rig`s at once (drop one before making
+/// the next), or it waits on itself for good.
+static RIGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Rig {
-    _one_at_a_time: std::sync::MutexGuard<'static, ()>,
+    _one_at_a_time: tokio::sync::MutexGuard<'static, ()>,
     nc: FakeNextcloud,
     room: Room<Tap, FakeService>,
     alice: Window,
@@ -171,7 +173,7 @@ struct Rig {
 
 impl Rig {
     async fn new(settings: &StepSettings) -> Rig {
-        let one_at_a_time = RIGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let one_at_a_time = RIGS.lock().await;
         let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, None, None).await;
         let relay = MemRelay::new();
         let mark = Rc::new(Cell::new(false));
