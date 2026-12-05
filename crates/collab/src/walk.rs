@@ -362,7 +362,11 @@ pub(crate) enum Content {
     /// the same map with its keys in another order.
     Values(Vec<Vec<u8>>),
     /// An embed (5) or a format (6), one clock: its JSON read as values (a format's key first),
-    /// so key order does not count, for the same reason.
+    /// so key order does not count, for the same reason. `serde_json` keeps the last of a
+    /// repeated key, as yrs does, so equal values are values yrs reads the same. A number written
+    /// `120` and one written `120.0` are not equal: yrs always writes a value again the same way,
+    /// so an honest pair never differs so, and a pair from another encoder (a Yjs client) only
+    /// costs a resync.
     Json(Vec<serde_json::Value>),
 }
 
@@ -435,6 +439,12 @@ pub(crate) fn same_content(p: &Placed, pc: &Content, q: &Placed, qc: &Content, l
 }
 
 /// Two UTF-16 units at one clock agree: the same unit, or U+FFFD against a surrogate half.
+///
+/// The limit of this: the copy that holds U+FFFD has lost which character the pair was, so any
+/// pair agrees with it, and a hostile copy can put another non-BMP character (one character,
+/// two clocks) where an honest copy split a pair. It cannot put anything else there: halves
+/// come only from valid UTF-8, so in pairs. That only lets the merge go ahead with that one
+/// character differing between copies; it never hands yrs anything it cannot merge.
 fn same_unit(a: u16, b: u16) -> bool {
     let half = |u: u16| (0xD800..=0xDFFF).contains(&u);
     a == b || (a == 0xFFFD && half(b)) || (b == 0xFFFD && half(a))
@@ -471,6 +481,11 @@ impl Reader<'_> {
                     entries.push((key, value));
                 }
                 entries.sort_unstable();
+                // yrs reads a repeated key as its last value, so two orders of the same entries
+                // would sort alike and still read differently: not comparable, so a clash.
+                if entries.windows(2).any(|w| w[0].0 == w[1].0) {
+                    return None;
+                }
                 for (key, value) in entries {
                     out.extend_from_slice(key);
                     out.extend_from_slice(&value);

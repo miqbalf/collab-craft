@@ -2772,4 +2772,42 @@ mod tests {
         };
         assert!(clash_of(&[&original, &other]).is_some(), "another value under a key");
     }
+
+    /// A v1 update of client 1 at clock 0, written by hand: one `any` item (kind 8) beside client
+    /// 9's clock 0, holding one value, `value` (its encoding).
+    fn any_item(value: &[u8]) -> Vec<u8> {
+        let mut out = vec![1, 1, 1, 0, 0x88, 9, 0, 1];
+        out.extend_from_slice(value);
+        out.push(0);
+        out
+    }
+
+    /// An `any` map (tag 118) of `entries`, each a key and a string value, in the order given.
+    fn any_map(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = vec![118];
+        var(&mut out, entries.len() as u64);
+        for (key, value) in entries {
+            var(&mut out, key.len() as u64);
+            out.extend_from_slice(key.as_bytes());
+            out.push(119);
+            var(&mut out, value.len() as u64);
+            out.extend_from_slice(value.as_bytes());
+        }
+        out
+    }
+
+    /// PF re-review I-R2-2: yrs reads a repeated map key as its last value, so `{k: A, k: B}` and
+    /// `{k: B, k: A}` read differently even though their sorted entries are alike: a clash. Two
+    /// orders of distinct keys are no clash.
+    #[test]
+    fn a_map_with_a_repeated_key_is_a_clash() {
+        let ab = any_item(&any_map(&[("k", "A"), ("k", "B")]));
+        let ba = any_item(&any_map(&[("k", "B"), ("k", "A")]));
+        assert!(crate::walk::items(&ab).is_some(), "the hand-written update does not read");
+        assert!(clash_of(&[&ab, &ba]).is_some(), "a repeated key let two readings through");
+        assert!(clash_of(&[&ab, &ab]).is_some(), "a repeated key is never compared");
+        let kj = any_item(&any_map(&[("k", "A"), ("j", "B")]));
+        let jk = any_item(&any_map(&[("j", "B"), ("k", "A")]));
+        assert_eq!(clash_of(&[&kj, &jk]), None, "the same keys in another order");
+    }
 }
