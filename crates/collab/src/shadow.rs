@@ -58,11 +58,13 @@ pub struct Shadow {
     touched: Arc<AtomicBool>,
 }
 
-/// The families whose `extras` root only a step's op may write (lane G1 fix I6): GridCraft and
-/// DeckCraft 3 write it under the step lock and nowhere else. WordCraft is not judged here.
+/// The families whose `extras` root only a step's op may write (lane G1 fix I6): GridCraft writes
+/// it under the step lock and nowhere else. WordCraft and DeckCraft 3 are not judged here (their
+/// lanes decide whether every `extras` write of theirs is a step's; DeckCraft 3 only has the
+/// root typed).
 #[must_use]
 pub fn step_only_extras(schema: Option<&str>) -> bool {
-    matches!(schema.map(family), Some("gridcraft/1" | "deckcraft/3"))
+    matches!(schema.map(family), Some("gridcraft/1"))
 }
 
 /// The key the copy's `extras` observer is registered under.
@@ -621,10 +623,11 @@ mod tests {
         raw.transact().encode_state_as_update_v1(&StateVector::default())
     }
 
-    /// Lane G1 fix C3/I6: a GridCraft copy (`gridcraft/1`) and a DeckCraft 3 copy type the
-    /// `extras` map (text there is refused), and refuse an `extras` write that is not a step's
-    /// op; the same write as a step's op lands, and a cell write outside a step lands as before.
-    /// WordCraft is unchanged: its `extras` writes are not judged by who sent them.
+    /// Lane G1 fix C3/I6: a GridCraft copy (`gridcraft/1`) and a DeckCraft 3 copy
+    /// (`deckcraft/3_d1steps3`: meta, slides, shapes, extras, all maps) type the `extras` map
+    /// (text there is refused). The GridCraft copy refuses an `extras` write that is not a step's
+    /// op; the same write as a step's op lands, and an ordinary write outside a step lands as
+    /// before. WordCraft and DeckCraft are not judged by who writes `extras`.
     #[test]
     fn gridcraft_and_deckcraft_copies_type_extras_and_take_it_only_from_a_step() {
         use yrs::Map;
@@ -640,14 +643,16 @@ mod tests {
             let m = d.get_or_insert_map("meta");
             m.insert(&mut yrs::Transact::transact_mut(d), "rw/bob", yrs::Any::from("x"));
         });
-        for schema in ["gridcraft/1_r3_b", "deckcraft/3_b"] {
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3"] {
             assert_eq!(Shadow::new(Some(schema)).admit_op(&text_in_extras, true), Err(ShadowRefusal::Invalid), "{schema}: text in extras");
-            let mut copy = Shadow::new(Some(schema));
-            assert_eq!(copy.admit_op(&value_in_extras, false), Err(ShadowRefusal::OutsideStep), "{schema}: extras outside a step");
-            assert!(copy.state().len() <= Shadow::new(Some(schema)).state().len(), "{schema}: the refused write was taken back");
-            assert_eq!(copy.admit_op(&meta_write, false), Ok(()), "{schema}: an ordinary write outside a step");
-            assert_eq!(copy.admit_op(&value_in_extras, true), Ok(()), "{schema}: the same write as a step's op");
         }
+        assert_eq!(Shadow::new(Some("deckcraft/3_d1steps3")).admit_op(&value_in_extras, false), Ok(()), "DeckCraft is not judged by who writes");
+        let schema = "gridcraft/1_r3_b";
+        let mut copy = Shadow::new(Some(schema));
+        assert_eq!(copy.admit_op(&value_in_extras, false), Err(ShadowRefusal::OutsideStep), "{schema}: extras outside a step");
+        assert!(copy.state().len() <= Shadow::new(Some(schema)).state().len(), "{schema}: the refused write was taken back");
+        assert_eq!(copy.admit_op(&meta_write, false), Ok(()), "{schema}: an ordinary write outside a step");
+        assert_eq!(copy.admit_op(&value_in_extras, true), Ok(()), "{schema}: the same write as a step's op");
         // WordCraft keeps what it had: extras typed, but not judged by who wrote it.
         assert_eq!(Shadow::new(Some("wordcraft/2_x3")).admit_op(&value_in_extras, false), Ok(()));
         // Older GridCraft and DeckCraft families stay as they were.

@@ -1581,7 +1581,7 @@ mod tests {
         let reason_old = Some(craft_collab::proto::REASON_OLD_PEER);
         let able = StepMember { steps: true, schema: true, ..StepMember::default() };
         let svc = StepMember { saver: true, service: true, steps: false, schema: true };
-        for (new, old) in [("gridcraft/1_r3_b1", "gridcraft/1_r2_b0"), ("deckcraft/3_b1", "deckcraft/3_b0")] {
+        for (new, old) in [("gridcraft/1_r3_b1", "gridcraft/1_r2_b0"), ("deckcraft/3_d1steps3", "deckcraft/3_d1steps2")] {
             let mut r = Room::default();
             let join = |r: &mut Room, id: &str, conn: &str, uid: &str, m: StepMember, schema: Option<&str>| {
                 r.check_schema(schema).unwrap();
