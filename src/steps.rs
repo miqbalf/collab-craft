@@ -71,7 +71,11 @@ pub fn fence_margin(lease: Duration) -> Duration {
 /// (design 2.5): `wordcraft/2` and later. Such a room holds `extras`, which a client from
 /// before steps would neither keep nor save. The join itself is admitted (review C-1): such a
 /// member only turns steps off (`old_peer`), and a no-schema service is no saver.
-const STRICT_FAMILIES: &[(&str, u32)] = &[("wordcraft", 2)];
+///
+/// GridCraft (`gridcraft/1`, whose live revision 3 builds hold `extras`) and DeckCraft from 3 are
+/// strict too (lane G1 fix C3): an older build of the same family is admitted and edits, but
+/// steps are off while it is in the room.
+const STRICT_FAMILIES: &[(&str, u32)] = &[("wordcraft", 2), ("gridcraft", 1), ("deckcraft", 3)];
 
 /// The relay's step settings.
 #[derive(Clone, Debug)]
@@ -511,7 +515,19 @@ mod tests {
         for strict in ["wordcraft/2", "wordcraft/2_x1", "wordcraft/2_x12", "wordcraft/3", "wordcraft/10"] {
             assert!(is_strict_schema(strict), "{strict}");
         }
-        for open in ["wordcraft/1", "wordcraft/1_x9", "gridcraft/2", "deckcraft/1", "wordcraft", "wordcraft/x2", "wordcraft2/2"] {
+        for open in ["wordcraft/1", "wordcraft/1_x9", "deckcraft/1", "wordcraft", "wordcraft/x2", "wordcraft2/2"] {
+            assert!(!is_strict_schema(open), "{open}");
+        }
+    }
+
+    /// GridCraft (every `gridcraft/1` build from live revision 3 on holds `extras`) and DeckCraft 3
+    /// are strict like WordCraft 2: a member on another full schema string turns steps off.
+    #[test]
+    fn gridcraft_and_deckcraft_3_are_strict() {
+        for strict in ["gridcraft/1", "gridcraft/1_r3_abc", "gridcraft/1_r2_abc", "gridcraft/2", "deckcraft/3", "deckcraft/3_x9", "deckcraft/4"] {
+            assert!(is_strict_schema(strict), "{strict}");
+        }
+        for open in ["deckcraft/1", "deckcraft/2", "deckcraft/2_x", "gridcraft", "gridcraft/x", "pdfcraft/1"] {
             assert!(!is_strict_schema(open), "{open}");
         }
     }

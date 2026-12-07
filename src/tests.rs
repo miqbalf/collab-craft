@@ -2026,18 +2026,38 @@ mod relay_proto {
         use craft_collab::shadow::ShadowRefusal;
         let gates = crate::Gates::default();
         let mut gate = crate::Gate::default();
-        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false).await.is_ok());
+        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false, false).await.is_ok());
         let state = gate.shadow.as_ref().expect("a copy").state();
         for _ in 0..10 {
-            let refused = crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![ARRAY.to_vec(), STRING_IN_ARRAY.to_vec()], false).await;
+            let refused =
+                crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![ARRAY.to_vec(), STRING_IN_ARRAY.to_vec()], false, false).await;
             assert_eq!(refused, Err(ShadowStop::Refused(ShadowRefusal::Invalid)));
         }
         let shadow = gate.shadow.as_ref().expect("a copy");
         assert_eq!((shadow.rebuilds(), shadow.state()), (0, state), "the copy was touched");
         // A single update that does not fit is refused before yrs sees it: no rebuild either.
-        let refused = crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![STRING_IN_ARRAY.to_vec()], false).await;
+        let refused = crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![STRING_IN_ARRAY.to_vec()], false, false).await;
         assert!(matches!(refused, Err(ShadowStop::Refused(_))), "{refused:?}");
         assert_eq!(gate.shadow.as_ref().map(craft_collab::shadow::Shadow::rebuilds), Some(0));
+    }
+
+    /// Lane G1 fix I6: in a GridCraft room the relay orders an `extras` write only as a step's op;
+    /// the same update unfenced is refused and the copy keeps nothing of it.
+    #[tokio::test]
+    async fn a_gridcraft_extras_write_outside_a_step_is_refused() {
+        use crate::ShadowStop;
+        use craft_collab::shadow::ShadowRefusal;
+        use craft_collab::yrs::{Map, ReadTxn, StateVector, Transact};
+        let raw = craft_collab::yrs::Doc::with_client_id(91);
+        let extras = raw.get_or_insert_map("extras");
+        extras.insert(&mut raw.transact_mut(), "wb/names", "{}");
+        let update = raw.transact().encode_state_as_update_v1(&StateVector::default());
+        let schema = || Some("gridcraft/1_r3_b".to_owned());
+        let gates = crate::Gates::default();
+        let mut gate = crate::Gate::default();
+        let refused = crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), schema(), vec![update.clone()], false, false).await;
+        assert_eq!(refused, Err(ShadowStop::Refused(ShadowRefusal::OutsideStep)));
+        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), schema(), vec![update], false, true).await.is_ok(), "a step's op");
     }
 
     /// Only the document scope is copied: replicas ignore other scopes, so a peer that invents
@@ -2063,7 +2083,7 @@ mod relay_proto {
         let gates = crate::Gates::default();
         let mut gate = crate::Gate::default();
         for _ in 0..2 * MAX_STRIKES {
-            let mark = crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false).await.expect("lands");
+            let mark = crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false, false).await.expect("lands");
             crate::unadmit(&gates, &mut gate, mark).await;
         }
         assert!(gates.strikes().is_empty(), "a relay rollback struck");
@@ -2071,20 +2091,20 @@ mod relay_proto {
         for _ in 0..MAX_STRIKES {
             crate::strike(&gates, ("r".to_owned(), "eve".to_owned()), now);
         }
-        assert_eq!(crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![ARRAY.to_vec()], false).await, Err(ShadowStop::Busy));
+        assert_eq!(crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![ARRAY.to_vec()], false, false).await, Err(ShadowStop::Busy));
         assert!(
-            crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false).await.is_ok(),
+            crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false, false).await.is_ok(),
             "another user was paused"
         );
         let mut elsewhere = crate::Gate::default();
         assert!(
-            crate::admit_on_shadow(&gates, &mut elsewhere, ("s", "eve"), None, vec![ARRAY.to_vec()], false).await.is_ok(),
+            crate::admit_on_shadow(&gates, &mut elsewhere, ("s", "eve"), None, vec![ARRAY.to_vec()], false, false).await.is_ok(),
             "another room was paused"
         );
         if let Some(s) = gates.strikes().get_mut(&("r".to_owned(), "eve".to_owned())) {
             s.paused_until = Some(std::time::Instant::now());
         }
-        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![ARRAY.to_vec()], false).await.is_ok(), "the pause ends");
+        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), None, vec![ARRAY.to_vec()], false, false).await.is_ok(), "the pause ends");
     }
 
     fn big_state() -> Vec<u8> {
@@ -2114,19 +2134,19 @@ mod relay_proto {
         let gates = crate::Gates::new(true, state.len() - 1, 1 << 30);
         let mut gate = crate::Gate::default();
         assert_eq!(
-            crate::admit_on_shadow(&gates, &mut gate, ("r", "c"), None, vec![state.clone()], false).await,
+            crate::admit_on_shadow(&gates, &mut gate, ("r", "c"), None, vec![state.clone()], false, false).await,
             Err(ShadowStop::TooLarge),
             "the op alone"
         );
         let gates = crate::Gates::new(true, state.len() + 10, 1 << 30);
         assert_eq!(
-            crate::admit_on_shadow(&gates, &mut gate, ("r", "c"), None, vec![state.clone()], false).await,
+            crate::admit_on_shadow(&gates, &mut gate, ("r", "c"), None, vec![state.clone()], false, false).await,
             Err(ShadowStop::Busy),
             "the room cap"
         );
 
         let (gates, mut gate) = (crate::Gates::default().with_floor(16), crate::Gate::default());
-        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "c"), None, vec![state], false).await.is_ok());
+        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "c"), None, vec![state], false, false).await.is_ok());
         let held = gates.shadow_bytes.load(Relaxed);
         assert!(held > 0 && held == gate.bytes, "{held} vs {}", gate.bytes);
         assert_eq!(gates.over_floor.load(Relaxed), 1);
@@ -2143,8 +2163,8 @@ mod relay_proto {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let gates = crate::Gates::default();
         let mut gate = crate::Gate::default();
-        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![text_state(1024 * 1024)], false).await.is_ok());
-        let mark = crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false).await.expect("lands");
+        assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![text_state(1024 * 1024)], false, false).await.is_ok());
+        let mark = crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), None, vec![ARRAY.to_vec()], false, false).await.expect("lands");
         assert!(mark.is_some(), "the op was not judged");
         let ran = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&ran);
@@ -2169,7 +2189,7 @@ mod relay_proto {
         let mut small: Vec<crate::Gate> = (0..1000).map(|_| crate::Gate::default()).collect();
         for (n, gate) in small.iter_mut().enumerate() {
             let room = format!("tiny-{n}");
-            assert!(crate::admit_on_shadow(&gates, gate, (&room, "mallory"), None, vec![ARRAY.to_vec()], false).await.is_ok());
+            assert!(crate::admit_on_shadow(&gates, gate, (&room, "mallory"), None, vec![ARRAY.to_vec()], false, false).await.is_ok());
         }
         assert_eq!(gates.over_floor.load(Relaxed), 0, "small rooms count toward the share");
         // Three large rooms, together far past the cap.
@@ -2178,20 +2198,23 @@ mod relay_proto {
 
         let mut ordinary = crate::Gate::default();
         let who = ("ordinary", "alice");
-        assert!(matches!(crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![text_state(MIB)], false).await, Ok(Some(_))), "the document");
+        assert!(
+            matches!(crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![text_state(MIB)], false, false).await, Ok(Some(_))),
+            "the document"
+        );
         assert!(ordinary.bytes >= 2 * MIB && ordinary.bytes <= gates.floor, "{}", ordinary.bytes);
-        assert!(matches!(crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![ARRAY.to_vec()], false).await, Ok(Some(_))), "an edit");
+        assert!(matches!(crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![ARRAY.to_vec()], false, false).await, Ok(Some(_))), "an edit");
 
         // A copy over a lower floor, once the others pass the cap, is one of the largest and
         // past its share: it waits. (The floor is on the copy alone, so it took its document
         // while the relay had room.)
         let gates = crate::Gates::new(true, 1 << 30, 8 * MIB).with_floor(MIB).with_ceiling(1 << 40);
         let mut large = crate::Gate::default();
-        assert!(crate::admit_on_shadow(&gates, &mut large, who, None, vec![text_state(2 * MIB)], false).await.is_ok());
+        assert!(crate::admit_on_shadow(&gates, &mut large, who, None, vec![text_state(2 * MIB)], false, false).await.is_ok());
         assert!(large.bytes > gates.floor);
         gates.shadow_bytes.fetch_add(3 * 256 * MIB, Relaxed);
         gates.over_floor.fetch_add(3, Relaxed);
-        assert_eq!(crate::admit_on_shadow(&gates, &mut large, who, None, vec![ARRAY.to_vec()], false).await, Err(ShadowStop::Busy));
+        assert_eq!(crate::admit_on_shadow(&gates, &mut large, who, None, vec![ARRAY.to_vec()], false, false).await, Err(ShadowStop::Busy));
     }
 
     /// R3-M1: the floor is on the copy alone. A copy just under the floor, sent a checkpoint
@@ -2204,7 +2227,7 @@ mod relay_proto {
         let state = text_state(MIB);
         let first = crate::Gates::new(true, 1 << 30, 1 << 40);
         let mut room = crate::Gate::default();
-        assert!(crate::admit_on_shadow(&first, &mut room, ("r", "service"), None, vec![state.clone()], false).await.is_ok());
+        assert!(crate::admit_on_shadow(&first, &mut room, ("r", "service"), None, vec![state.clone()], false, false).await.is_ok());
         let copy = room.bytes;
         // Just under the floor, with three large rooms past a relay-wide cap whose share is
         // smaller than the copy plus the op.
@@ -2212,7 +2235,7 @@ mod relay_proto {
         gates.shadow_bytes.fetch_add(copy + 3 * 256 * MIB, Relaxed);
         gates.over_floor.fetch_add(3, Relaxed);
         assert!(copy + 2 * state.len() > gates.floor && copy + 2 * state.len() > gates.fair_share(), "the test needs an op past the headroom");
-        let again = crate::admit_on_shadow(&gates, &mut room, ("r", "service"), None, vec![state], true).await;
+        let again = crate::admit_on_shadow(&gates, &mut room, ("r", "service"), None, vec![state], true, false).await;
         assert!(matches!(again, Ok(Some(_))), "a copy under the floor waited, or was not judged: {again:?}");
     }
 
@@ -2225,13 +2248,13 @@ mod relay_proto {
         const MIB: usize = 1024 * 1024;
         let gates = crate::Gates::new(true, 1 << 30, 1 << 40).with_ceiling(64 * MIB);
         let mut room = crate::Gate::default();
-        assert!(matches!(crate::admit_on_shadow(&gates, &mut room, ("r", "alice"), None, vec![text_state(MIB)], false).await, Ok(Some(_))));
+        assert!(matches!(crate::admit_on_shadow(&gates, &mut room, ("r", "alice"), None, vec![text_state(MIB)], false, false).await, Ok(Some(_))));
         assert!(room.shadow.is_some() && room.bytes > 0);
         let others = 63 * MIB;
         gates.shadow_bytes.fetch_add(others, Relaxed);
         let dropped = crate::SHADOW_CEILING_DROPS.load(Relaxed);
         assert_eq!(
-            crate::admit_on_shadow(&gates, &mut room, ("r", "alice"), None, vec![ARRAY.to_vec()], false).await,
+            crate::admit_on_shadow(&gates, &mut room, ("r", "alice"), None, vec![ARRAY.to_vec()], false, false).await,
             Ok(None),
             "judged past the ceiling"
         );
@@ -2241,11 +2264,11 @@ mod relay_proto {
         // Still past it: no new copy.
         gates.shadow_bytes.fetch_add(MIB, Relaxed);
         let mut fresh = crate::Gate::default();
-        assert_eq!(crate::admit_on_shadow(&gates, &mut fresh, ("s", "bob"), None, vec![ARRAY.to_vec()], false).await, Ok(None));
+        assert_eq!(crate::admit_on_shadow(&gates, &mut fresh, ("s", "bob"), None, vec![ARRAY.to_vec()], false, false).await, Ok(None));
         assert!(fresh.shadow.is_none() && fresh.bytes == 0);
         // Back under it, rooms are judged again.
         gates.shadow_bytes.store(0, Relaxed);
-        assert!(matches!(crate::admit_on_shadow(&gates, &mut fresh, ("s", "bob"), None, vec![ARRAY.to_vec()], false).await, Ok(Some(_))));
+        assert!(matches!(crate::admit_on_shadow(&gates, &mut fresh, ("s", "bob"), None, vec![ARRAY.to_vec()], false, false).await, Ok(Some(_))));
     }
 
     /// A copy for an attacker's room: `bytes` held, over the floor, accounted, and registered in
@@ -2280,7 +2303,7 @@ mod relay_proto {
         let big = planted_copy(&gates, "big", 76 * MIB);
         drop(closing);
         let mut gate = crate::Gate::default();
-        let judged = crate::admit_on_shadow(&gates, &mut gate, ("honest", "alice"), None, vec![text_state(MIB)], false).await;
+        let judged = crate::admit_on_shadow(&gates, &mut gate, ("honest", "alice"), None, vec![text_state(MIB)], false, false).await;
         assert!(matches!(judged, Ok(Some(_))), "{judged:?}");
         assert!(!gates.map.lock().unwrap().contains_key("closing"), "the closed room's gate stayed");
         assert_eq!(gates.shadow_bytes.load(Relaxed), 76 * MIB + gate.bytes, "the closed room's copy stayed counted");
@@ -2306,7 +2329,7 @@ mod relay_proto {
         let mut gate = crate::Gate::default();
         for _ in 0..3 {
             let before = gates.scanned.load(Relaxed);
-            let judged = crate::admit_on_shadow(&gates, &mut gate, ("honest", "alice"), None, vec![ARRAY.to_vec()], false).await;
+            let judged = crate::admit_on_shadow(&gates, &mut gate, ("honest", "alice"), None, vec![ARRAY.to_vec()], false, false).await;
             assert_eq!(judged, Ok(None), "past the ceiling, no copy is started");
             let scanned = gates.scanned.load(Relaxed) - before;
             assert!(scanned <= active.len(), "an op looked at {scanned} gates for {} copies", active.len());
@@ -2330,11 +2353,11 @@ mod relay_proto {
         gates.over_floor.fetch_add(3, Relaxed);
         let mut ordinary = crate::Gate::default();
         let who = ("ordinary", "alice");
-        let document = crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![text_state(MIB)], false).await;
+        let document = crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![text_state(MIB)], false, false).await;
         assert!(matches!(document, Ok(Some(_))), "the document was not judged: {document:?}");
         let total = gates.shadow_bytes.load(Relaxed);
         assert!(ordinary.bytes <= gates.floor && total > gates.global_cap && total < gates.ceiling, "copy {} total {total}", ordinary.bytes);
-        let edit = crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![ARRAY.to_vec()], false).await;
+        let edit = crate::admit_on_shadow(&gates, &mut ordinary, who, None, vec![ARRAY.to_vec()], false, false).await;
         assert!(matches!(edit, Ok(Some(_))), "the edit was not judged: {edit:?}");
     }
 
@@ -2350,10 +2373,10 @@ mod relay_proto {
         gates.map.lock().unwrap().insert("honest".to_owned(), std::sync::Arc::clone(&honest));
         let mut gate = honest.lock().await;
         let who = ("honest", "alice");
-        let first = crate::admit_on_shadow(&gates, &mut gate, who, None, vec![text_state(MIB)], false).await;
+        let first = crate::admit_on_shadow(&gates, &mut gate, who, None, vec![text_state(MIB)], false, false).await;
         assert!(matches!(first, Ok(Some(_))), "the honest room's document was not judged: {first:?}");
         assert!(gate.shadow.is_some(), "the honest room lost its copy");
-        let edit = crate::admit_on_shadow(&gates, &mut gate, who, None, vec![ARRAY.to_vec()], false).await;
+        let edit = crate::admit_on_shadow(&gates, &mut gate, who, None, vec![ARRAY.to_vec()], false, false).await;
         assert!(matches!(edit, Ok(Some(_))), "the honest room's edit was not judged: {edit:?}");
         let mut dropped = 0;
         for a in &attackers {
@@ -2376,7 +2399,7 @@ mod relay_proto {
             g.lock().await.last_op = Some(now);
         }
         let mut gate = crate::Gate::default();
-        let judged = crate::admit_on_shadow(&gates, &mut gate, ("honest", "alice"), None, vec![text_state(MIB)], false).await;
+        let judged = crate::admit_on_shadow(&gates, &mut gate, ("honest", "alice"), None, vec![text_state(MIB)], false, false).await;
         assert!(matches!(judged, Ok(Some(_))), "{judged:?}");
         assert!(large.lock().await.shadow.is_none(), "the largest active copy was kept");
         assert!(medium.lock().await.shadow.is_some(), "more copies went than the ceiling needs");

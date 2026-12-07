@@ -14,7 +14,10 @@
 //! the same checks before yrs sees it. A snapshot brings the seed in, and from then on the copy
 //! judges every op.
 
-use yrs::{ReadTxn, StateVector, Transact};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use yrs::{DeepObservable, ReadTxn, StateVector, Transact};
 
 use crate::replica::YReplica;
 
@@ -33,6 +36,10 @@ pub enum ShadowRefusal {
     /// It has more items than one check takes (see the `fits` module); not judged.
     #[error("the update is too large to check")]
     TooLarge,
+    /// It writes the `extras` root of a document whose family takes `extras` only from a step's
+    /// op ([`Shadow::admit_op`]), and it is not one.
+    #[error("the update writes extras outside a step")]
+    OutsideStep,
 }
 
 /// One room's copy of its document. See the [module docs](self).
@@ -47,7 +54,19 @@ pub struct Shadow {
     rebuilds: u64,
     /// Rebuilds whose base the copy could not take (see [`empty_rebuilds`](Self::empty_rebuilds)).
     empty_rebuilds: u64,
+    /// Set by the copy's `extras` observer (families in [`step_only_extras`]).
+    touched: Arc<AtomicBool>,
 }
+
+/// The families whose `extras` root only a step's op may write (lane G1 fix I6): GridCraft and
+/// DeckCraft 3 write it under the step lock and nowhere else. WordCraft is not judged here.
+#[must_use]
+pub fn step_only_extras(schema: Option<&str>) -> bool {
+    matches!(schema.map(family), Some("gridcraft/1" | "deckcraft/3"))
+}
+
+/// The key the copy's `extras` observer is registered under.
+const EXTRAS_OBSERVER: &str = "collab-shadow/extras";
 
 /// Where a [`Shadow`] stood, for [`Shadow::rollback`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +90,10 @@ fn roots(schema: Option<&str>) -> &'static [(&'static str, bool)] {
         // Version 2 adds the `extras` root (state outside the blocks, written under a step).
         // A version 1 room leaves it untyped, as before: its replicas never read it.
         Some("wordcraft/2") => &[("body", false), ("blocks", true), (crate::ydoc::EXTRAS, true)],
-        Some("gridcraft/1") => &[("meta", true), ("sheets", false), ("sheet", true), ("styles", true), ("ops", false)],
+        // GridCraft live revision 3 adds `extras` (written by exclusive steps); the earlier
+        // revisions never wrote that root, so typing it changes nothing for them.
+        Some("gridcraft/1") => &[("meta", true), ("sheets", false), ("sheet", true), ("styles", true), ("ops", false), (crate::ydoc::EXTRAS, true)],
+        Some("deckcraft/3") => &[("meta", true), ("slides", true), ("shapes", true), (crate::ydoc::EXTRAS, true)],
         _ => &[],
     }
 }
@@ -86,8 +108,12 @@ pub fn family(schema: &str) -> &str {
     }
 }
 
-fn fresh(schema: Option<&str>) -> YReplica {
+fn fresh(schema: Option<&str>, touched: &Arc<AtomicBool>) -> YReplica {
     let doc = YReplica::seed_doc();
+    if step_only_extras(schema) {
+        let flag = Arc::clone(touched);
+        doc.get_or_insert_map(crate::ydoc::EXTRAS).observe_deep(EXTRAS_OBSERVER, move |_, _| flag.store(true, Ordering::Relaxed));
+    }
     for &(name, map) in roots(schema) {
         if map {
             doc.get_or_insert_map(name);
@@ -104,8 +130,10 @@ impl Shadow {
     /// replicas cannot read it back is refused; with no schema, or an unknown one, they are not.
     #[must_use]
     pub fn new(schema: Option<&str>) -> Shadow {
+        let touched = Arc::new(AtomicBool::new(false));
         Shadow {
-            y: fresh(schema),
+            y: fresh(schema, &touched),
+            touched,
             schema: schema.map(str::to_owned),
             base: Vec::new(),
             log: Vec::new(),
@@ -125,6 +153,24 @@ impl Shadow {
     /// when it lands or waits. Refused updates leave the copy as it was.
     pub fn admit(&mut self, update: &[u8]) -> Result<(), ShadowRefusal> {
         self.admit_all(std::slice::from_ref(&update))
+    }
+
+    /// [`admit`](Self::admit) for one submitted op, `step` when it is a step's fenced op. In a
+    /// family whose `extras` only a step writes ([`step_only_extras`]), an op that is not a
+    /// step's and changes `extras` is refused ([`ShadowRefusal::OutsideStep`]) and taken back.
+    /// An op that waits in the copy (it needs something the copy lacks) is not judged.
+    pub fn admit_op(&mut self, update: &[u8], step: bool) -> Result<(), ShadowRefusal> {
+        if step || !step_only_extras(self.schema.as_deref()) {
+            return self.admit(update);
+        }
+        let mark = self.mark();
+        self.touched.store(false, Ordering::Relaxed);
+        self.admit(update)?;
+        if self.touched.swap(false, Ordering::Relaxed) {
+            self.rollback(mark);
+            return Err(ShadowRefusal::OutsideStep);
+        }
+        Ok(())
     }
 
     /// [`admit`](Self::admit) for a checkpoint snapshot from the document service: checked
@@ -269,7 +315,7 @@ impl Shadow {
     fn rebuild(&mut self) {
         self.rebuilds += 1;
         let rebuilt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut y = fresh(self.schema.as_deref());
+            let mut y = fresh(self.schema.as_deref(), &self.touched);
             if !self.base.is_empty()
                 && let Err(e) = y.apply_state(&self.base)
             {
@@ -287,7 +333,7 @@ impl Shadow {
         }));
         // Every op in the log was accepted on a copy built the same way, so this does not
         // panic; if it ever did, an empty copy judges less but never wrongly refuses.
-        self.y = rebuilt.unwrap_or_else(|_| fresh(self.schema.as_deref()));
+        self.y = rebuilt.unwrap_or_else(|_| fresh(self.schema.as_deref(), &self.touched));
     }
 
     /// The copy's full state (a test, or a measurement).
@@ -562,6 +608,50 @@ mod tests {
         old.admit(&overwrite).unwrap();
         assert!(old.admit(&text_in_extras).is_ok(), "a WordCraft 1 copy changed what it takes under extras");
         assert_eq!(old.admit(&string_in_body), Err(ShadowRefusal::Invalid), "a WordCraft 1 copy stopped refusing junk");
+    }
+
+    /// A raw yrs update from client `client`: `f` makes it on an empty document (it gets the
+    /// document; roots are taken before the transaction opens, as yrs requires).
+    fn raw_update(client: u64, f: impl FnOnce(&yrs::Doc)) -> Vec<u8> {
+        let raw = yrs::Doc::with_options(yrs::Options {
+            offset_kind: yrs::OffsetKind::Bytes,
+            ..yrs::Options::with_client_id(yrs::block::ClientID::new(client))
+        });
+        f(&raw);
+        raw.transact().encode_state_as_update_v1(&StateVector::default())
+    }
+
+    /// Lane G1 fix C3/I6: a GridCraft copy (`gridcraft/1`) and a DeckCraft 3 copy type the
+    /// `extras` map (text there is refused), and refuse an `extras` write that is not a step's
+    /// op; the same write as a step's op lands, and a cell write outside a step lands as before.
+    /// WordCraft is unchanged: its `extras` writes are not judged by who sent them.
+    #[test]
+    fn gridcraft_and_deckcraft_copies_type_extras_and_take_it_only_from_a_step() {
+        use yrs::Map;
+        let text_in_extras = raw_update(81, |d| {
+            let t = d.get_or_insert_text(crate::ydoc::EXTRAS);
+            yrs::Text::insert(&t, &mut yrs::Transact::transact_mut(d), 0, "junk");
+        });
+        let value_in_extras = raw_update(82, |d| {
+            let m = d.get_or_insert_map(crate::ydoc::EXTRAS);
+            m.insert(&mut yrs::Transact::transact_mut(d), "wb/names", yrs::Any::from("{}"));
+        });
+        let meta_write = raw_update(83, |d| {
+            let m = d.get_or_insert_map("meta");
+            m.insert(&mut yrs::Transact::transact_mut(d), "rw/bob", yrs::Any::from("x"));
+        });
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_b"] {
+            assert_eq!(Shadow::new(Some(schema)).admit_op(&text_in_extras, true), Err(ShadowRefusal::Invalid), "{schema}: text in extras");
+            let mut copy = Shadow::new(Some(schema));
+            assert_eq!(copy.admit_op(&value_in_extras, false), Err(ShadowRefusal::OutsideStep), "{schema}: extras outside a step");
+            assert!(copy.state().len() <= Shadow::new(Some(schema)).state().len(), "{schema}: the refused write was taken back");
+            assert_eq!(copy.admit_op(&meta_write, false), Ok(()), "{schema}: an ordinary write outside a step");
+            assert_eq!(copy.admit_op(&value_in_extras, true), Ok(()), "{schema}: the same write as a step's op");
+        }
+        // WordCraft keeps what it had: extras typed, but not judged by who wrote it.
+        assert_eq!(Shadow::new(Some("wordcraft/2_x3")).admit_op(&value_in_extras, false), Ok(()));
+        // Older GridCraft and DeckCraft families stay as they were.
+        assert_eq!(Shadow::new(Some("deckcraft/2_b")).admit_op(&value_in_extras, false), Ok(()));
     }
 
     #[test]

@@ -1572,6 +1572,38 @@ mod tests {
         assert_eq!(r.step_reason(false), Some(craft_collab::proto::REASON_OFF));
     }
 
+    /// GridCraft and DeckCraft rooms are strict too (lane G1 fix C3): an editor on an older build
+    /// of the same family (`gridcraft/1_r2_*` beside `_r3_*`) is admitted and edits, but steps are
+    /// off (`old_peer`) while it is there; a saver of another build is no saver for steps.
+    #[test]
+    fn gridcraft_and_deckcraft_rooms_need_one_full_schema_for_steps() {
+        use crate::steps::StepMember;
+        let reason_old = Some(craft_collab::proto::REASON_OLD_PEER);
+        let able = StepMember { steps: true, schema: true, ..StepMember::default() };
+        let svc = StepMember { saver: true, service: true, steps: false, schema: true };
+        for (new, old) in [("gridcraft/1_r3_b1", "gridcraft/1_r2_b0"), ("deckcraft/3_b1", "deckcraft/3_b0")] {
+            let mut r = Room::default();
+            let join = |r: &mut Room, id: &str, conn: &str, uid: &str, m: StepMember, schema: Option<&str>| {
+                r.check_schema(schema).unwrap();
+                r.join_as(Peer { uid: uid.to_owned(), ..peer(id) }, conn).unwrap();
+                r.pin_schema(schema);
+                r.set_step_member(id, conn, m);
+                r.set_conn_schema(conn, schema);
+            };
+            join(&mut r, "svc", "s", "craft_office", svc, Some(new));
+            join(&mut r, "alice", "a", "alice", able, Some(new));
+            assert_eq!(r.step_reason(true), None, "{new}: one build everywhere");
+            // An older build that names `steps` all the same (or not at all) is still let in.
+            join(&mut r, "bob", "b", "bob", able, Some(old));
+            assert_eq!(r.step_reason(true), reason_old, "{new}: {old} beside it");
+            r.leave_as("bob", "b").unwrap();
+            assert_eq!(r.step_reason(true), None, "{new}: the older build left");
+            r.leave_as("svc", "s").unwrap();
+            join(&mut r, "svc", "s2", "craft_office", svc, Some(old));
+            assert_eq!(r.step_reason(true), reason_old, "{new}: a saver of another build");
+        }
+    }
+
     /// A room's step terms follow who is in it: no saver, then an older editor, then open; a
     /// member leaving takes its part with it.
     #[test]

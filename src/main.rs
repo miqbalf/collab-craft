@@ -673,6 +673,7 @@ async fn admit_on_shadow(
     schema: Option<String>,
     updates: Vec<Vec<u8>>,
     state: bool,
+    step: bool,
 ) -> Result<Option<Mark>, ShadowStop> {
     use std::sync::atomic::Ordering::Relaxed;
     let now = std::time::Instant::now();
@@ -720,7 +721,9 @@ async fn admit_on_shadow(
             return (None, Ok(()), None, 0);
         }
         let (mark, before) = (shadow.mark(), shadow.rebuilds());
-        let admitted = if state { shadow.admit_state(&update) } else { shadow.admit(&update) };
+        // A step's op may write `extras`; in GridCraft and DeckCraft 3 nothing else may
+        // (`Shadow::admit_op`, lane G1 fix I6).
+        let admitted = if state { shadow.admit_state(&update) } else { shadow.admit_op(&update, step) };
         let verdict = admitted.map_err(|r| if r == ShadowRefusal::TooLarge { ShadowStop::TooLarge } else { ShadowStop::Refused(r) });
         let cost = shadow.rebuilds() - before;
         (Some(shadow), verdict, Some(mark), cost)
@@ -2102,7 +2105,7 @@ async fn order_submit(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims, m
         // Refused by the room below, with its own message; the copy is not asked.
         if room_says.is_ok() {
             let state = is_snapshot(&msg.command, &msg.params);
-            match admit_on_shadow(&relay.gates, &mut ordered, (&claims.rm, &claims.uid), schema, updates, state).await {
+            match admit_on_shadow(&relay.gates, &mut ordered, (&claims.rm, &claims.uid), schema, updates, state, step_token.is_some()).await {
                 Ok(m) => mark = m,
                 Err(stop) => {
                     drop(ordered);
