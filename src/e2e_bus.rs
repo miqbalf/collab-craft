@@ -519,3 +519,22 @@ async fn a_counter_trailing_a_live_room_does_not_lift_it() {
     a.close().await;
     b.close().await;
 }
+
+/// Round 3: whether a room holds step content is kept in Valkey with the room's TTL, so a
+/// relay that restarts (and a room it creates again) still refuses an editor from before steps,
+/// also after a step that wrote no `extras` (GridCraft Subtotal or Group, DeckCraft shapes).
+#[tokio::test]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn a_room_s_step_content_mark_outlives_the_relay() {
+    let url = std::env::var("REVIEW_VALKEY_URL").expect("REVIEW_VALKEY_URL");
+    let room = unique_room("stepped");
+    let mut bus = crate::bus::Bus::connect(&url).await.expect("valkey");
+    assert!(!bus.is_stepped(&room).await.unwrap(), "a room nobody stepped in");
+    bus.mark_stepped(&room).await.unwrap();
+    // Another connection, as a restarted relay has.
+    let mut again = crate::bus::Bus::connect(&url).await.expect("valkey");
+    assert!(again.is_stepped(&room).await.unwrap(), "the mark is read back after a restart");
+    assert!(!again.is_stepped(&unique_room("other")).await.unwrap(), "only that room");
+    let ttl = again.stepped_ttl(&room).await.unwrap();
+    assert!(ttl > 0 && ttl <= crate::bus::SEQ_TTL.as_secs() as i64, "the mark has the room's TTL: {ttl}");
+}

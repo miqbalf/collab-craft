@@ -61,7 +61,7 @@ pub const MAX_SEQ_CLAIM: u64 = MAX_SEQ_FLOOR - SEQ_RAISE_MARGIN;
 ///
 /// Long, because losing it is worse than keeping it. See [`Bus::next_seq`] for
 /// why, and for the reseed that makes expiry survivable anyway.
-const SEQ_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const SEQ_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How long a scope lock survives without a refresh.
 ///
@@ -324,6 +324,31 @@ impl Bus {
         info.lines().find_map(|line| line.strip_prefix("run_id:")).map(|id| id.trim().to_owned()).ok_or_else(|| {
             BusError::Redis(redis::RedisError::from(std::io::Error::new(std::io::ErrorKind::InvalidData, "INFO server names no run_id")))
         })
+    }
+
+    /// Notes that `room` holds step content (a step's op was ordered in it), for as long as its
+    /// sequence lives ([`SEQ_TTL`]): a relay that restarts, and so creates the room again,
+    /// still refuses an editor from before steps (round 3 of lane G1).
+    pub async fn mark_stepped(&mut self, room: &str) -> Result<(), BusError> {
+        let key = format!("{PREFIX}:doc:{}:stepped", encode_key(room));
+        match self.conn.set_ex::<_, _, ()>(&key, 1, SEQ_TTL.as_secs()).await {
+            Ok(()) => Ok(()),
+            Err(e) if is_readonly(&e) => Err(BusError::ReadOnlyReplica),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether [`Bus::mark_stepped`] noted `room` (and its mark has not run out).
+    pub async fn is_stepped(&mut self, room: &str) -> Result<bool, BusError> {
+        let key = format!("{PREFIX}:doc:{}:stepped", encode_key(room));
+        Ok(self.conn.exists::<_, bool>(&key).await?)
+    }
+
+    /// Seconds left of `room`'s step mark (a test reads it).
+    #[cfg(test)]
+    pub async fn stepped_ttl(&mut self, room: &str) -> Result<i64, BusError> {
+        let key = format!("{PREFIX}:doc:{}:stepped", encode_key(room));
+        Ok(self.conn.ttl::<_, i64>(&key).await?)
     }
 
     /// Mark the room as last rebuilt under another Valkey run, as a Valkey restart does, for a

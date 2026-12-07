@@ -1597,6 +1597,10 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     // either in this replay (and maybe broadcast again, which the client drops by its
     // sequence) or broadcast after this socket joined and was sent `joined`. None is lost,
     // none lands twice. The global rooms lock is released before anything is serialised.
+    // A room that held step content before this relay started (round 3): its mark is in Valkey.
+    // Read only for an editor that does not take part in steps, the one join it can refuse (the
+    // room's family decides in `check_step_content`); an unreadable mark admits as before.
+    let kept_mark = if claims.may_edit() && !caps.steps() { relay.bus.lock().await.is_stepped(&claims.rm).await.unwrap_or(false) } else { false };
     let gate = relay.gate(&room_key);
     let ordered = gate.lock().await;
     let mut rooms = relay.rooms.lock().await;
@@ -1618,10 +1622,10 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         let peer = Peer { peer: peer_id.clone(), display: claims.dsp.clone(), may_edit: claims.may_edit(), uid: claims.uid.clone() };
         let schema = handshake.schema.as_deref();
         // A room that holds step content refuses an editor from before steps (round 2).
-        let copy_has = ordered.shadow.as_ref().is_some_and(Shadow::holds_step_content);
+        let copy_has = kept_mark || ordered.shadow.as_ref().is_some_and(Shadow::holds_step_content);
         let joined = match room
             .check_schema(schema)
-            .and_then(|()| room.check_step_content(claims.may_edit(), &member, copy_has))
+            .and_then(|()| room.check_step_content(claims.may_edit(), &member, copy_has, schema))
             .and_then(|()| room.join_as(peer, &socket.id.to_string()))
         {
             Ok(()) => {
@@ -2212,6 +2216,7 @@ async fn order_submit(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims, m
     };
 
     let step_bytes = step_token.map(|_| decoded_bytes(&msg.params));
+    let mut keep_mark = false;
     let (outcome, stepped) = {
         let mut rooms = relay.rooms.lock().await;
         let room = relay.room(&mut rooms, &claims.rm);
@@ -2234,6 +2239,7 @@ async fn order_submit(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims, m
                 op.step = Some(token);
                 room.stamp_step(seq, token);
                 room.mark_stepped();
+                keep_mark = craft_collab::shadow::gates_old_editors(room.schema());
                 let grant = room.end_step(Some(&claims.pid), Some(token));
                 (Ok(op), grant)
             }
@@ -2242,6 +2248,14 @@ async fn order_submit(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims, m
     };
     if outcome.is_err() {
         unadmit(&relay.gates, &mut ordered, mark).await;
+    }
+    // The room's step-content mark outlives this relay (round 3): a restart still refuses an
+    // editor from before steps. Kept with the sequence's TTL; a failed write is logged only.
+    if keep_mark
+        && outcome.is_ok()
+        && let Err(e) = relay.bus.lock().await.mark_stepped(&claims.rm).await
+    {
+        tracing::warn!(error = %e, room = %claims.rm, "could not keep the room's step mark in Valkey");
     }
     // The relay gives the step back itself, still under the gate. Should the bus not answer, the
     // grant stays in the room marked done (nothing more is ordered under it), and its timer

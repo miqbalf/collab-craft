@@ -1141,8 +1141,11 @@ impl Room {
     /// op was ordered here), an editor that did not name `steps` (or no schema) is refused with
     /// [`Refusal::Update`]. A viewer and the document service are never refused this way, a
     /// room without step content admits as before, and WordCraft is unchanged.
-    pub fn check_step_content(&self, may_edit: bool, member: &crate::steps::StepMember, copy_has: bool) -> Result<(), Refusal> {
-        let gated = craft_collab::shadow::gates_old_editors(self.schema.as_deref());
+    ///
+    /// The family is the room's pin, or before the room is pinned (a room a restarted relay
+    /// creates again, with this join first) the joiner's own (`asked`).
+    pub fn check_step_content(&self, may_edit: bool, member: &crate::steps::StepMember, copy_has: bool, asked: Option<&str>) -> Result<(), Refusal> {
+        let gated = craft_collab::shadow::gates_old_editors(self.schema.as_deref().or(asked));
         if gated && (self.stepped || copy_has) && may_edit && !member.service && !(member.steps && member.schema) {
             return Err(Refusal::Update);
         }
@@ -1648,22 +1651,27 @@ mod tests {
         for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3", "pdfcraft/1_b"] {
             let mut r = Room::default();
             r.pin_schema(Some(schema));
-            assert_eq!(r.check_step_content(true, &old, false), Ok(()), "{schema}: no step content yet");
+            assert_eq!(r.check_step_content(true, &old, false, None), Ok(()), "{schema}: no step content yet");
             r.mark_stepped();
-            assert_eq!(r.check_step_content(true, &old, false), refused, "{schema}: an editor from before steps");
-            assert_eq!(r.check_step_content(true, &StepMember { schema: false, ..old }, false), refused, "{schema}: no schema at all");
-            assert_eq!(r.check_step_content(false, &old, false), Ok(()), "{schema}: a viewer");
-            assert_eq!(r.check_step_content(true, &svc_old, false), Ok(()), "{schema}: the document service");
-            assert_eq!(r.check_step_content(true, &able, false), Ok(()), "{schema}: a step-capable editor");
+            assert_eq!(r.check_step_content(true, &old, false, None), refused, "{schema}: an editor from before steps");
+            assert_eq!(r.check_step_content(true, &StepMember { schema: false, ..old }, false, None), refused, "{schema}: no schema at all");
+            assert_eq!(r.check_step_content(false, &old, false, None), Ok(()), "{schema}: a viewer");
+            assert_eq!(r.check_step_content(true, &svc_old, false, None), Ok(()), "{schema}: the document service");
+            assert_eq!(r.check_step_content(true, &able, false, None), Ok(()), "{schema}: a step-capable editor");
             // Content the relay's copy holds counts as much as a step it ordered.
             let mut fresh = Room::default();
             fresh.pin_schema(Some(schema));
-            assert_eq!(fresh.check_step_content(true, &old, true), refused, "{schema}: content in the copy");
+            assert_eq!(fresh.check_step_content(true, &old, true, None), refused, "{schema}: content in the copy");
+            // Round 3: a room a restarted relay creates again is not pinned yet when an older
+            // editor is the first to join; the mark kept in Valkey and its own schema decide.
+            let unpinned = Room::default();
+            assert_eq!(unpinned.check_step_content(true, &old, true, Some(schema)), refused, "{schema}: first join after a restart");
+            assert_eq!(unpinned.check_step_content(true, &old, false, Some(schema)), Ok(()), "{schema}: no mark, no content");
         }
         let mut word = Room::default();
         word.pin_schema(Some("wordcraft/2_x3"));
         word.mark_stepped();
-        assert_eq!(word.check_step_content(true, &old, true), Ok(()), "WordCraft is unchanged");
+        assert_eq!(word.check_step_content(true, &old, true, None), Ok(()), "WordCraft is unchanged");
         assert_eq!(
             Refusal::Update.detail(),
             "This file was changed with a newer udinCraft. Update udinCraft to edit it live.",
