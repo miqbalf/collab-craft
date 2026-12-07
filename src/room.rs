@@ -176,7 +176,14 @@ pub enum Refusal {
     NotTheSaver,
     /// The join named another replica schema than the one the room is pinned to.
     Schema { pinned: String },
+    /// An editor that does not take part in steps joined a room that holds step content (round
+    /// 2): it would neither see nor keep what steps made. Told with the update text.
+    Update,
 }
+
+/// The words an older client shows, as they are, when a room that holds step content refuses
+/// it (sent with the `schema` code, which every client treats as final for this build).
+pub const UPDATE_TEXT: &str = "This file was changed with a newer udinCraft. Update udinCraft to edit it live.";
 
 impl Refusal {
     pub fn detail(&self) -> String {
@@ -196,6 +203,7 @@ impl Refusal {
             Refusal::Schema { pinned } => {
                 format!("this file is being edited live by another app or version ({pinned}); reopen it once that session has ended")
             }
+            Refusal::Update => UPDATE_TEXT.to_owned(),
         }
     }
 }
@@ -444,6 +452,8 @@ pub struct Room {
     /// The replica schema the first join that named one named (`"wordcraft/1"`), kept while the
     /// room lives. See [`Room::check_schema`].
     schema: Option<String>,
+    /// A step's op was ordered in this room while it lived ([`Room::check_step_content`]).
+    stepped: bool,
     /// connection -> its peer id and its part in exclusive steps ([`crate::steps::StepMember`]),
     /// from that connection's handshake. Kept per connection, so an older connection of the
     /// same peer is judged too; gone with the connection.
@@ -1121,6 +1131,24 @@ impl Room {
     }
 
     /// Mark the op ordered at `seq` as the step under `token`, in the history a joiner replays.
+    /// The room now holds step content (a step's op was ordered in it).
+    pub fn mark_stepped(&mut self) {
+        self.stepped = true;
+    }
+
+    /// Round 2 (owner decision: refuse and ask to update): in a GridCraft, DeckCraft 3 or
+    /// PdfCraft room that holds step content (`copy_has`: the relay's copy says so; or a step
+    /// op was ordered here), an editor that did not name `steps` (or no schema) is refused with
+    /// [`Refusal::Update`]. A viewer and the document service are never refused this way, a
+    /// room without step content admits as before, and WordCraft is unchanged.
+    pub fn check_step_content(&self, may_edit: bool, member: &crate::steps::StepMember, copy_has: bool) -> Result<(), Refusal> {
+        let gated = craft_collab::shadow::gates_old_editors(self.schema.as_deref());
+        if gated && (self.stepped || copy_has) && may_edit && !member.service && !(member.steps && member.schema) {
+            return Err(Refusal::Update);
+        }
+        Ok(())
+    }
+
     pub fn stamp_step(&mut self, seq: u64, token: u64) {
         if let Some(op) = self.history.iter_mut().rev().find(|op| op.seq == seq) {
             op.step = Some(token);
@@ -1602,6 +1630,45 @@ mod tests {
             join(&mut r, "svc", "s2", "craft_office", svc, Some(old));
             assert_eq!(r.step_reason(true), reason_old, "{new}: a saver of another build");
         }
+    }
+
+    /// Round 2 (owner: refuse and ask to update): once a GridCraft, DeckCraft 3 or PdfCraft room
+    /// holds step content (a step op was ordered, or the relay's copy holds `extras` / the
+    /// `doc` base), an editor that does not take part in steps is refused at the join with the
+    /// update text. A viewer, the document service (with or without `step`) and editors that
+    /// name `steps` still join; a room without step content admits everyone; WordCraft is
+    /// unchanged.
+    #[test]
+    fn a_stepped_room_refuses_an_editor_from_before_steps() {
+        use crate::steps::StepMember;
+        let able = StepMember { steps: true, schema: true, ..StepMember::default() };
+        let old = StepMember { steps: false, schema: true, ..StepMember::default() };
+        let svc_old = StepMember { saver: false, service: true, steps: false, schema: true };
+        let refused = Err(Refusal::Update);
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3", "pdfcraft/1_b"] {
+            let mut r = Room::default();
+            r.pin_schema(Some(schema));
+            assert_eq!(r.check_step_content(true, &old, false), Ok(()), "{schema}: no step content yet");
+            r.mark_stepped();
+            assert_eq!(r.check_step_content(true, &old, false), refused, "{schema}: an editor from before steps");
+            assert_eq!(r.check_step_content(true, &StepMember { schema: false, ..old }, false), refused, "{schema}: no schema at all");
+            assert_eq!(r.check_step_content(false, &old, false), Ok(()), "{schema}: a viewer");
+            assert_eq!(r.check_step_content(true, &svc_old, false), Ok(()), "{schema}: the document service");
+            assert_eq!(r.check_step_content(true, &able, false), Ok(()), "{schema}: a step-capable editor");
+            // Content the relay's copy holds counts as much as a step it ordered.
+            let mut fresh = Room::default();
+            fresh.pin_schema(Some(schema));
+            assert_eq!(fresh.check_step_content(true, &old, true), refused, "{schema}: content in the copy");
+        }
+        let mut word = Room::default();
+        word.pin_schema(Some("wordcraft/2_x3"));
+        word.mark_stepped();
+        assert_eq!(word.check_step_content(true, &old, true), Ok(()), "WordCraft is unchanged");
+        assert_eq!(
+            Refusal::Update.detail(),
+            "This file was changed with a newer udinCraft. Update udinCraft to edit it live.",
+            "the text an older client shows as it is"
+        );
     }
 
     /// A room's step terms follow who is in it: no saver, then an older editor, then open; a

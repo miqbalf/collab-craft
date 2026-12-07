@@ -67,6 +67,13 @@ pub fn step_only_extras(schema: Option<&str>) -> bool {
     matches!(schema.map(family), Some("gridcraft/1"))
 }
 
+/// The families whose rooms, once they hold step content, refuse an editor that does not take
+/// part in steps (round 2, owner: refuse and ask to update): GridCraft, DeckCraft 3, PdfCraft.
+#[must_use]
+pub fn gates_old_editors(schema: Option<&str>) -> bool {
+    matches!(schema.map(family), Some("gridcraft/1" | "deckcraft/3" | "pdfcraft/1"))
+}
+
 /// The key the copy's `extras` observer is registered under.
 const EXTRAS_OBSERVER: &str = "collab-shadow/extras";
 
@@ -166,13 +173,30 @@ impl Shadow {
             return self.admit(update);
         }
         let mark = self.mark();
+        // Ops waiting in the copy (a step op that needs an earlier op of its author) may land
+        // with this one: what changed `extras` then cannot be told apart, and the op is let
+        // through rather than wrongly refused (review N1).
+        let waiting = self.y.is_waiting();
         self.touched.store(false, Ordering::Relaxed);
         self.admit(update)?;
-        if self.touched.swap(false, Ordering::Relaxed) {
+        if self.touched.swap(false, Ordering::Relaxed) && !waiting {
             self.rollback(mark);
             return Err(ShadowRefusal::OutsideStep);
         }
         Ok(())
+    }
+
+    /// Whether the document holds content only a step writes: GridCraft's and DeckCraft 3's
+    /// `extras` entries, PdfCraft's `doc` base. Read only: nothing is created.
+    #[must_use]
+    pub fn holds_step_content(&self) -> bool {
+        use yrs::Map;
+        let txn = self.y.doc().transact();
+        match self.schema.as_deref().map(family) {
+            Some("gridcraft/1" | "deckcraft/3") => txn.get_map(crate::ydoc::EXTRAS).is_some_and(|m| m.len(&txn) > 0),
+            Some("pdfcraft/1") => txn.get_map("doc").is_some_and(|m| m.contains_key(&txn, "base")),
+            _ => false,
+        }
     }
 
     /// [`admit`](Self::admit) for a checkpoint snapshot from the document service: checked
@@ -657,6 +681,59 @@ mod tests {
         assert_eq!(Shadow::new(Some("wordcraft/2_x3")).admit_op(&value_in_extras, false), Ok(()));
         // Older GridCraft and DeckCraft families stay as they were.
         assert_eq!(Shadow::new(Some("deckcraft/2_b")).admit_op(&value_in_extras, false), Ok(()));
+    }
+
+    /// Round 2: the copy says when the room holds content only a step writes: GridCraft and
+    /// DeckCraft 3 `extras`, PdfCraft's `doc` base. WordCraft and an empty copy hold none.
+    #[test]
+    fn the_copy_says_when_the_room_holds_step_content() {
+        use yrs::Map;
+        let extras = raw_update(84, |d| {
+            let m = d.get_or_insert_map(crate::ydoc::EXTRAS);
+            m.insert(&mut yrs::Transact::transact_mut(d), "wb/names", yrs::Any::from("{}"));
+        });
+        let base = raw_update(85, |d| {
+            let m = d.get_or_insert_map("doc");
+            m.insert(&mut yrs::Transact::transact_mut(d), "base", yrs::MapPrelim::default());
+        });
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3"] {
+            let mut copy = Shadow::new(Some(schema));
+            assert!(!copy.holds_step_content(), "{schema}: empty");
+            copy.admit_op(&extras, true).unwrap();
+            assert!(copy.holds_step_content(), "{schema}: extras");
+        }
+        let mut pdf = Shadow::new(Some("pdfcraft/1_b"));
+        assert!(!pdf.holds_step_content());
+        pdf.admit_op(&base, true).unwrap();
+        assert!(pdf.holds_step_content(), "pdfcraft: a base swapped by a step");
+        let mut word = Shadow::new(Some("wordcraft/2_x3"));
+        word.admit_op(&extras, true).unwrap();
+        assert!(!word.holds_step_content(), "WordCraft unchanged");
+    }
+
+    /// Review N1: a step op that waits in the copy (it needs an earlier op of its author) and
+    /// lands when that op arrives must not get the earlier, ordinary op refused as writing
+    /// `extras` outside a step. A step update resent as an ordinary op is still refused.
+    #[test]
+    fn a_waiting_step_op_does_not_get_a_later_ordinary_op_refused() {
+        use yrs::{Map, ReadTxn};
+        let raw = yrs::Doc::with_options(yrs::Options {
+            offset_kind: yrs::OffsetKind::Bytes,
+            ..yrs::Options::with_client_id(yrs::block::ClientID::new(86))
+        });
+        let (meta, extras) = (raw.get_or_insert_map("meta"), raw.get_or_insert_map(crate::ydoc::EXTRAS));
+        meta.insert(&mut yrs::Transact::transact_mut(&raw), "rw/alice", yrs::Any::from("x"));
+        let after_first = yrs::Transact::transact(&raw).state_vector();
+        let first = yrs::Transact::transact(&raw).encode_state_as_update_v1(&StateVector::default());
+        extras.insert(&mut yrs::Transact::transact_mut(&raw), "wb/names", yrs::Any::from("{}"));
+        let step = yrs::Transact::transact(&raw).encode_state_as_update_v1(&after_first);
+        let mut copy = Shadow::new(Some("gridcraft/1_r3_b"));
+        assert_eq!(copy.admit_op(&step, true), Ok(()), "the step op waits for its author's first op");
+        assert_eq!(copy.admit_op(&first, false), Ok(()), "the ordinary op that lets it land is not refused");
+        assert!(copy.holds_step_content());
+        let mut again = Shadow::new(Some("gridcraft/1_r3_b"));
+        again.admit_op(&first, false).unwrap();
+        assert_eq!(again.admit_op(&step, false), Err(ShadowRefusal::OutsideStep), "a step update resent as an ordinary op");
     }
 
     #[test]

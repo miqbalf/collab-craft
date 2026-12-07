@@ -1617,7 +1617,13 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         };
         let peer = Peer { peer: peer_id.clone(), display: claims.dsp.clone(), may_edit: claims.may_edit(), uid: claims.uid.clone() };
         let schema = handshake.schema.as_deref();
-        let joined = match room.check_schema(schema).and_then(|()| room.join_as(peer, &socket.id.to_string())) {
+        // A room that holds step content refuses an editor from before steps (round 2).
+        let copy_has = ordered.shadow.as_ref().is_some_and(Shadow::holds_step_content);
+        let joined = match room
+            .check_schema(schema)
+            .and_then(|()| room.check_step_content(claims.may_edit(), &member, copy_has))
+            .and_then(|()| room.join_as(peer, &socket.id.to_string()))
+        {
             Ok(()) => {
                 room.pin_schema(schema);
                 room.set_step_member(&peer_id, &socket.id.to_string(), member);
@@ -1671,7 +1677,10 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         Ok(joined) => joined,
         Err(refusal) => {
             drop(ordered);
-            let code = if matches!(refusal, Refusal::Schema { .. }) {
+            let code = if matches!(refusal, Refusal::Update) {
+                tracing::warn!(room = %room_key, "refusing an editor from before steps: the room holds step content");
+                CODE_SCHEMA
+            } else if matches!(refusal, Refusal::Schema { .. }) {
                 tracing::warn!(room = %room_key, "refusing a peer: it edits with another replica schema than the room's");
                 CODE_SCHEMA
             } else {
@@ -2224,6 +2233,7 @@ async fn order_submit(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims, m
             (Ok(mut op), Some(token)) => {
                 op.step = Some(token);
                 room.stamp_step(seq, token);
+                room.mark_stepped();
                 let grant = room.end_step(Some(&claims.pid), Some(token));
                 (Ok(op), grant)
             }
