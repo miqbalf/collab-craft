@@ -66,6 +66,8 @@ mod e2e_bus;
 #[cfg(test)]
 mod e2e_fixwave;
 #[cfg(test)]
+mod e2e_ghost;
+#[cfg(test)]
 mod e2e_locks;
 #[cfg(test)]
 mod e2e_reconnect;
@@ -1065,13 +1067,46 @@ struct SavedMsg {
     seq: u64,
 }
 
-/// Stashed on a socket once it has actually reached `Room::join`.
+/// Where a socket is between its connect and its leave: who owns taking it out of its room.
 ///
-/// See the comment where it is inserted, in `on_connect`, and where it is read, in
-/// `on_disconnect`. `Clone` because `Extensions::insert`/`get` require it, not because a copy
-/// of this ever means anything beyond its own presence.
-#[derive(Clone)]
-struct JoinedRoom;
+/// The join and the disconnect race. `on_disconnect` is registered at the top of `on_connect`,
+/// before the bus calls, and Socket.IO runs it as its own task as soon as the link closes,
+/// which can be while `on_connect` is still awaiting the bus (prod 2026-12-08: a worker socket
+/// dropped about 2 ms after its connect). A disconnect that came before the join found nothing
+/// to release, and the join that went on after it then counted a closed socket into the room
+/// for good: its `peer left` never came, and enough of them refused every join as full.
+///
+/// So the state is one atomic, and exactly one side does the leave:
+///
+/// * `on_connect` moves it from pending to joined right after `Room::join_as`. If the
+///   disconnect closed it first, the join is the one that takes the socket out again.
+/// * `on_disconnect` moves it to closed. Only when it was joined does the disconnect leave;
+///   a socket refused before the join was never counted and must not call `Room::leave_as`.
+/// * A socket that closed before `on_disconnect` was even registered gets no disconnect at
+///   all: `on_connect` finds it no longer connected and closes it itself, through the same
+///   swap, so a disconnect that does run as well cannot leave a second time.
+///
+/// Shared (`Arc`) because `Extensions::get` hands out clones.
+#[derive(Clone, Default)]
+struct Membership(Arc<std::sync::atomic::AtomicU8>);
+
+impl Membership {
+    const PENDING: u8 = 0;
+    const JOINED: u8 = 1;
+    const CLOSED: u8 = 2;
+
+    /// Record the join. False when the socket was closed first: the caller then owns the leave.
+    fn join(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.compare_exchange(Self::PENDING, Self::JOINED, SeqCst, SeqCst).is_ok()
+    }
+
+    /// Record the close. True when the socket was joined: the caller then owns the leave, and
+    /// nobody else ever will.
+    fn close(&self) -> bool {
+        self.0.swap(Self::CLOSED, std::sync::atomic::Ordering::SeqCst) == Self::JOINED
+    }
+}
 
 #[derive(Debug, Serialize)]
 struct JoinedMsg<'a> {
@@ -1482,6 +1517,8 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     socket.extensions.insert(caps.clone());
     socket.extensions.insert(StageQueue::default());
     socket.extensions.insert(LockQueue::default());
+    let membership = Membership::default();
+    socket.extensions.insert(membership.clone());
     socket.on("submit", on_submit);
     socket.on("stage_part", on_stage_part);
     socket.on("commit", on_commit);
@@ -1606,6 +1643,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
     let mut rooms = relay.rooms.lock().await;
     let service = saved_allowed(&claims, &relay.service_uid);
     let member = steps::StepMember { steps: caps.steps(), saver: service && caps.saves_steps(), service, schema: handshake.schema.is_some() };
+    let mut open = false;
     let (joined, lifted) = {
         let room = relay.room(&mut rooms, &room_key);
         let steps_before = room.step_reason(relay.steps.on);
@@ -1629,6 +1667,9 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
             .and_then(|()| room.join_as(peer, &socket.id.to_string()))
         {
             Ok(()) => {
+                // First, with nothing between it and the join that could unwind: from here a
+                // disconnect leaves (see `Membership`). False when it already closed the socket.
+                open = membership.join();
                 room.pin_schema(schema);
                 room.set_step_member(&peer_id, &socket.id.to_string(), member);
                 room.set_conn_schema(&socket.id.to_string(), schema);
@@ -1697,17 +1738,9 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         }
     };
 
-    // Mark this socket as having actually reached `Room::join`. `on_disconnect` is registered
-    // near the top of this function, well before the bus calls that can still refuse the
-    // connection (`next_space`, above). A socket disconnected for one of those reasons never
-    // joined the room at all, and without this marker its disconnect would still call
-    // `Room::leave` for its peer id, which can evict a different, live connection sharing that
-    // id and drop its locks.
-    socket.extensions.insert(JoinedRoom);
-
     // The grant a join ended (review I-2) is given back and announced before anything below that
-    // can return early (a socket that cannot take its catch-up), or the holder would keep a lease
-    // the room no longer knows until it ran out (R2-M1).
+    // can return early (a socket that cannot take its catch-up, or one that closed during the
+    // join), or the holder would keep a lease the room no longer knows until it ran out (R2-M1).
     if let Some(grant) = ended {
         let released = relay.bus.lock().await.release_fenced(&claims.rm, STEP_SCOPE, &grant.holder, grant.token).await;
         if let Err(e) = released {
@@ -1719,6 +1752,19 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
             "lock_released",
             &serde_json::json!({ "doc": room_name, "scope": STEP_SCOPE, "reason": "timeout", "token": grant.token }),
         );
+    }
+
+    // A socket that closed while it was joining is taken out again here (see `Membership`):
+    // either its disconnect ran before the join and left nothing, or it closed before
+    // `on_disconnect` was registered and gets none. Whichever side flips the state owns the
+    // leave, so it happens once. The gate goes first: the leave may take it.
+    if !open || !socket.connected() {
+        drop(ordered);
+        if !open || membership.close() {
+            tracing::info!(peer = %peer_id, room = %room_key, "a socket closed during its join; taking it out of the room");
+            leave_room(&socket, &relay, &claims).await;
+        }
+        return;
     }
 
     let _ = socket.emit(
@@ -1779,6 +1825,14 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         return;
     }
     socket.join(room_name.clone());
+    if !socket.connected() {
+        // Closed since the check above: its disconnect leaves the room (it is joined), but
+        // Socket.IO may already have dropped the socket from its broadcast rooms, and this join
+        // would then outlive it there.
+        socket.leave(room_name.clone());
+        drop(ordered);
+        return;
+    }
     drop(ordered);
 
     if lifted {
@@ -3254,13 +3308,20 @@ async fn on_saved(socket: SocketRef, Data(msg): Data<SavedMsg>, State(relay): St
 
 async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
     let Some(claims) = socket.extensions.get::<Claims>() else { return };
-    // This socket never reached `Room::join` (refused at `next_space`, or the room was full),
-    // so it was never counted into the room and has nothing to release. Calling `Room::leave`
-    // anyway would still find the live connection sharing this peer id and evict it, taking
-    // its locks with it.
-    if socket.extensions.get::<JoinedRoom>().is_none() {
+    // Only a socket that reached `Room::join_as` leaves, and only once (see `Membership`). One
+    // refused before it (at `next_space`, or the room was full) was never counted into the
+    // room and has nothing to release. One still on its way there is taken out by its join,
+    // which finds it closed.
+    if !socket.extensions.get::<Membership>().is_some_and(|m| m.close()) {
         return;
     }
+    leave_room(&socket, &relay, &claims).await;
+}
+
+/// Take a joined socket out of its room: its connection, and the peer with its locks and step
+/// once its last connection goes. Called once per socket, by whichever of `on_disconnect` and
+/// `on_connect` owns the leave (see `Membership`).
+async fn leave_room(socket: &SocketRef, relay: &Arc<Relay>, claims: &Claims) {
     let room_name = claims.room();
 
     let conn = socket.id.to_string();
@@ -3305,7 +3366,7 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
             // in Valkey, so a later peer continues from where this one left off rather than
             // starting again at 1, but a joiner after the drop finds the history gone.
             let mark = room.idle_mark();
-            let (relay, key) = (Arc::clone(&relay), claims.rm.clone());
+            let (relay, key) = (Arc::clone(relay), claims.rm.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(relay.room_grace).await;
                 let mut rooms = relay.rooms.lock().await;
@@ -3349,7 +3410,7 @@ async fn on_disconnect(socket: SocketRef, State(relay): State<Arc<Relay>>) {
     if gone && !empty {
         emit_live(socket.to(room_name.clone()), "presence", &serde_json::json!({ "doc": room_name, "roster": roster }));
         if steps_before != steps_after {
-            announce_steps(&relay, socket.to(room_name.clone()), &room_name, steps_after);
+            announce_steps(relay, socket.to(room_name.clone()), &room_name, steps_after);
         }
     }
 
