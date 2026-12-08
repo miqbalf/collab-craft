@@ -267,7 +267,13 @@ pub fn receive(event: &str, mut value: serde_json::Value) -> Option<ServerMsg> {
             map.insert("t".to_owned(), serde_json::Value::String(event.to_owned()));
         }
         None => {
-            log::warn!("{event} payload was not an object");
+            match value.as_str() {
+                // Not the relay: rust_socketio raises its own link errors (a socket that dropped or
+                // was closed, a connect error frame) under the reserved `error` event, as a bare
+                // string. Said with its text, so the log tells what happened to the link.
+                Some(text) if event == "error" => log::warn!("relay link error: {}", text.chars().take(300).collect::<String>()),
+                _ => log::warn!("{event} payload was not an object"),
+            }
             return None;
         }
     }
