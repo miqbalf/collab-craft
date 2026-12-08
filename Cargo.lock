@@ -455,6 +455,7 @@ dependencies = [
  "craft-cloud",
  "craft-collab",
  "craft-esign",
+ "craft-live-worker",
  "craft-nextcloud",
  "craft-webdav",
  "futures-util",

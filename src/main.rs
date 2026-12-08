@@ -78,6 +78,8 @@ mod e2e_space;
 #[cfg(test)]
 mod e2e_steps;
 #[cfg(test)]
+mod e2e_worker_renew;
+#[cfg(test)]
 mod review_reverify2;
 
 #[cfg(test)]

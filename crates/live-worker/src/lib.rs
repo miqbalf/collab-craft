@@ -77,7 +77,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use craft_collab::native::NativeHub;
 use craft_collab::{ClientMsg, Hub};
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
@@ -87,9 +86,11 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 mod audit;
+mod link;
 pub use audit::{
     AUDIT_ROUTE, AuditHandle, AuditTiming, FLUSH_MS, SHUTDOWN_FLUSH_MS, StepRecord, StepWatch, backoff_ms, checked_route, flush_audits, jittered,
 };
+pub use link::{LazyLink, WorkerHub, connect_service};
 
 /// The ephemeral kinds the worker tells the editors something with (`{text}`) and ends their
 /// session with (`{reason}`).
@@ -2110,18 +2111,16 @@ pub async fn serve_grant_with<S, H, C, F>(
 async fn run_room<S>(service: Arc<S>, cfg: Arc<Config>, nc: Arc<Nextcloud>, rooms: Arc<Rooms>, grant: Grant)
 where
     S: DocumentService,
-    S::Doc<NativeHub>: Send,
-    Snapshot<S, NativeHub>: Send,
+    Snapshot<S, WorkerHub>: Send,
 {
     let files = RoomFiles::new(nc, grant.room.clone(), grant.token.clone());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::default());
     let relay = cfg.relay.clone();
+    // A renewed service ticket opens a second link that takes over once joined, so the room
+    // never loses its document service at a ticket's expiry (see `link`).
     let connect = move |join: Join| {
         let relay = relay.clone();
-        async move {
-            let caps: Vec<&str> = join.caps.iter().map(String::as_str).collect();
-            NativeHub::connect_with_caps(&relay, &join.ticket, None, Some(&join.schema), &caps).await.map_err(|e| e.to_string())
-        }
+        async move { connect_service(&relay, &join).await }
     };
     serve_grant_with(service, &cfg.relay_secret, files, clock, cfg.steps.clone(), connect).await;
     rooms.finished(&grant);
@@ -2173,12 +2172,13 @@ static LOG: StderrLog = StderrLog;
 
 /// Run the worker for `service` until it fails to listen.
 ///
-/// Each room runs on a task of its own, so the service's open document must be `Send`.
+/// Each room runs on a thread of its own from the runtime's blocking pool, as a local task: its
+/// link ([`WorkerHub`]) is not `Send`. The rooms at once are capped
+/// ([`Config::max_rooms`]), far below the pool's size.
 pub fn serve<S>(cfg: Config, service: S) -> Result<(), String>
 where
     S: DocumentService,
-    S::Doc<NativeHub>: Send,
-    Snapshot<S, NativeHub>: Send,
+    Snapshot<S, WorkerHub>: Send,
 {
     let service = Arc::new(service);
     if log::set_logger(&LOG).is_ok() {
@@ -2191,8 +2191,13 @@ where
         let rooms = Arc::new(Rooms::with_cap(cfg.max_rooms));
         let spawn: Spawn = {
             let (cfg, nc, rooms) = (cfg.clone(), nc.clone(), rooms.clone());
+            let rt = tokio::runtime::Handle::current();
             Arc::new(move |grant: Grant| {
-                tokio::spawn(run_room(service.clone(), cfg.clone(), nc.clone(), rooms.clone(), grant));
+                let (service, cfg, nc, rooms, rt) = (service.clone(), cfg.clone(), nc.clone(), rooms.clone(), rt.clone());
+                tokio::task::spawn_blocking(move || {
+                    let local = tokio::task::LocalSet::new();
+                    rt.block_on(local.run_until(run_room(service, cfg, nc, rooms, grant)));
+                });
             })
         };
         let listener = tokio::net::TcpListener::bind(cfg.listen).await.map_err(|e| format!("cannot listen on {}: {e}", cfg.listen))?;
