@@ -2060,6 +2060,52 @@ mod relay_proto {
         assert!(crate::admit_on_shadow(&gates, &mut gate, ("r", "alice"), schema(), vec![update], false, true).await.is_ok(), "a step's op");
     }
 
+    /// DeckCraft 4 (`deckcraft/4_<build>`, the schema DeckCraft main sends since SCHEMA_REV 4)
+    /// is type-checked as DeckCraft 3 is: text where the schema has a map (`meta`, `slides`,
+    /// `shapes`, `extras`) is refused in a `deckcraft/4` room as in a `deckcraft/3` one, while an
+    /// untyped family (DeckCraft 2, an unknown later revision) still takes it. A slide entry
+    /// lands in both.
+    #[tokio::test]
+    async fn a_deckcraft_4_room_is_type_checked() {
+        use crate::ShadowStop;
+        use craft_collab::shadow::ShadowRefusal;
+        use craft_collab::yrs::{Map, ReadTxn, StateVector, Text, Transact};
+        let text_in = |root: &str| {
+            let raw = craft_collab::yrs::Doc::with_client_id(92);
+            let t = raw.get_or_insert_text(root);
+            t.insert(&mut raw.transact_mut(), 0, "junk");
+            raw.transact().encode_state_as_update_v1(&StateVector::default())
+        };
+        let slide = {
+            let raw = craft_collab::yrs::Doc::with_client_id(93);
+            let slides = raw.get_or_insert_map("slides");
+            slides.insert(&mut raw.transact_mut(), "1", "x");
+            raw.transact().encode_state_as_update_v1(&StateVector::default())
+        };
+        let admit = |schema: &str, update: Vec<u8>| {
+            let schema = Some(schema.to_owned());
+            async move {
+                let (gates, mut gate) = (crate::Gates::default(), crate::Gate::default());
+                crate::admit_on_shadow(&gates, &mut gate, ("r", "eve"), schema, vec![update], false, false).await
+            }
+        };
+        for schema in ["deckcraft/4_d1fix4", "deckcraft/3_d1steps3"] {
+            for root in ["meta", "slides", "shapes", "extras"] {
+                assert_eq!(admit(schema, text_in(root)).await, Err(ShadowStop::Refused(ShadowRefusal::Invalid)), "{schema}: text in {root}");
+            }
+            let landed = admit(schema, slide.clone()).await;
+            assert!(landed.is_ok(), "{schema}: a slide entry {landed:?}");
+        }
+        for untyped in ["deckcraft/2_b", "deckcraft/5_x"] {
+            let taken = admit(untyped, text_in("slides")).await;
+            assert!(taken.is_ok(), "{untyped}: untyped, as before {taken:?}");
+        }
+        assert!(
+            craft_collab::shadow::gates_old_editors(Some("deckcraft/4_d1fix4")),
+            "a stepped deckcraft/4 room refuses an editor from before steps"
+        );
+    }
+
     /// Only the document scope is copied: replicas ignore other scopes, so a peer that invents
     /// scope names cannot crowd the real copy out (each used to get a copy, up to a cap that
     /// then turned the shadow off for the room).

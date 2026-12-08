@@ -1612,7 +1612,11 @@ mod tests {
         let reason_old = Some(craft_collab::proto::REASON_OLD_PEER);
         let able = StepMember { steps: true, schema: true, ..StepMember::default() };
         let svc = StepMember { saver: true, service: true, steps: false, schema: true };
-        for (new, old) in [("gridcraft/1_r3_b1", "gridcraft/1_r2_b0"), ("deckcraft/3_d1steps3", "deckcraft/3_d1steps2")] {
+        for (new, old) in [
+            ("gridcraft/1_r3_b1", "gridcraft/1_r2_b0"),
+            ("deckcraft/3_d1steps3", "deckcraft/3_d1steps2"),
+            ("deckcraft/4_d1fix4", "deckcraft/4_d1fix3"),
+        ] {
             let mut r = Room::default();
             let join = |r: &mut Room, id: &str, conn: &str, uid: &str, m: StepMember, schema: Option<&str>| {
                 r.check_schema(schema).unwrap();
@@ -1648,7 +1652,7 @@ mod tests {
         let old = StepMember { steps: false, schema: true, ..StepMember::default() };
         let svc_old = StepMember { saver: false, service: true, steps: false, schema: true };
         let refused = Err(Refusal::Update);
-        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3", "pdfcraft/1_b"] {
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3", "deckcraft/4_d1fix4", "pdfcraft/1_b"] {
             let mut r = Room::default();
             r.pin_schema(Some(schema));
             assert_eq!(r.check_step_content(true, &old, false, None), Ok(()), "{schema}: no step content yet");

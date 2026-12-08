@@ -68,10 +68,11 @@ pub fn step_only_extras(schema: Option<&str>) -> bool {
 }
 
 /// The families whose rooms, once they hold step content, refuse an editor that does not take
-/// part in steps (round 2, owner: refuse and ask to update): GridCraft, DeckCraft 3, PdfCraft.
+/// part in steps (round 2, owner: refuse and ask to update): GridCraft, DeckCraft 3 and 4,
+/// PdfCraft.
 #[must_use]
 pub fn gates_old_editors(schema: Option<&str>) -> bool {
-    matches!(schema.map(family), Some("gridcraft/1" | "deckcraft/3" | "pdfcraft/1"))
+    matches!(schema.map(family), Some("gridcraft/1" | "deckcraft/3" | "deckcraft/4" | "pdfcraft/1"))
 }
 
 /// The key the copy's `extras` observer is registered under.
@@ -102,7 +103,9 @@ fn roots(schema: Option<&str>) -> &'static [(&'static str, bool)] {
         // GridCraft live revision 3 adds `extras` (written by exclusive steps); the earlier
         // revisions never wrote that root, so typing it changes nothing for them.
         Some("gridcraft/1") => &[("meta", true), ("sheets", false), ("sheet", true), ("styles", true), ("ops", false), (crate::ydoc::EXTRAS, true)],
-        Some("deckcraft/3") => &[("meta", true), ("slides", true), ("shapes", true), (crate::ydoc::EXTRAS, true)],
+        // DeckCraft 4 (deckcraft SCHEMA_REV 4) only changes how the seed numbers shapes: its
+        // replica holds the same roots as 3.
+        Some("deckcraft/3" | "deckcraft/4") => &[("meta", true), ("slides", true), ("shapes", true), (crate::ydoc::EXTRAS, true)],
         _ => &[],
     }
 }
@@ -186,14 +189,14 @@ impl Shadow {
         Ok(())
     }
 
-    /// Whether the document holds content only a step writes: GridCraft's and DeckCraft 3's
+    /// Whether the document holds content only a step writes: GridCraft's and DeckCraft 3/4's
     /// `extras` entries, PdfCraft's `doc` base. Read only: nothing is created.
     #[must_use]
     pub fn holds_step_content(&self) -> bool {
         use yrs::Map;
         let txn = self.y.doc().transact();
         match self.schema.as_deref().map(family) {
-            Some("gridcraft/1" | "deckcraft/3") => txn.get_map(crate::ydoc::EXTRAS).is_some_and(|m| m.len(&txn) > 0),
+            Some("gridcraft/1" | "deckcraft/3" | "deckcraft/4") => txn.get_map(crate::ydoc::EXTRAS).is_some_and(|m| m.len(&txn) > 0),
             Some("pdfcraft/1") => txn.get_map("doc").is_some_and(|m| m.contains_key(&txn, "base")),
             _ => false,
         }
@@ -577,9 +580,13 @@ mod tests {
         assert_eq!(word2, &[("body", false), ("blocks", true), ("extras", true)]);
         assert_eq!(roots(Some("wordcraft/2_x3")), word2, "a WordCraft 2 extras format");
         assert!(roots(Some("wordcraft/20_x")).is_empty());
-        for deck in ["deckcraft/1", "deckcraft/1_0.1.0", "deckcraft/10_x"] {
+        for deck in ["deckcraft/1", "deckcraft/1_0.1.0", "deckcraft/10_x", "deckcraft/40_x", "deckcraft/5_x"] {
             assert!(roots(Some(deck)).is_empty(), "DeckCraft names no typed roots, as before: {deck}");
         }
+        let deck3 = roots(Some("deckcraft/3_d1steps3"));
+        assert_eq!(deck3, &[("meta", true), ("slides", true), ("shapes", true), ("extras", true)]);
+        assert_eq!(roots(Some("deckcraft/4_d1fix4")), deck3, "DeckCraft 4 types the roots of 3");
+        assert_eq!(roots(Some("deckcraft/4")), deck3);
     }
 
     /// C14: a GridCraft build's copy judges by the schema. A string straight in the `sheets`
@@ -667,10 +674,12 @@ mod tests {
             let m = d.get_or_insert_map("meta");
             m.insert(&mut yrs::Transact::transact_mut(d), "rw/bob", yrs::Any::from("x"));
         });
-        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3"] {
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3", "deckcraft/4_d1fix4"] {
             assert_eq!(Shadow::new(Some(schema)).admit_op(&text_in_extras, true), Err(ShadowRefusal::Invalid), "{schema}: text in extras");
         }
-        assert_eq!(Shadow::new(Some("deckcraft/3_d1steps3")).admit_op(&value_in_extras, false), Ok(()), "DeckCraft is not judged by who writes");
+        for deck in ["deckcraft/3_d1steps3", "deckcraft/4_d1fix4"] {
+            assert_eq!(Shadow::new(Some(deck)).admit_op(&value_in_extras, false), Ok(()), "{deck}: DeckCraft is not judged by who writes");
+        }
         let schema = "gridcraft/1_r3_b";
         let mut copy = Shadow::new(Some(schema));
         assert_eq!(copy.admit_op(&value_in_extras, false), Err(ShadowRefusal::OutsideStep), "{schema}: extras outside a step");
@@ -696,7 +705,7 @@ mod tests {
             let m = d.get_or_insert_map("doc");
             m.insert(&mut yrs::Transact::transact_mut(d), "base", yrs::MapPrelim::default());
         });
-        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3"] {
+        for schema in ["gridcraft/1_r3_b", "deckcraft/3_d1steps3", "deckcraft/4_d1fix4"] {
             let mut copy = Shadow::new(Some(schema));
             assert!(!copy.holds_step_content(), "{schema}: empty");
             copy.admit_op(&extras, true).unwrap();
