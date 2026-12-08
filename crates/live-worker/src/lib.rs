@@ -702,6 +702,14 @@ impl RoomFiles {
         self.send(self.nc.http.post(self.url("room", "/heartbeat"))).await.map(drop)
     }
 
+    /// End the grant of a room the service cannot serve at all (a file it refuses: a password,
+    /// a damaged file, another format). Sent without `idle`, so the app closes the room whatever
+    /// tickets came: the window on its way cannot be saved by any worker either, and a refused
+    /// close would leave the grant live, so the app's stale-room job would ask again and again.
+    pub async fn close_unservable(&self) -> Result<(), FileError> {
+        self.send(self.nc.http.post(self.url("room", "/close"))).await.map(drop)
+    }
+
     /// Close the room, which has had no editor for `idle_secs`. [`Closed::Reopened`] when the app
     /// refused it because it handed out an edit ticket into the room since (`409`).
     pub async fn close(&self, idle_secs: u64) -> Result<Closed, FileError> {
@@ -2055,10 +2063,23 @@ pub async fn serve_grant_with<S, H, C, F>(
         }
         tokio::time::sleep(Duration::from_millis(RELINK_MS)).await;
     };
+    let closer = files.clone();
     let mut w = match Room::start_with(service.clone(), hub, files, got, clock.clone()) {
         Ok(w) => w,
-        Err(OpenError::Format(name)) => return say(&room, service.refusal(&name)),
-        Err(e) => return say(&room, e),
+        Err(e) => {
+            match e {
+                OpenError::Format(name) => say(&room, service.refusal(&name)),
+                e => say(&room, e),
+            }
+            // The file is not served (the service refused it, or it could not start): end the
+            // grant, so the app neither keeps its lock nor re-notifies this room on every
+            // stale-room run (the heartbeat above kept the grant fresh, so it was never closed
+            // as stale). The next edit ticket starts a new grant and one new attempt.
+            return match closer.close_unservable().await {
+                Ok(()) => say(&room, "the room was closed: it is not served live"),
+                Err(c) => say(&room, format_args!("closing the room failed: {c}")),
+            };
+        }
     };
     w.with_step_audit(&steps);
     let mut told_schema = false;

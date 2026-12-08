@@ -101,6 +101,33 @@ async fn refused_base(nc: FakeNextcloud) {
     assert!(!line.contains("127.0.0.1"), "the log line names the server: {line}");
 }
 
+/// A file the service refuses (a password-protected PDF): the worker tries once, then ends the
+/// grant without `idle`, so the app's stale-room job does not re-notify it on every run (the
+/// heartbeat the worker sent before opening kept the grant fresh, so prod asked again every five
+/// minutes for the whole 24 h grant).
+#[tokio::test]
+async fn a_refused_file_ends_the_grant_so_it_is_not_asked_again() {
+    let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, Some(BASE_BYTES), None).await;
+    let mut service = FakeService::new(true);
+    service.refuse = Some("This file needs a password to open".to_owned());
+    let service = Arc::new(service);
+    let secret = Secret::new("CRAFT_RELAY_SECRET", Some(&"r".repeat(64))).unwrap();
+    let relay = MemRelay::new();
+    let connects = Arc::new(AtomicU64::new(0));
+    let seen = connects.clone();
+    let connect = move |_join: craft_live_worker::Join| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let hub = relay.connect(craft_live_worker::SERVICE_UID, "service", true);
+        async move { Ok::<_, String>(hub) }
+    };
+    serve_grant(service.clone(), &secret, files_for(&nc), clock(), connect).await;
+    assert_eq!(service.opened_with().as_deref(), Some(BASE_BYTES), "the service was asked to open the file");
+    assert_eq!(connects.load(Ordering::SeqCst), 1, "one attempt");
+    assert_eq!(nc.closes(), 1, "the grant was ended");
+    assert_eq!(nc.unconditional_closes(), 1, "closed without idle, so a ticket just handed out cannot keep it");
+    assert!(nc.puts().is_empty(), "nothing was written");
+}
+
 #[tokio::test]
 async fn base_hash_mismatch_is_refused() {
     let nc = FakeNextcloud::start(FILE_BYTES, FILE_ETAG, Some(BASE_BYTES), Some(sha_hex(b"something else"))).await;

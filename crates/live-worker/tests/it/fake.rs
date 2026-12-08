@@ -37,6 +37,8 @@ struct State_ {
     base: Option<(Vec<u8>, String)>,
     puts: Vec<(String, Vec<u8>)>,
     closes: usize,
+    /// Closes sent without `idle` (the app closes those whatever tickets came).
+    unconditional_closes: usize,
     base_requests: usize,
     signed: bool,
     /// Every step audit batch posted: (X-Craft-Worker, X-Craft-Body-Sig, body).
@@ -93,6 +95,11 @@ impl FakeNextcloud {
 
     pub fn closes(&self) -> usize {
         self.lock().closes
+    }
+
+    /// Closes sent without `idle`.
+    pub fn unconditional_closes(&self) -> usize {
+        self.lock().unconditional_closes
     }
 
     pub fn base_requests(&self) -> usize {
@@ -182,11 +189,14 @@ async fn heartbeat(State(st): State<Shared>, headers: HeaderMap, Path(_room): Pa
     reply(StatusCode::OK, &[], Vec::new())
 }
 
-async fn close(State(st): State<Shared>, headers: HeaderMap, Path(_room): Path<String>) -> Response {
+async fn close(State(st): State<Shared>, headers: HeaderMap, Path(_room): Path<String>, uri: axum::http::Uri) -> Response {
     note_signature(&st, &headers);
     {
         let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
         s.closes += 1;
+        if !uri.query().unwrap_or("").contains("idle=") {
+            s.unconditional_closes += 1;
+        }
         s.closed = true;
     }
     reply(StatusCode::OK, &[], Vec::new())
@@ -334,6 +344,8 @@ pub struct FakeService {
     pub steps: bool,
     /// Blob references its document reports unresolved.
     unresolved: Arc<AtomicUsize>,
+    /// Refuse every file with this reason, as a service refuses a password-protected one.
+    pub refuse: Option<String>,
 }
 
 impl FakeService {
@@ -345,6 +357,7 @@ impl FakeService {
             complete: Arc::new(AtomicBool::new(true)),
             steps: false,
             unresolved: Arc::new(AtomicUsize::new(0)),
+            refuse: None,
         }
     }
 
@@ -415,6 +428,9 @@ impl DocumentService for FakeService {
     }
     fn open<H: Hub>(&self, hub: H, _room: &str, _file_name: &str, bytes: &[u8]) -> Result<FakeDoc<H>, String> {
         *self.opened.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.to_vec());
+        if let Some(why) = &self.refuse {
+            return Err(why.clone());
+        }
         let le = LiveEditing::start(hub, RELAY_ROOM, seed(bytes).as_slice(), Access::Edit).map_err(|e| e.to_string())?;
         Ok(FakeDoc { engine: Engine { doc: lines(bytes) }, le, complete: self.complete.clone(), unresolved: self.unresolved.clone() })
     }
