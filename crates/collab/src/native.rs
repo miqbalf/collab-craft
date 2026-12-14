@@ -57,6 +57,9 @@ struct Shared {
     /// The id space the replica mints in, which every rejoin names ([`Hub::set_space`]); 0 for
     /// none yet.
     space: std::sync::atomic::AtomicU32,
+    /// Set by [`Hub::close`]: nothing more goes out, not even what was queued (a handover's old
+    /// link). A hub only dropped still sends what was handed to it first.
+    closed: AtomicBool,
 }
 
 impl Shared {
@@ -158,6 +161,7 @@ impl NativeHub {
             schema: schema.map(str::to_owned),
             caps: caps.clone(),
             space: std::sync::atomic::AtomicU32::new(0),
+            closed: AtomicBool::new(false),
         });
         let link = Link { url: Endpoint::of(url).url(), in_tx, control: control.clone(), shared: shared.clone() };
 
@@ -520,6 +524,8 @@ impl Link {
         let mut retry: Option<tokio::time::Instant> = None;
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // A message whose emit the hub's drop cut short: it still goes out first (below).
+        let mut cut: Option<ClientMsg> = None;
         'run: loop {
             let due = retry.unwrap_or_else(tokio::time::Instant::now);
             // When the heartbeat in flight is overdue, on a relay that acknowledges them.
@@ -598,7 +604,10 @@ impl Link {
                         Some(c) => match emit_on(&c.client, &msg, &mut stopped).await {
                             Emitted::Sent(bytes) => c.wrote(bytes, echoed(&msg)),
                             Emitted::Dead => self.dead(c),
-                            Emitted::Stopped => break 'run,
+                            Emitted::Stopped => {
+                                cut = Some(msg);
+                                break 'run;
+                            }
                         },
                         None => self.hold(&mut queued, msg),
                     }
@@ -663,7 +672,27 @@ impl Link {
                 }
             }
         }
-        // The hub is gone. Close the socket rather than leaking it for the process lifetime.
+        // The hub is gone. What the app handed to `send` before it dropped the hub still goes out
+        // on a joined link, in order: a document service leaving a room sends the editors `ended`
+        // and the closed `saved` marker and drops its hub at once, and an editor that rejoins
+        // later learns from that marker that nobody saves the room any more (LM1). Best effort,
+        // bounded like one emit; a link that is down drops them, as a rejoin would not cover them.
+        let closed = self.shared.closed.load(Ordering::SeqCst);
+        if let Some(c) = conn.as_mut().filter(|c| !closed && c.joined && self.shared.connected.load(Ordering::SeqCst)) {
+            let last = async {
+                let (_open, mut never) = oneshot::channel::<()>();
+                while let Some(msg) = cut.take().or_else(|| out_rx.try_recv().ok()) {
+                    match emit_on(&c.client, &msg, &mut never).await {
+                        Emitted::Sent(bytes) => c.wrote(bytes, echoed(&msg)),
+                        Emitted::Dead | Emitted::Stopped => break,
+                    }
+                }
+            };
+            if tokio::time::timeout(EMIT_TIMEOUT, last).await.is_err() {
+                log::warn!("relay link: what was sent before the hub was dropped did not all go out in {EMIT_TIMEOUT:?}");
+            }
+        }
+        // Close the socket rather than leaking it for the process lifetime.
         if let Some(c) = conn {
             let _ = tokio::time::timeout(EMIT_TIMEOUT, c.client.disconnect()).await;
         }
@@ -697,6 +726,10 @@ impl Hub for NativeHub {
             *current = (token, current.1 + 1);
         }
         let _ = self.control.send(Control::Token);
+    }
+
+    fn close(&mut self) {
+        self.shared.closed.store(true, Ordering::SeqCst);
     }
 }
 

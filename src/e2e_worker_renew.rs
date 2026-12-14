@@ -152,3 +152,56 @@ async fn e2e_a_bare_service_hub_is_dropped_at_its_tickets_expiry() {
     edit_after_expiry(&mut alice, &mut heard, &doc, &mut worker, &mut got).await;
     assert!(service_ever_left(&heard), "a bare hub was expected to be dropped at its ticket's expiry: {heard:?}");
 }
+
+/// The service's last words (LM1, prod 2026-12-13 10:27): leaving a room that has been empty for
+/// its grace, the worker sends the editors `ended`, marks the room's newest save `closed`, and
+/// drops its hub at once. What was handed to `send` before the drop must still reach the relay:
+/// an editor whose link was down meanwhile and rejoins is then told the room was closed, instead
+/// of editing on in a room no document service saves (steps unavailable, so DeckCraft refused
+/// every picture, video and audio with "can't be added while editing live yet").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn e2e_what_the_service_sends_right_before_dropping_its_hub_reaches_the_room() {
+    let Some(h) = start().await else { return };
+    for round in 0..5 {
+        let room = unique_room(&format!("last-words-{round}"));
+        let (_alice, _heard, doc) = alice_in(&h.url, &room).await;
+        let mut worker = connect_service(&h.url, &join(service_ticket(&secret(), &room, now()).unwrap())).await.expect("the worker connects");
+        let mut got = Vec::new();
+        assert!(pump(&mut worker, &mut got, 10_000, |_, s| joined(s)).await, "the worker never joined");
+        // What `Room::leave` sends, then the room's task ends and its hub goes with it.
+        let ephemeral = |kind: &str, payload: serde_json::Value| ClientMsg::Ephemeral { doc: doc.clone(), kind: kind.to_owned(), payload };
+        worker.send(ephemeral("ended", serde_json::json!({ "reason": "The live session ended. Reopen the file to keep editing." }))).unwrap();
+        worker.send(ephemeral("saved", serde_json::json!({ "seq": 0, "etag": "e-last", "closed": true }))).unwrap();
+        drop(worker);
+
+        let mut bob = NativeHub::connect_as(&h.url, &ticket(&room, "bob", now()), None, Some(SCHEMA)).await.expect("bob connects");
+        let mut heard = Vec::new();
+        let closed = |_: &NativeHub, seen: &[ServerMsg]| {
+            seen.iter().any(|m| matches!(m, ServerMsg::Ephemeral { kind, payload, .. } if kind == "saved" && payload["closed"] == true))
+        };
+        assert!(pump(&mut bob, &mut heard, 5_000, closed).await, "round {round}: a later joiner was not told the room was closed: {heard:?}");
+    }
+    // A hub closed for good (a handover's old link) sends nothing more, queued or not.
+    let room = unique_room("closed-hub");
+    let (_alice, _heard, doc) = alice_in(&h.url, &room).await;
+    let mut worker = connect_service(&h.url, &join(service_ticket(&secret(), &room, now()).unwrap())).await.expect("the worker connects");
+    let mut got = Vec::new();
+    assert!(pump(&mut worker, &mut got, 10_000, |_, s| joined(s)).await, "the worker never joined");
+    let mut old = NativeHub::connect_as(&h.url, &service_ticket(&secret(), &room, now()).unwrap(), None, Some(SCHEMA)).await.expect("connects");
+    let mut seen = Vec::new();
+    assert!(pump(&mut old, &mut seen, 10_000, |_, s| joined(s)).await, "the old link never joined");
+    old.close();
+    old.send(ClientMsg::Ephemeral {
+        doc: doc.clone(),
+        kind: "saved".to_owned(),
+        payload: serde_json::json!({ "seq": 0, "etag": "e-old", "closed": true }),
+    })
+    .unwrap();
+    drop(old);
+    drop(worker);
+    let mut bob = NativeHub::connect_as(&h.url, &ticket(&room, "bob", now()), None, Some(SCHEMA)).await.expect("bob connects");
+    let mut heard = Vec::new();
+    let any_saved = |_: &NativeHub, seen: &[ServerMsg]| seen.iter().any(|m| matches!(m, ServerMsg::Ephemeral { kind, .. } if kind == "saved"));
+    assert!(!pump(&mut bob, &mut heard, 2_000, any_saved).await, "a closed hub still sent what it was handed: {heard:?}");
+}
