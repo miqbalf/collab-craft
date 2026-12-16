@@ -815,6 +815,9 @@ struct Inflight<T> {
     state: Vec<u8>,
     body: T,
     dirty_since: u64,
+    /// The checkpoint holds a step's op (a comment, a setting), which may have changed the file
+    /// without changing `body`: it is written even when `body` equals the saved one.
+    stepped: bool,
 }
 
 /// Why a write did not happen.
@@ -878,6 +881,8 @@ pub struct Room<H: Hub, S: DocumentService> {
     untold_copies: Vec<String>,
     /// When the oldest edit not yet in a save request arrived.
     dirty_since: Option<u64>,
+    /// A step's op arrived after the last save request (see [`Inflight::stepped`]).
+    stepped: bool,
     last_edit: u64,
     inflight: Option<Inflight<Snapshot<S, H>>>,
     retry_at: u64,
@@ -979,6 +984,7 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
             file_name: got.name,
             etag: got.etag,
             dirty_since: None,
+            stepped: false,
             last_edit: now,
             inflight: None,
             retry_at: 0,
@@ -1066,7 +1072,7 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         for n in self.doc.live_mut().take_notices() {
             say(&self.doc_id, format_args!("live: {n}"));
         }
-        self.note_steps();
+        self.note_steps(now);
         self.note_edits(now);
         if let LiveStatus::Broken(why) = self.doc.live().status().clone() {
             self.stop(&why);
@@ -1213,7 +1219,12 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
 
     /// Take the relay's lock answers: a step's op ordered is an audit record. They are drained
     /// every turn, so a room whose audit is off does not keep them.
-    fn note_steps(&mut self) {
+    ///
+    /// A step's op is also an edit to save. Its change may lie only in what the app keeps beside
+    /// the body (a comment, a reply, a setting in the `extras` root), which the snapshot compare
+    /// in [`note_edits`](Self::note_edits) does not see: without this the worker never saved such
+    /// a change by itself, and announced the room saved while the file lacked it.
+    fn note_steps(&mut self, now: u64) {
         let at = self.clock.unix_ms();
         // A step already granted when the worker joined was never announced to it.
         if let Some(l) = self.doc.live().live().remote_lock(craft_collab::STEP_SCOPE)
@@ -1222,6 +1233,11 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
             self.watch.seed(&l.holder, l.kind.as_deref(), token);
         }
         for event in self.doc.live_mut().take_lock_events() {
+            if matches!(event, craft_collab::LockEvent::StepOrdered { .. }) {
+                self.last_edit = now;
+                self.stepped = true;
+                self.dirty_since.get_or_insert(now);
+            }
             if let Some(rec) = self.watch.see(&event, at)
                 && let Some(audit) = &self.audit
             {
@@ -1324,7 +1340,7 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         // Outcomes of an earlier checkpoint were all taken in `answers`; none is pending.
         match self.doc.live_mut().checkpoint() {
             Ok(state) => {
-                self.inflight = Some(Inflight { state, body: self.doc.snapshot(), dirty_since: since });
+                self.inflight = Some(Inflight { state, body: self.doc.snapshot(), dirty_since: since, stepped: std::mem::take(&mut self.stepped) });
                 self.dirty_since = None;
                 self.first_checkpoint = false;
                 self.checkpoint_now = false;
@@ -1353,11 +1369,11 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
                     self.write(inflight, seq).await;
                 }
                 SaveEvent::Raced => {
-                    self.unsaved(inflight.dirty_since);
+                    self.unsaved(inflight.dirty_since, inflight.stepped);
                     self.retry_at = now + RETRY_MS;
                 }
                 SaveEvent::Refused { reason } => {
-                    self.unsaved(inflight.dirty_since);
+                    self.unsaved(inflight.dirty_since, inflight.stepped);
                     self.stop(&reason);
                 }
             }
@@ -1370,15 +1386,16 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
     }
 
     /// The edits since `since` are not saved after all.
-    fn unsaved(&mut self, since: u64) {
+    fn unsaved(&mut self, since: u64, stepped: bool) {
         self.dirty_since = Some(self.dirty_since.map_or(since, |d| d.min(since)));
+        self.stepped |= stepped;
     }
 
     /// Write the acknowledged checkpoint `inflight` (ordered at `seq`) to the file. One that
     /// holds what the file holds already (the first checkpoint, or edits undone) is only
     /// announced, with the file's ETag.
     async fn write(&mut self, inflight: Inflight<Snapshot<S, H>>, seq: u64) {
-        if self.doc.same(&inflight.body, &self.saved_body) && self.untold_copies.is_empty() {
+        if !inflight.stepped && self.doc.same(&inflight.body, &self.saved_body) && self.untold_copies.is_empty() {
             // The file still lacks what the last (partial) write held back: nothing to tell.
             if self.partial {
                 return;
@@ -1392,7 +1409,7 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
         let bytes = match self.doc.save(&inflight.state, &self.file_name) {
             Ok(b) => b,
             Err(e) => {
-                self.unsaved(inflight.dirty_since);
+                self.unsaved(inflight.dirty_since, inflight.stepped);
                 self.stop(&format!("the document could not be written as {}: {e}", self.file_name));
                 return;
             }
@@ -1425,12 +1442,12 @@ impl<H: Hub, S: DocumentService> Room<H, S> {
                 self.put_failing_since = None;
             }
             Err(WriteFail::Stop(why)) => {
-                self.unsaved(inflight.dirty_since);
+                self.unsaved(inflight.dirty_since, inflight.stepped);
                 self.stop(&why);
             }
             Err(WriteFail::Retry(e)) => {
                 say(&self.doc_id, format_args!("saving failed: {e}"));
-                self.unsaved(inflight.dirty_since);
+                self.unsaved(inflight.dirty_since, inflight.stepped);
                 // Counted from the first failed write, a conflict's or not: a failed conflict
                 // earlier must not keep later plain failures from giving up.
                 let failing_for = now.saturating_sub(*self.put_failing_since.get_or_insert(now));

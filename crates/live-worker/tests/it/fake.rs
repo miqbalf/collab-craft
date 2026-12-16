@@ -234,12 +234,19 @@ impl LiveKind for Lines {
 #[derive(Default)]
 pub struct Engine {
     pub doc: Doc,
+    /// `extras` entries the next local edit writes (as a comment does: no body change).
+    pub extras: Vec<(String, String)>,
 }
 
 impl LiveApp<Lines> for Engine {
     fn local(&mut self, replica: &mut LiveDoc, edits: &[(Doc, Doc)]) -> Result<Vec<Vec<u8>>, LocalError> {
         let (Some((before, _)), Some((_, after))) = (edits.first(), edits.last()) else { return Ok(Vec::new()) };
         let mut out = Vec::new();
+        let extras = std::mem::take(&mut self.extras);
+        if !extras.is_empty() {
+            let writes: Vec<(&str, Option<&str>)> = extras.iter().map(|(k, v)| (k.as_str(), Some(v.as_str()))).collect();
+            out.push(replica.set_extras(&writes).map_err(|e| LocalError::Failed(e.to_string()))?);
+        }
         for ((id, was), (_, now)) in before.iter().zip(after) {
             if was != now {
                 out.push(replica.delete_text(*id, 0, was.chars().count()).map_err(|e| LocalError::Failed(e.to_string()))?);
@@ -291,7 +298,7 @@ impl Window {
     pub fn join(relay: &MemRelay, uid: &str, bytes: &[u8]) -> Window {
         let hub = relay.connect(uid, uid, true);
         let le = LiveEditing::start(hub, RELAY_ROOM, seed(bytes).as_slice(), Access::Edit).expect("start");
-        Window { engine: Engine { doc: lines(bytes) }, le }
+        Window { engine: Engine { doc: lines(bytes), extras: Vec::new() }, le }
     }
 
     pub fn pump(&mut self) {
@@ -316,6 +323,15 @@ impl Window {
     /// The window closes: its link drops, as a closed tab.
     pub fn leave(&self, relay: &MemRelay) {
         relay.drop_link(self.le.hub());
+    }
+
+    /// Writes one `extras` entry and nothing else, as a comment or a setting does: the body
+    /// stays as it is.
+    pub fn set_extra(&mut self, key: &str, json: &str) {
+        self.engine.extras.push((key.to_owned(), json.to_owned()));
+        let doc = self.engine.doc.clone();
+        self.le.queue().push((doc.clone(), doc));
+        self.le.flush(&mut self.engine);
     }
 
     pub fn type_text(&mut self, text: &str) {
@@ -432,7 +448,12 @@ impl DocumentService for FakeService {
             return Err(why.clone());
         }
         let le = LiveEditing::start(hub, RELAY_ROOM, seed(bytes).as_slice(), Access::Edit).map_err(|e| e.to_string())?;
-        Ok(FakeDoc { engine: Engine { doc: lines(bytes) }, le, complete: self.complete.clone(), unresolved: self.unresolved.clone() })
+        Ok(FakeDoc {
+            engine: Engine { doc: lines(bytes), extras: Vec::new() },
+            le,
+            complete: self.complete.clone(),
+            unresolved: self.unresolved.clone(),
+        })
     }
     fn pinned_base(&self) -> bool {
         self.pinned
