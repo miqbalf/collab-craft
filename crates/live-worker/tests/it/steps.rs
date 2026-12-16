@@ -272,6 +272,29 @@ async fn the_step_is_saved_as_usual() {
     assert_eq!(rig.nc.puts()[0].1, b"edit 1");
 }
 
+/// A comment is a step that writes only the `extras` root: the body the worker compares stays
+/// the same. It must still be saved on its own, without anyone saving by hand.
+#[tokio::test]
+async fn a_step_that_changes_only_extras_is_saved_without_a_manual_save() {
+    let mut rig = Rig::new(&audited()).await;
+    let before = rig.nc.puts().len();
+    rig.mark.set(true);
+    rig.alice.set_extra("comments", r#"{"1":"a note"}"#);
+    for _ in 0..6 {
+        rig.alice.pump();
+        rig.room.step().await;
+    }
+    rig.mark.set(false);
+    for _ in 0..90 {
+        rig.clock.0.fetch_add(1_000, Ordering::SeqCst);
+        rig.alice.pump();
+        if rig.room.step().await == Flow::Done || rig.nc.puts().len() > before {
+            break;
+        }
+    }
+    assert!(rig.nc.puts().len() > before, "the comment's step is written to the file by the worker's own save");
+}
+
 #[tokio::test]
 async fn a_failed_post_is_sent_again_with_the_same_bytes() {
     let mut rig = Rig::new(&audited()).await;
