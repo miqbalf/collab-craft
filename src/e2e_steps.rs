@@ -730,9 +730,10 @@ async fn an_older_reader_sees_a_step_as_an_ordinary_lock_and_op() {
     assert_eq!(r.next("lock_released").await["reason"], "done");
 }
 
-/// The schema rule on the wire (review C-1, I-2): a room pinned to `wordcraft/2_x1` admits a
-/// join that names no schema, and one naming another format of the family; one naming another
-/// family (`wordcraft/1`) is refused (`schema`, disconnected); the pinned schema enters.
+/// The schema rule on the wire (review C-1, I-2): a room pinned to a WordCraft build admits a
+/// join that names no schema, and one naming the bare family; one naming another family
+/// (`wordcraft/1`) or another build of the family is refused (`schema`, disconnected), the
+/// latter told to reload; the pinned schema enters.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs REVIEW_VALKEY_URL"]
 async fn a_strict_room_refuses_another_family_and_admits_the_rest() {
@@ -742,14 +743,15 @@ async fn a_strict_room_refuses_another_family_and_admits_the_rest() {
     assert_eq!(refused["code"], "schema", "{refused}");
     assert!(Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("olga") }.with_schema(SCHEMA)).await.is_ok());
     assert!(Wire::try_connect(&h.url, &room, old("nils")).await.is_ok(), "a join naming no schema is admitted");
-    assert!(
-        Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("xavi") }.with_schema("wordcraft/2_x9")).await.is_ok(),
-        "another format of the family"
-    );
+    let refused = Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("xavi") }.with_schema("wordcraft/2_x9")).await.err().expect("refused");
+    assert_eq!(refused["code"], "schema", "{refused}");
+    assert!(refused["detail"].as_str().is_some_and(|d| d.contains("Reload the page")), "{refused}");
+    assert!(Wire::try_connect(&h.url, &room, Who { caps: &[], ..old("bea") }.with_schema(BARE)).await.is_ok(), "the bare family");
 }
 
 const X3: &str = "wordcraft/2_x3";
-const X4: &str = "wordcraft/2_x4";
+/// The bare family: a client that names no live build.
+const BARE: &str = "wordcraft/2";
 
 fn step_terms(v: &Value) -> (Option<bool>, Option<&str>) {
     (v["step"]["available"].as_bool(), v["step"]["reason"].as_str())
@@ -803,17 +805,17 @@ async fn a_schemaless_editor_in_a_pinned_room_turns_steps_off_until_it_leaves() 
     assert!(a.take().await["token"].as_u64().is_some());
 }
 
-/// A `_x4` editor joins a `_x3` room: the family matches, so it is admitted, but steps need
-/// the identical full string, so they go off (`old_peer`) for everybody until it leaves.
+/// A bare-family editor joins a `_x3` room: it names no build, so it is admitted, but steps
+/// need the identical full string, so they go off (`old_peer`) for everybody until it leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs REVIEW_VALKEY_URL"]
-async fn another_format_of_the_family_is_admitted_and_turns_steps_off() {
+async fn a_bare_family_editor_is_admitted_and_turns_steps_off() {
     let Some(h) = start().await else { return };
     let room = unique_room("step-x4");
     let _svc = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..saver() }).await;
     let mut a = Wire::connect(&h.url, &room, Who { schema: Some(X3), ..editor("alice") }).await;
     assert_eq!(step_terms(&a.joined), (Some(true), None));
-    let b = Wire::connect(&h.url, &room, Who { schema: Some(X4), ..editor("bob") }).await;
+    let b = Wire::connect(&h.url, &room, Who { schema: Some(BARE), ..editor("bob") }).await;
     assert_eq!(step_terms(&b.joined), (Some(false), Some("old_peer")));
     let caps = a.next("room_caps").await;
     assert_eq!((caps["step"]["available"].as_bool(), caps["step"]["reason"].as_str()), (Some(false), Some("old_peer")));
@@ -1365,18 +1367,18 @@ mod joins_during_steps {
         assert!(heard.iter().all(|(e, body)| e != "lock_released" || body["reason"] != "timeout"), "{heard:?}");
     }
 
-    /// An editor on another format of the family joining mid-step ends it too, and so does a
-    /// saver on another format.
+    /// An editor naming only the bare family joining mid-step ends it too, and so does such a
+    /// saver.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "needs REVIEW_VALKEY_URL"]
-    async fn another_format_joining_mid_step_ends_it() {
+    async fn a_bare_family_joining_mid_step_ends_it() {
         let Some(h) = start().await else { return };
         let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-x4").await;
-        let _x = Wire::connect(&h.url, &room, Who { schema: Some(X4), ..editor("xavi") }).await;
+        let _x = Wire::connect(&h.url, &room, Who { schema: Some(BARE), ..editor("xavi") }).await;
         assert_ended(&h, &room, &mut a, &mut b, token).await;
 
         let (room, _svc, mut a, mut b, token) = granted(&h, "step-join-x4-saver").await;
-        let _s = Wire::connect(&h.url, &room, Who { pid: "svc2", schema: Some(X4), ..saver() }).await;
+        let _s = Wire::connect(&h.url, &room, Who { pid: "svc2", schema: Some(BARE), ..saver() }).await;
         assert_ended(&h, &room, &mut a, &mut b, token).await;
     }
 

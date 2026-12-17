@@ -1727,7 +1727,7 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
             let code = if matches!(refusal, Refusal::Update) {
                 tracing::warn!(room = %room_key, "refusing an editor from before steps: the room holds step content");
                 CODE_SCHEMA
-            } else if matches!(refusal, Refusal::Schema { .. }) {
+            } else if matches!(refusal, Refusal::Schema { .. } | Refusal::Build { .. }) {
                 tracing::warn!(room = %room_key, "refusing a peer: it edits with another replica schema than the room's");
                 CODE_SCHEMA
             } else {
