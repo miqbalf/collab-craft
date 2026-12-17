@@ -298,6 +298,9 @@ struct Relay {
     steps: steps::StepConfig,
     /// The looping-client guard for step requests (design 12.2), per connection.
     step_loops: std::sync::Mutex<steps::LoopGuard>,
+    /// The live builds this relay admits (`COLLABCRAFT_LIVE_BUILDS`); unset, no allowlist and
+    /// only the room's pin rule ([`room::LiveBuilds`]).
+    live_builds: std::sync::OnceLock<room::LiveBuilds>,
     /// The socket server, once built, for what the relay says to a room on its own (a step's
     /// lease ending): through it, not through a member's socket, which may have closed since.
     io: std::sync::OnceLock<SocketIo>,
@@ -1266,7 +1269,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shadow_bytes = parse_bytes_or(&std::env::var("COLLABCRAFT_SHADOW_BYTES").unwrap_or_default(), DEFAULT_SHADOW_BYTES);
     let shadow_ceiling = parse_ceiling(&std::env::var("COLLABCRAFT_SHADOW_CEILING_BYTES").unwrap_or_default(), shadow_bytes)?;
     let steps = steps::StepConfig::from_env_value(&std::env::var("COLLABCRAFT_STEPS").unwrap_or_default());
-    tracing::info!(text_cap, base = %base, public_apps, shadow, shadow_bytes, shadow_ceiling, steps = steps.on, "relay options");
+    let live_builds = room::LiveBuilds::parse(&std::env::var("COLLABCRAFT_LIVE_BUILDS").unwrap_or_default())?;
+    tracing::info!(text_cap, base = %base, public_apps, shadow, shadow_bytes, shadow_ceiling, steps = steps.on, live_builds = ?live_builds.as_ref().map(room::LiveBuilds::builds), "relay options");
     let relay = Arc::new(Relay {
         text_cap,
         service_uid,
@@ -1283,6 +1287,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         room_grace: ROOM_GRACE,
         steps,
         step_loops: std::sync::Mutex::default(),
+        live_builds: live_builds.map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from),
         io: std::sync::OnceLock::new(),
     });
     // For the health route, which outlives the move into the socket layer.
@@ -1663,8 +1668,10 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
         let schema = handshake.schema.as_deref();
         // A room that holds step content refuses an editor from before steps (round 2).
         let copy_has = kept_mark || ordered.shadow.as_ref().is_some_and(Shadow::holds_step_content);
-        let joined = match room
-            .check_schema(schema)
+        let live_builds = relay.live_builds.get();
+        let joined = match live_builds
+            .map_or(Ok(()), |live| live.check(schema))
+            .and_then(|()| room.check_schema(schema))
             .and_then(|()| room.check_step_content(claims.may_edit(), &member, copy_has, schema))
             .and_then(|()| room.join_as(peer, &socket.id.to_string()))
         {
@@ -1726,6 +1733,9 @@ async fn on_connect(socket: SocketRef, Data(handshake): Data<Handshake>, State(r
             drop(ordered);
             let code = if matches!(refusal, Refusal::Update) {
                 tracing::warn!(room = %room_key, "refusing an editor from before steps: the room holds step content");
+                CODE_SCHEMA
+            } else if matches!(refusal, Refusal::Build { .. }) {
+                tracing::warn!(room = %room_key, schema = handshake.schema.as_deref().unwrap_or(""), "refusing a peer: it names a live build that is not this room's or this relay's");
                 CODE_SCHEMA
             } else if matches!(refusal, Refusal::Schema { .. }) {
                 tracing::warn!(room = %room_key, "refusing a peer: it edits with another replica schema than the room's");

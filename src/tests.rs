@@ -2782,9 +2782,9 @@ mod step_fields_compat {
     }
 
     /// WordCraft's two schema generations never share a room, whichever came first. A build
-    /// variant of the same generation (`_x1`, `_x2`) is the same family: it enters, and costs
-    /// steps only (see `steps_need_the_identical_full_schema_and_a_capable_saver`), and a join
-    /// naming no schema enters too (see `a_pinned_room_admits_no_schema_and_the_same_family...`).
+    /// variant of the same generation (`_x1`, `_x2`) is refused too (the whole string must
+    /// match when both name a build); a join naming no schema, or the bare family, enters (see
+    /// `a_pinned_room_admits_no_schema_and_the_bare_family...`).
     #[test]
     fn wordcraft_1_and_2_refuse_each_other() {
         use crate::room::{Refusal, Room};
@@ -2796,7 +2796,8 @@ mod step_fields_compat {
         }
         let mut r = Room::default();
         r.pin_schema(Some("wordcraft/2_x1"));
-        assert!(r.check_schema(Some("wordcraft/2_x2")).is_ok(), "a build variant of the family");
+        assert!(matches!(r.check_schema(Some("wordcraft/2_x2")), Err(Refusal::Build { .. })), "a build variant of the family");
+        assert!(r.check_schema(Some("wordcraft/2")).is_ok(), "the bare family");
     }
 
     /// The client's schema rule (`craft_collab::is_schema_name`, used by the worker before it

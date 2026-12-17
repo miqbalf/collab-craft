@@ -176,6 +176,12 @@ pub enum Refusal {
     NotTheSaver,
     /// The join named another replica schema than the one the room is pinned to.
     Schema { pinned: String },
+    /// The join named another live build of the family the room is pinned to (`deckcraft/4_d1fix4`
+    /// in a `deckcraft/4_d1mn1` room), or a build the relay's [`LiveBuilds`] does not list (then
+    /// `pinned` names the listed builds of its family): sent with the same `schema` code as
+    /// [`Refusal::Schema`], but its text tells the user to reload the page, which is what fixes
+    /// an out-of-date tab.
+    Build { pinned: String },
     /// An editor that does not take part in steps joined a room that holds step content (round
     /// 2): it would neither see nor keep what steps made. Told with the update text.
     Update,
@@ -203,8 +209,55 @@ impl Refusal {
             Refusal::Schema { pinned } => {
                 format!("this file is being edited live by another app or version ({pinned}); reopen it once that session has ended")
             }
+            Refusal::Build { pinned } => format!(
+                "this page is out of date: live editing of this file runs on another version of this app ({pinned}). Reload the page to get the current version; if this message stays, reopen the file once that session has ended"
+            ),
             Refusal::Update => UPDATE_TEXT.to_owned(),
         }
+    }
+}
+
+/// The live builds this relay admits (`COLLABCRAFT_LIVE_BUILDS`): the full replica schema
+/// strings of the web builds and workers deployed now (`deckcraft/4_d1mn1`). A join naming a
+/// build that is not listed is refused with [`Refusal::Build`] (the reload text), even into an
+/// empty room, so a stale tab of an older build can never open, and pin, a room that no worker
+/// of its build will save. A join naming only a bare family (`wordcraft/2`), or no schema, is
+/// not judged here (the room's pin rule still applies, see [`Room::check_schema`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveBuilds(Vec<String>);
+
+impl LiveBuilds {
+    /// The list from the setting's value: comma-separated schema strings, blanks around them
+    /// ignored. `Ok(None)` for an empty value (no allowlist); an error names an entry that is
+    /// no schema name or names no build.
+    pub fn parse(raw: &str) -> Result<Option<LiveBuilds>, String> {
+        let mut builds = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if !craft_collab::is_schema_name(entry) || craft_collab::shadow::family(entry) == entry {
+                return Err(format!("COLLABCRAFT_LIVE_BUILDS: {entry:?} is not a schema string with a build (`deckcraft/4_d1mn1`)"));
+            }
+            builds.push(entry.to_owned());
+        }
+        Ok((!builds.is_empty()).then_some(LiveBuilds(builds)))
+    }
+
+    /// Whether a join naming `schema` may enter this relay at all.
+    pub fn check(&self, schema: Option<&str>) -> Result<(), Refusal> {
+        use craft_collab::shadow::family;
+        match schema {
+            Some(asked) if family(asked) != asked && !self.0.iter().any(|b| b == asked) => {
+                // Name the live builds of the asker's family, so the text says what to reload to.
+                let same: Vec<&str> = self.0.iter().map(String::as_str).filter(|b| family(b) == family(asked)).collect();
+                let pinned = if same.is_empty() { format!("no live build of {}", family(asked)) } else { same.join(", ") };
+                Err(Refusal::Build { pinned })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The listed builds.
+    pub fn builds(&self) -> &[String] {
+        &self.0
     }
 }
 
@@ -460,7 +513,7 @@ pub struct Room {
     step_members: HashMap<String, (String, crate::steps::StepMember)>,
     /// connection -> the full replica schema string it named (`"wordcraft/2_x3"`), when it
     /// named one. Steps need every editor and the saver to name the identical string; the join
-    /// itself only compares families (see [`Room::check_schema`]). Gone with the connection.
+    /// lets in a bare family beside a build (see [`Room::check_schema`]). Gone with the connection.
     conn_schemas: HashMap<String, String>,
     /// The step grant this room holds, if any: who, under which token, and what it staged.
     /// The bus is the authority on the lease; this is what only this relay knows about it.
@@ -607,21 +660,29 @@ impl Room {
 
     /// Whether a join naming replica schema `schema` may enter: one naming none always may (a
     /// client from before the field, or the production document worker) and pins nothing; one
-    /// naming the same schema FAMILY as the room is pinned to may (`wordcraft/2` for
-    /// `wordcraft/2_x3`, see [`craft_collab::shadow::family`]); one naming another family is refused, so two
-    /// apps' (or two versions') updates never mix in one room. Pinning is [`Room::pin_schema`],
-    /// once the join went through.
+    /// naming another schema FAMILY than the room is pinned to is refused (see
+    /// [`craft_collab::shadow::family`]), so two apps' (or two versions') updates never mix in
+    /// one room. Within the family, when both the pinned string and the asked one name a live
+    /// build (`deckcraft/4_d1mn1`: the part after the family), the whole strings must match: a
+    /// `deckcraft/4_d1fix4` peer in a `d1mn1` room would rewrite comments without their ids and
+    /// mentions. A bare family (`wordcraft/2`) on either side still matches by family, so a
+    /// client that names no build keeps working until it is rebuilt. Pinning is
+    /// [`Room::pin_schema`], once the join went through.
     ///
-    /// A join that names none, or another format of the family, is admitted in a strict room
-    /// too (review C-1, I-2): keeping everyone able to type and the room saved matters more
-    /// than steps. It costs steps only: [`Room::step_reason`] turns them off with `old_peer`
-    /// while such a peer is in the room (step design 2.5, 14, 15: the absence of the capability
-    /// marks an old editor), and never grants one to a peer that is not step-capable on the
-    /// identical full schema.
+    /// A join that names none, or the bare family, is admitted in a strict room too (review
+    /// C-1, I-2): keeping everyone able to type and the room saved matters more than steps. It
+    /// costs steps only: [`Room::step_reason`] turns them off with `old_peer` while such a peer
+    /// is in the room (step design 2.5, 14, 15: the absence of the capability marks an old
+    /// editor), and never grants one to a peer that is not step-capable on the identical full
+    /// schema.
     pub fn check_schema(&self, schema: Option<&str>) -> Result<(), Refusal> {
+        use craft_collab::shadow::family;
+        // A name longer than its family names a live build (`_d1mn1` in `deckcraft/4_d1mn1`).
+        let names_build = |s: &str| family(s) != s;
         match (schema, &self.schema) {
-            (Some(asked), Some(pinned)) if craft_collab::shadow::family(asked) != craft_collab::shadow::family(pinned) => {
-                Err(Refusal::Schema { pinned: pinned.clone() })
+            (Some(asked), Some(pinned)) if family(asked) != family(pinned) => Err(Refusal::Schema { pinned: pinned.clone() }),
+            (Some(asked), Some(pinned)) if names_build(asked) && names_build(pinned) && asked != pinned => {
+                Err(Refusal::Build { pinned: pinned.clone() })
             }
             _ => Ok(()),
         }
@@ -1536,17 +1597,72 @@ mod tests {
         assert_eq!(r.since(2), None, "nothing replays across the jump");
     }
 
-    /// The schema rule (reviews C-1, I-2): a join naming no schema is admitted in any room,
-    /// strict or not; one naming the same family (another `_x<N>`) too; another family is refused.
+    /// The live-build allowlist: a stale tab (an unlisted build) is refused even into an empty
+    /// room, so it cannot pin a room no worker of its build saves; a listed build, a bare family
+    /// and no schema enter; an unset or blank setting is no allowlist.
     #[test]
-    fn a_pinned_room_admits_no_schema_and_the_same_family_and_refuses_another_family() {
+    fn the_live_build_allowlist_refuses_an_unlisted_build_even_first_into_an_empty_room() {
+        let live = LiveBuilds::parse(" wordcraft/2_x3, gridcraft/1_r4_g1mn1,deckcraft/4_d1mn1 ,pdfcraft/1_p1steps1 ").unwrap().unwrap();
+        assert_eq!(live.builds().len(), 4);
+        for stale in ["deckcraft/4_d1fix4", "gridcraft/1_r3_g1steps3", "wordcraft/2_x2", "pdfcraft/1_p1steps0", "newcraft/1_n1"] {
+            let r = Room::default();
+            let refused = live.check(Some(stale)).and_then(|()| r.check_schema(Some(stale)));
+            assert!(matches!(refused, Err(Refusal::Build { .. })), "stale tab {stale} entered an empty room: {refused:?}");
+            assert!(refused.unwrap_err().detail().contains("Reload the page"));
+            assert_eq!(r.schema(), None, "nothing pinned");
+        }
+        for ok in
+            [Some("deckcraft/4_d1mn1"), Some("gridcraft/1_r4_g1mn1"), Some("wordcraft/2_x3"), Some("pdfcraft/1_p1steps1"), Some("deckcraft/4"), None]
+        {
+            assert_eq!(live.check(ok), Ok(()), "{ok:?}");
+        }
+        assert_eq!(LiveBuilds::parse(""), Ok(None));
+        assert_eq!(LiveBuilds::parse(" , "), Ok(None));
+        assert!(LiveBuilds::parse("deckcraft/4").is_err(), "a bare family is no build");
+        assert!(LiveBuilds::parse("deck craft/4_x").is_err());
+    }
+
+    /// A room pinned to a live build refuses another build of the same family (prod 2026-12-17:
+    /// a `deckcraft/4_d1fix4` peer entered a `deckcraft/4_d1mn1` room and rewrote comments
+    /// without their ids and mentions). The prod ids of every app, old against new.
+    #[test]
+    fn a_room_pinned_to_a_build_refuses_another_build_of_the_family() {
+        for (pinned, other) in [
+            ("deckcraft/4_d1mn1", "deckcraft/4_d1fix4"),
+            ("deckcraft/4_d1fix4", "deckcraft/4_d1mn1"),
+            ("gridcraft/1_r4_g1mn1", "gridcraft/1_r3_g1steps3"),
+            ("gridcraft/1_r3_g1steps3", "gridcraft/1_r4_g1mn1"),
+            ("wordcraft/2_x3", "wordcraft/2_x4"),
+        ] {
+            let mut r = Room::default();
+            r.pin_schema(Some(pinned));
+            assert_eq!(r.check_schema(Some(other)), Err(Refusal::Build { pinned: pinned.to_owned() }), "{other} entered a {pinned} room");
+            assert_eq!(r.check_schema(Some(pinned)), Ok(()), "{pinned} refused in its own room");
+            assert_eq!(r.check_schema(None), Ok(()), "no schema in a {pinned} room");
+        }
+    }
+
+    /// The schema rule (reviews C-1, I-2): a join naming no schema is admitted in any room,
+    /// strict or not; one naming the bare family too; another build of the family is refused
+    /// with the reload text, and another family with the other-app text.
+    #[test]
+    fn a_pinned_room_admits_no_schema_and_the_bare_family_and_refuses_another_build_or_family() {
         let mut r = Room::default();
         assert_eq!(r.check_schema(None), Ok(()), "unpinned");
         r.pin_schema(Some("wordcraft/2_x3"));
         assert_eq!(r.check_schema(None), Ok(()), "no schema, strict room");
         assert_eq!(r.check_schema(Some("wordcraft/2_x3")), Ok(()));
-        assert_eq!(r.check_schema(Some("wordcraft/2_x4")), Ok(()), "same family");
+        assert_eq!(r.check_schema(Some("wordcraft/2_x4")), Err(Refusal::Build { pinned: "wordcraft/2_x3".to_owned() }), "another build");
+        assert!(Refusal::Build { pinned: "wordcraft/2_x3".to_owned() }.detail().contains("Reload the page"));
         assert_eq!(r.check_schema(Some("wordcraft/2")), Ok(()), "same family, bare");
+        // A room pinned to the bare family admits any build of it, and is not re-pinned by one.
+        let mut r = Room::default();
+        r.pin_schema(Some("wordcraft/2"));
+        assert_eq!(r.check_schema(Some("wordcraft/2_x3")), Ok(()), "a build in a bare room");
+        r.pin_schema(Some("wordcraft/2_x3"));
+        assert_eq!(r.check_schema(Some("wordcraft/2_x4")), Ok(()), "the pin stays the bare family");
+        let mut r = Room::default();
+        r.pin_schema(Some("wordcraft/2_x3"));
         assert_eq!(r.check_schema(Some("wordcraft/1")), Err(Refusal::Schema { pinned: "wordcraft/2_x3".to_owned() }));
         assert!(r.check_schema(Some("wordcraft/20_x1")).is_err(), "wordcraft/20 is not wordcraft/2");
         assert!(r.check_schema(Some("gridcraft/2_x3")).is_err());
@@ -1564,8 +1680,9 @@ mod tests {
         }
     }
 
-    /// Steps need every editor and the saver on the identical full schema string; a family-only
-    /// match is admitted but turns steps off with `old_peer`, and a no-schema peer too. Nothing
+    /// Steps need every editor and the saver on the identical full schema string; another build
+    /// is refused at the join, and a bare-family or no-schema peer is admitted but turns steps
+    /// off with `old_peer`. Nothing
     /// in a strict room grants a step beside a peer that is not step-capable on the same string.
     #[test]
     fn steps_need_the_identical_full_schema_and_a_capable_saver() {
@@ -1584,18 +1701,19 @@ mod tests {
         join(&mut r, "svc", "s", "craft_office", svc, Some("wordcraft/2_x3"));
         join(&mut r, "alice", "a", "alice", able, Some("wordcraft/2_x3"));
         assert_eq!(r.step_reason(true), None, "all x3 with a step-capable saver");
-        join(&mut r, "bob", "b", "bob", able, Some("wordcraft/2_x4"));
-        assert_eq!(r.step_reason(true), reason_old, "x4 editor beside x3");
+        assert!(r.check_schema(Some("wordcraft/2_x4")).is_err(), "an x4 editor is refused in an x3 room");
+        join(&mut r, "bob", "b", "bob", able, Some("wordcraft/2"));
+        assert_eq!(r.step_reason(true), reason_old, "bare-family editor beside x3");
         r.leave_as("bob", "b").unwrap();
-        assert_eq!(r.step_reason(true), None, "the other format left");
+        assert_eq!(r.step_reason(true), None, "the bare-family editor left");
         join(&mut r, "olga", "o", "olga", StepMember { schema: false, steps: false, ..able }, None);
         assert_eq!(r.step_reason(true), reason_old, "a no-schema editor");
         r.leave_as("olga", "o").unwrap();
         assert_eq!(r.step_reason(true), None, "the old peer left");
         // The saver on another format than the editors.
         r.leave_as("svc", "s").unwrap();
-        join(&mut r, "svc", "s2", "craft_office", svc, Some("wordcraft/2_x4"));
-        assert_eq!(r.step_reason(true), reason_old, "x4 saver beside x3 editors");
+        join(&mut r, "svc", "s2", "craft_office", svc, Some("wordcraft/2"));
+        assert_eq!(r.step_reason(true), reason_old, "bare-family saver beside x3 editors");
         // A no-schema saver is no saver, even one naming the step capability.
         r.leave_as("svc", "s2").unwrap();
         join(&mut r, "svc", "s3", "craft_office", StepMember { schema: false, ..svc }, None);
@@ -1603,19 +1721,20 @@ mod tests {
         assert_eq!(r.step_reason(false), Some(craft_collab::proto::REASON_OFF));
     }
 
-    /// GridCraft and DeckCraft rooms are strict too (lane G1 fix C3): an editor on an older build
-    /// of the same family (`gridcraft/1_r2_*` beside `_r3_*`) is admitted and edits, but steps are
-    /// off (`old_peer`) while it is there; a saver of another build is no saver for steps.
+    /// GridCraft and DeckCraft rooms are strict too (lane G1 fix C3): an editor or a saver on
+    /// another build of the same family (`gridcraft/1_r3_*` beside `_r4_*`) is refused at the join;
+    /// one naming only the bare family is admitted and edits, but steps are off (`old_peer`)
+    /// while it is there, and a bare-family saver is no saver for steps.
     #[test]
     fn gridcraft_and_deckcraft_rooms_need_one_full_schema_for_steps() {
         use crate::steps::StepMember;
         let reason_old = Some(craft_collab::proto::REASON_OLD_PEER);
         let able = StepMember { steps: true, schema: true, ..StepMember::default() };
         let svc = StepMember { saver: true, service: true, steps: false, schema: true };
-        for (new, old) in [
-            ("gridcraft/1_r3_b1", "gridcraft/1_r2_b0"),
-            ("deckcraft/3_d1steps3", "deckcraft/3_d1steps2"),
-            ("deckcraft/4_d1fix4", "deckcraft/4_d1fix3"),
+        for (new, old, bare) in [
+            ("gridcraft/1_r4_g1mn1", "gridcraft/1_r3_g1steps3", "gridcraft/1"),
+            ("deckcraft/3_d1steps3", "deckcraft/3_d1steps2", "deckcraft/3"),
+            ("deckcraft/4_d1mn1", "deckcraft/4_d1fix4", "deckcraft/4"),
         ] {
             let mut r = Room::default();
             let join = |r: &mut Room, id: &str, conn: &str, uid: &str, m: StepMember, schema: Option<&str>| {
@@ -1628,14 +1747,17 @@ mod tests {
             join(&mut r, "svc", "s", "craft_office", svc, Some(new));
             join(&mut r, "alice", "a", "alice", able, Some(new));
             assert_eq!(r.step_reason(true), None, "{new}: one build everywhere");
-            // An older build that names `steps` all the same (or not at all) is still let in.
-            join(&mut r, "bob", "b", "bob", able, Some(old));
-            assert_eq!(r.step_reason(true), reason_old, "{new}: {old} beside it");
+            // Another build is refused, whatever it names.
+            assert_eq!(r.check_schema(Some(old)), Err(Refusal::Build { pinned: new.to_owned() }), "{new}: {old} let in");
+            // A bare-family editor is let in and costs steps.
+            join(&mut r, "bob", "b", "bob", able, Some(bare));
+            assert_eq!(r.step_reason(true), reason_old, "{new}: {bare} beside it");
             r.leave_as("bob", "b").unwrap();
-            assert_eq!(r.step_reason(true), None, "{new}: the older build left");
+            assert_eq!(r.step_reason(true), None, "{new}: the bare-family editor left");
             r.leave_as("svc", "s").unwrap();
-            join(&mut r, "svc", "s2", "craft_office", svc, Some(old));
-            assert_eq!(r.step_reason(true), reason_old, "{new}: a saver of another build");
+            assert!(r.check_schema(Some(old)).is_err(), "{new}: a saver of another build let in");
+            join(&mut r, "svc", "s2", "craft_office", svc, Some(bare));
+            assert_eq!(r.step_reason(true), reason_old, "{new}: a bare-family saver");
         }
     }
 
