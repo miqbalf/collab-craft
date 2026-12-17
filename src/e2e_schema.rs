@@ -339,3 +339,30 @@ async fn e2e_the_shadow_holds_only_what_the_room_records() {
     // The 70 junk ops are ordered; the string is not.
     assert_eq!(ops(&heard_a), 70, "{heard_a:?}");
 }
+
+/// The live-build allowlist on the wire: a stale tab (an unlisted build) is the first into an
+/// empty room and is refused with `code: "schema"` and the reload text, pinning nothing; the
+/// listed build then opens the room, and a bare family still enters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs REVIEW_VALKEY_URL"]
+async fn e2e_a_stale_tab_first_into_an_empty_room_is_refused_by_the_allowlist() {
+    let Some(h) = start().await else { return };
+    let live = crate::room::LiveBuilds::parse("deckcraft/4_d1mn1,gridcraft/1_r4_g1mn1").unwrap().unwrap();
+    h.relay.live_builds.set(live).unwrap();
+    let room = unique_room("schema-allow");
+    let mut stale = connect(&h.url, &room, "olga", Some("deckcraft/4_d1fix4")).await;
+    let seen = answer(&mut stale).await;
+    assert!(refused_for_schema(&seen) && !joined(&seen), "a stale tab entered an empty room: {seen:?}");
+    let detail = seen.iter().find_map(|m| match m {
+        ServerMsg::Error { detail, .. } => Some(detail.clone()),
+        _ => None,
+    });
+    assert!(detail.as_deref().is_some_and(|d| d.contains("Reload the page")), "{detail:?}");
+    assert_eq!(h.relay.rooms.lock().await.get(&room).and_then(crate::room::Room::schema), None, "the stale tab pinned the room");
+
+    let mut fresh = connect(&h.url, &room, "alice", Some("deckcraft/4_d1mn1")).await;
+    assert!(joined(&answer(&mut fresh).await), "the listed build was refused");
+    let mut bare = connect(&h.url, &room, "bea", Some("deckcraft/4")).await;
+    assert!(joined(&answer(&mut bare).await), "a bare family was refused");
+    assert_eq!(h.relay.rooms.lock().await.get(&room).and_then(crate::room::Room::schema), Some("deckcraft/4_d1mn1"));
+}

@@ -177,8 +177,10 @@ pub enum Refusal {
     /// The join named another replica schema than the one the room is pinned to.
     Schema { pinned: String },
     /// The join named another live build of the family the room is pinned to (`deckcraft/4_d1fix4`
-    /// in a `deckcraft/4_d1mn1` room): sent with the same `schema` code as [`Refusal::Schema`],
-    /// but its text tells the user to reload the page, which is what fixes an out-of-date tab.
+    /// in a `deckcraft/4_d1mn1` room), or a build the relay's [`LiveBuilds`] does not list (then
+    /// `pinned` names the listed builds of its family): sent with the same `schema` code as
+    /// [`Refusal::Schema`], but its text tells the user to reload the page, which is what fixes
+    /// an out-of-date tab.
     Build { pinned: String },
     /// An editor that does not take part in steps joined a room that holds step content (round
     /// 2): it would neither see nor keep what steps made. Told with the update text.
@@ -208,10 +210,54 @@ impl Refusal {
                 format!("this file is being edited live by another app or version ({pinned}); reopen it once that session has ended")
             }
             Refusal::Build { pinned } => format!(
-                "this page is out of date: the file is being edited live with another version of this app ({pinned}). Reload the page to get the current version; if this message stays, reopen the file once that session has ended"
+                "this page is out of date: live editing of this file runs on another version of this app ({pinned}). Reload the page to get the current version; if this message stays, reopen the file once that session has ended"
             ),
             Refusal::Update => UPDATE_TEXT.to_owned(),
         }
+    }
+}
+
+/// The live builds this relay admits (`COLLABCRAFT_LIVE_BUILDS`): the full replica schema
+/// strings of the web builds and workers deployed now (`deckcraft/4_d1mn1`). A join naming a
+/// build that is not listed is refused with [`Refusal::Build`] (the reload text), even into an
+/// empty room, so a stale tab of an older build can never open, and pin, a room that no worker
+/// of its build will save. A join naming only a bare family (`wordcraft/2`), or no schema, is
+/// not judged here (the room's pin rule still applies, see [`Room::check_schema`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveBuilds(Vec<String>);
+
+impl LiveBuilds {
+    /// The list from the setting's value: comma-separated schema strings, blanks around them
+    /// ignored. `Ok(None)` for an empty value (no allowlist); an error names an entry that is
+    /// no schema name or names no build.
+    pub fn parse(raw: &str) -> Result<Option<LiveBuilds>, String> {
+        let mut builds = Vec::new();
+        for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            if !craft_collab::is_schema_name(entry) || craft_collab::shadow::family(entry) == entry {
+                return Err(format!("COLLABCRAFT_LIVE_BUILDS: {entry:?} is not a schema string with a build (`deckcraft/4_d1mn1`)"));
+            }
+            builds.push(entry.to_owned());
+        }
+        Ok((!builds.is_empty()).then_some(LiveBuilds(builds)))
+    }
+
+    /// Whether a join naming `schema` may enter this relay at all.
+    pub fn check(&self, schema: Option<&str>) -> Result<(), Refusal> {
+        use craft_collab::shadow::family;
+        match schema {
+            Some(asked) if family(asked) != asked && !self.0.iter().any(|b| b == asked) => {
+                // Name the live builds of the asker's family, so the text says what to reload to.
+                let same: Vec<&str> = self.0.iter().map(String::as_str).filter(|b| family(b) == family(asked)).collect();
+                let pinned = if same.is_empty() { format!("no live build of {}", family(asked)) } else { same.join(", ") };
+                Err(Refusal::Build { pinned })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The listed builds.
+    pub fn builds(&self) -> &[String] {
+        &self.0
     }
 }
 
@@ -1549,6 +1595,31 @@ mod tests {
         assert_eq!(r.inherited(), 900);
         assert!(r.history_lost(), "the lift must read as a lost history until a save or a snapshot");
         assert_eq!(r.since(2), None, "nothing replays across the jump");
+    }
+
+    /// The live-build allowlist: a stale tab (an unlisted build) is refused even into an empty
+    /// room, so it cannot pin a room no worker of its build saves; a listed build, a bare family
+    /// and no schema enter; an unset or blank setting is no allowlist.
+    #[test]
+    fn the_live_build_allowlist_refuses_an_unlisted_build_even_first_into_an_empty_room() {
+        let live = LiveBuilds::parse(" wordcraft/2_x3, gridcraft/1_r4_g1mn1,deckcraft/4_d1mn1 ,pdfcraft/1_p1steps1 ").unwrap().unwrap();
+        assert_eq!(live.builds().len(), 4);
+        for stale in ["deckcraft/4_d1fix4", "gridcraft/1_r3_g1steps3", "wordcraft/2_x2", "pdfcraft/1_p1steps0", "newcraft/1_n1"] {
+            let r = Room::default();
+            let refused = live.check(Some(stale)).and_then(|()| r.check_schema(Some(stale)));
+            assert!(matches!(refused, Err(Refusal::Build { .. })), "stale tab {stale} entered an empty room: {refused:?}");
+            assert!(refused.unwrap_err().detail().contains("Reload the page"));
+            assert_eq!(r.schema(), None, "nothing pinned");
+        }
+        for ok in
+            [Some("deckcraft/4_d1mn1"), Some("gridcraft/1_r4_g1mn1"), Some("wordcraft/2_x3"), Some("pdfcraft/1_p1steps1"), Some("deckcraft/4"), None]
+        {
+            assert_eq!(live.check(ok), Ok(()), "{ok:?}");
+        }
+        assert_eq!(LiveBuilds::parse(""), Ok(None));
+        assert_eq!(LiveBuilds::parse(" , "), Ok(None));
+        assert!(LiveBuilds::parse("deckcraft/4").is_err(), "a bare family is no build");
+        assert!(LiveBuilds::parse("deck craft/4_x").is_err());
     }
 
     /// A room pinned to a live build refuses another build of the same family (prod 2026-12-17:

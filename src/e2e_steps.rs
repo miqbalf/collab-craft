@@ -48,6 +48,7 @@ async fn start_on(valkey: &str, steps: StepConfig) -> Harness {
         room_grace: crate::ROOM_GRACE,
         steps,
         step_loops: Default::default(),
+        live_builds: Default::default(),
         io: Default::default(),
     });
     let (layer, io): (_, SocketIo) = crate::sized(SocketIo::builder(), crate::DEFAULT_TEXT_BYTES).with_state(relay.clone()).build_layer();

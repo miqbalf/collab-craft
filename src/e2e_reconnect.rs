@@ -59,6 +59,7 @@ pub(crate) async fn start_at(valkey: &str, ping: Option<Duration>, text_cap: usi
         room_grace: grace,
         steps: Default::default(),
         step_loops: Default::default(),
+        live_builds: Default::default(),
         io: Default::default(),
     });
     let mut builder = crate::sized(SocketIo::builder(), text_cap);
